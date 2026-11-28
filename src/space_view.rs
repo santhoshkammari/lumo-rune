@@ -112,6 +112,11 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
         }
         chans.push(el);
         if menu {
+            chans.push(SidebarRow::new("Clear messages").icon(&glyphs::DASH).depth(1).height(28.0)
+                .on_select(move |s: &mut State, _| {
+                    s.ws.chan_menu = None;
+                    s.ws.clear_channel(id);
+                }).build(k).key(format!("ch-clear-{id}")));
             chans.push(SidebarRow::new("Archive channel").icon(&glyphs::FOLDER).depth(1).height(28.0)
                 .on_select(move |s: &mut State, _| s.ws.drop_channel(id, false)).build(k).key(format!("ch-arch-{id}")));
             chans.push(SidebarRow::new("Delete channel").icon(&glyphs::CLOSE).depth(1).height(28.0)
@@ -234,12 +239,34 @@ fn channel_view(s: &State, k: &Kit) -> El {
                 .child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
         }
     }
-    let input = TextInput::new(&ws.draft).placeholder(format!("Message {title}")).height(44.0).on_edit(|s: &mut State| &mut s.ws.draft)
+    let input = chat_input(&ws.draft, format!("Message {title}")).on_edit(|s: &mut State| &mut s.ws.draft)
         .on_key(|s: &mut State, ev, _| s.ws.mention_key(&ev.key))
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
-    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send()).build(k).key("send");
-    let mut composer = col().w_full().px(16.0).pb(14.0).pt(4.0).gap(6.0);
+    let send = send_button("send", k, |s: &mut State| s.ws.send());
+    let tools = vec![
+        chat_tool("@", "Tag an agent", "draft-at".into(), k, |s: &mut State| s.ws.insert_draft("@")),
+        chat_tool("/", "Commands: /clear", "draft-slash".into(), k, |s: &mut State| {
+            if s.ws.draft.text.is_empty() {
+                s.ws.insert_draft("/");
+            }
+        }),
+    ];
+    let mut composer = col().w_full().px(8.0).pb(8.0).pt(2.0).gap(6.0);
+    let commands = ws.command_matches();
+    if !commands.is_empty() {
+        let mut menu = col().w_full().padding(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
+        for (c, what) in commands {
+            menu = menu.child(row().w_full().gap(10.0).px(8.0).py(6.0).center_y().radius(k.radius.sm).fill(k.c.layer_03)
+                .child(text(c.to_string()).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(what.to_string()).font(k.ty.small).color(k.c.text_muted))
+                .on_press(move |s: &mut State| {
+                    s.ws.draft.replace_text(c.to_string());
+                    s.ws.draft.set_caret(c.len());
+                    s.ws.draft.focused = true;
+                }).key(format!("cmd-{c}")));
+        }
+        composer = composer.child(menu);
+    }
     let matches = ws.mention_matches();
     if !matches.is_empty() {
         let pick = ws.mention_pick.min(matches.len() - 1);
@@ -258,7 +285,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         }
         composer = composer.child(menu);
     }
-    let composer = composer.child(composer_box(input, send, "", k));
+    let composer = composer.child(composer_box(input, tools, send, k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
@@ -529,13 +556,12 @@ fn chat_view(s: &State, k: &Kit) -> El {
     if ws.talking.iter().any(|(key, _)| key == crate::space::CHAT) {
         list = list.child(row().gap(8.0).center_y().child(dot(amber())).child(text("Lumo is thinking…").font(k.ty.small).color(k.c.text_muted)));
     }
-    let input = TextInput::new(&ws.chat_draft).placeholder("Message Lumo").height(44.0).on_edit(|s: &mut State| &mut s.ws.chat_draft)
+    let input = chat_input(&ws.chat_draft, "Message Lumo".into()).on_edit(|s: &mut State| &mut s.ws.chat_draft)
         .on_submit(|s: &mut State, _| s.ws.send_chat()).build(k).key("chat-draft");
-    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send_chat()).build(k).key("chat-send");
+    let send = send_button("chat-send", k, |s: &mut State| s.ws.send_chat());
     let new = Button::new("New chat").variant(ButtonVariant::Ghost).icon(&glyphs::PLUS).on_press(|s: &mut State| s.ws.new_chat()).build(k).key("chat-new");
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, send, "", k))))
+        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], send, k))))
 }

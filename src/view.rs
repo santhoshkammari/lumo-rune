@@ -9,6 +9,7 @@ use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, okl
 mod space_view;
 #[path = "agents_view.rs"]
 mod agents_view;
+pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextInput, glyphs};
@@ -796,22 +797,42 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
 }
 
 /// A Slack-style message box: a roomy input, a hint line and a send button inside one frame.
-fn composer_box(input: El, send: El, hint: &str, k: &Kit) -> El {
-    col().w_full().gap(0.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
-        .child(row().w_full().px(6.0).pt(6.0).child(input.grow(1.0).min_w(0.0)))
-        .child(row().w_full().h(34.0).px(12.0).pb(4.0).gap(8.0).center_y()
-            .children((!hint.is_empty()).then(|| text(hint.to_string()).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
-            .child(el().grow(1.0))
-            .child(send))
+/// The chat box used everywhere (channels, DMs, PR conversations, Chat): a borderless input
+/// over a toolbar of `tools` on the left and Send on the right, in one rounded box.
+fn composer_box(input: El, tools: Vec<El>, send: El, k: &Kit) -> El {
+    col().w_full().radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
+        .child(row().w_full().px(12.0).pt(10.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().px(6.0).pb(6.0).gap(2.0).center_y().children(tools).child(el().grow(1.0)).child(send))
+}
+
+/// The chat box's text field: plain (the box is its frame), roomy, and taller as lines are added.
+fn chat_input(edit: &TextEdit, placeholder: String) -> TextInput {
+    TextInput::new(edit).placeholder(placeholder).plain().height(52.0)
+}
+
+/// A small toolbar button in the chat box, like Slack's @ and /.
+fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+    Button::new(label.to_string()).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).help(help.to_string())
+        .on_press(press).build(k).key(key)
+}
+
+fn send_button(key: &str, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+    IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::Submit).control_size(ControlSize::Small)
+        .label("Send").help("Send (Enter)").on_press(press).build(k).key(key.to_string())
 }
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
-    let input = TextInput::new(&s.talk_draft).placeholder("Comment, or tag an agent: @fix work on this")
-        .height(44.0).on_edit(|s: &mut State| &mut s.talk_draft)
+    let input = chat_input(&s.talk_draft, "Comment, or tag an agent: @fix work on this".into())
+        .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
-    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label("Send").help("Send (Enter)").on_press(move |s: &mut State| s.send_talk(me)).build(k).key("talk-send");
-    col().w_full().padding(10.0).child(composer_box(input, send, "", k))
+    let send = send_button("talk-send", k, move |s: &mut State| s.send_talk(me));
+    let at = chat_tool("@", "Tag an agent", "talk-at".into(), k, |s: &mut State| {
+        let n = s.talk_draft.text.len();
+        s.talk_draft.set_caret(n);
+        s.talk_draft.insert("@");
+        s.talk_draft.focused = true;
+    });
+    col().w_full().padding(8.0).child(composer_box(input, vec![at], send, k))
 }
 
 /// A pull request's conversation: comments, agents at work, and the composer.

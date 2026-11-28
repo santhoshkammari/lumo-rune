@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use opencode_kit::client::Server;
-use opencode_kit::model::{Message, SessionInfo, Transcript, parse_messages, parse_sessions};
+use opencode_kit::model::{Message, ModelRef, SessionInfo, Transcript, parse_messages, parse_sessions};
 use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
 use session_view::composer::{ComposerHost, is_stop_shortcut, land};
@@ -35,6 +35,34 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Menu {
+    Plus,
+    Agent,
+    Model,
+}
+
+/// What the pickers offer: primary agents (id, name) and models (ref, name).
+#[derive(Clone, Default)]
+pub struct Catalog {
+    pub agents: Vec<(String, String)>,
+    pub models: Vec<(ModelRef, String)>,
+}
+
+fn load_catalog(server: Server) -> Catalog {
+    let list = |v: &serde_json::Value| v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
+    let agents = server.read("/api/agent").map(|v| list(&v)).unwrap_or_default().iter()
+        .filter(|a| a["mode"].as_str() != Some("subagent") && a["hidden"].as_bool() != Some(true))
+        .map(|a| (a["id"].as_str().unwrap_or("").to_string(), a["name"].as_str().unwrap_or("").to_string()))
+        .filter(|(id, _)| !id.is_empty()).collect();
+    let models = server.read("/api/model").map(|v| list(&v)).unwrap_or_default().iter()
+        .filter(|m| m["type"].as_str().is_none_or(|t| t == "chat"))
+        .map(|m| (ModelRef { id: m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("").to_string(), provider: m["providerID"].as_str().unwrap_or("").to_string(), variant: String::new() },
+            m["name"].as_str().unwrap_or("").to_string()))
+        .collect();
+    Catalog { agents, models }
+}
+
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
 
 pub struct Oc {
@@ -55,6 +83,10 @@ pub struct Oc {
     pub knobs: Knobs,
     pub clock: f64,
     pub note: String,
+    pub menu: Option<Menu>,
+    pub model_search: TextEdit,
+    pub catalog: Catalog,
+    catalog_load: Latest<Catalog>,
 }
 
 impl Default for Oc {
@@ -77,6 +109,10 @@ impl Default for Oc {
             knobs: Knobs::default(),
             clock: 0.0,
             note: String::new(),
+            menu: None,
+            model_search: TextEdit::new(""),
+            catalog: Catalog::default(),
+            catalog_load: Latest::default(),
         }
     }
 }
@@ -111,7 +147,8 @@ impl Oc {
         self.list_load.set_waker(w.clone());
         self.talk_load.set_waker(w.clone());
         self.made.set_waker(w.clone());
-        self.sent.set_waker(w);
+        self.sent.set_waker(w.clone());
+        self.catalog_load.set_waker(w);
     }
 
     pub fn status(&self, s: &SessionInfo) -> Status {
@@ -171,11 +208,54 @@ impl Oc {
         }
     }
 
+    fn agent_ids(&self) -> Vec<String> {
+        if self.catalog.agents.is_empty() { AGENTS.iter().map(|a| a.to_string()).collect() } else { self.catalog.agents.iter().map(|a| a.0.clone()).collect() }
+    }
+
+    pub fn agent_name(&self) -> String {
+        let id = self.current().map(|c| c.agent.clone()).filter(|a| !a.is_empty()).unwrap_or_else(|| "build".into());
+        self.catalog.agents.iter().find(|a| a.0 == id).map(|a| a.1.clone()).unwrap_or_else(|| capital(&id))
+    }
+
+    /// "provider / Model name" for the open session's model.
+    pub fn model_label(&self) -> String {
+        let Some(m) = self.current().map(|c| c.model.clone()).filter(|m| !m.id.is_empty()) else { return "Default model".into() };
+        let name = self.catalog.models.iter().find(|x| x.0.id == m.id && x.0.provider == m.provider).map(|x| x.1.clone()).unwrap_or(m.id.clone());
+        format!("{} / {name}", m.provider)
+    }
+
+    pub fn set_agent(&mut self, agent: String) {
+        self.menu = None;
+        let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) else { return };
+        if let Some(s) = self.list.iter_mut().find(|s| s.id == id) {
+            s.agent = agent.clone();
+        }
+        self.sent.request((server, id, agent), |(server, id, agent)| server.switch_agent(&id, &agent).map_err(err));
+    }
+
+    pub fn set_model(&mut self, m: ModelRef) {
+        self.menu = None;
+        let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) else { return };
+        if let Some(s) = self.list.iter_mut().find(|s| s.id == id) {
+            s.model = m.clone();
+        }
+        self.sent.request((server, id, m), |(server, id, m)| server.switch_model(&id, &m).map_err(err));
+    }
+
+    pub fn toggle_menu(&mut self, m: Menu) {
+        self.menu = if self.menu == Some(m) { None } else { Some(m) };
+        if m == Menu::Model {
+            self.model_search = TextEdit::new("");
+            self.model_search.focused = true;
+        }
+    }
+
     /// Ctrl+. (Ctrl+Shift+. back): the session's next agent.
     pub fn cycle_agent(&mut self, back: bool) {
         let (Some(server), Some(cur)) = (self.server.clone(), self.current().cloned()) else { return };
-        let at = AGENTS.iter().position(|a| *a == cur.agent).unwrap_or(0);
-        let next = AGENTS[if back { (at + AGENTS.len() - 1) % AGENTS.len() } else { (at + 1) % AGENTS.len() }].to_string();
+        let ids = self.agent_ids();
+        let at = ids.iter().position(|a| *a == cur.agent).unwrap_or(0);
+        let next = ids[if back { (at + ids.len() - 1) % ids.len() } else { (at + 1) % ids.len() }].clone();
         if let Some(s) = self.list.iter_mut().find(|s| s.id == cur.id) {
             s.agent = next.clone();
         }
@@ -193,6 +273,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(r) = oc.list_load.take() {
         match r {
             Ok((server, list, needs)) => {
+                if oc.catalog.agents.is_empty() && !oc.catalog_load.is_pending() {
+                    oc.catalog_load.request(server.clone(), load_catalog);
+                }
                 oc.server = Some(server);
                 oc.list = list;
                 oc.needs = needs;
@@ -222,6 +305,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+    }
+    if let Some(c) = oc.catalog_load.take() {
+        oc.catalog = c;
+        changed = true;
     }
     if let Some(r) = oc.made.take() {
         match r {
@@ -259,6 +346,14 @@ pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
     if e.mods.ctrl && e.is_command('n') {
         let dir = if s.has_repo() { s.active.display().to_string() } else { std::env::var("HOME").unwrap_or_default() };
         s.oc.new_session(dir);
+        return true;
+    }
+    if e.key == Key::Escape && s.oc.menu.is_some() {
+        s.oc.menu = None;
+        return true;
+    }
+    if e.mods.ctrl && e.is_command('\'') {
+        s.oc.toggle_menu(Menu::Model);
         return true;
     }
     if e.mods.ctrl && (e.is_command('.') || e.is_command('>')) {
@@ -306,10 +401,10 @@ impl ComposerHost for State {
         self.oc.busy()
     }
     fn composer_placeholder(&self) -> String {
-        match self.oc.current() {
-            Some(c) if !c.agent.is_empty() => format!("Ask {} anything  ·  Ctrl+. switches agent", c.agent),
-            _ => "Ask anything".into(),
-        }
+        "Add follow-up, / for commands, @ for context...".into()
+    }
+    fn composer_toolbar_items(&self, _p: &session_view::palette::Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
+        crate::view::agent_toolbar(self)
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         let text = self.oc.edit.text.trim().to_owned();
@@ -339,4 +434,9 @@ impl ComposerHost for State {
         }
         false
     }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }

@@ -47,6 +47,9 @@ impl Space {
     }
 }
 
+/// Channel slash commands and what they do.
+pub const COMMANDS: &[(&str, &str)] = &[("/clear", "Clear every message in this channel")];
+
 type AgentDone = (String, i64, Result<String, String>);
 type TalkDone = (String, String, Result<String, String>);
 
@@ -311,6 +314,11 @@ impl Ws {
 
     /// Up/Down move through the suggestions, Tab or Enter takes one.
     pub fn mention_key(&mut self, key: &rune::Key) -> bool {
+        if let (Some((c, _)), rune::Key::Tab | rune::Key::Enter) = (self.command_matches().first().copied(), key) {
+            self.draft.replace_text(c.to_string());
+            self.draft.set_caret(c.len());
+            return true;
+        }
         let matches = self.mention_matches();
         if matches.is_empty() {
             return false;
@@ -328,11 +336,47 @@ impl Ws {
         true
     }
 
+    /// Slash commands matching the draft while it is one word starting with `/`.
+    pub fn command_matches(&self) -> Vec<(&'static str, &'static str)> {
+        let t = self.draft.text.trim_start();
+        if !t.starts_with('/') || t.contains(' ') {
+            return vec![];
+        }
+        COMMANDS.iter().copied().filter(|(c, _)| c.starts_with(t) && *c != t).collect()
+    }
+
+    pub fn clear_channel(&mut self, id: i64) {
+        match work::clear_channel(id) {
+            Ok(()) => {
+                self.board.messages.clear();
+                self.note = "Channel cleared".into();
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Puts `s` into the draft at the caret and focuses it (the composer's @ and / buttons).
+    pub fn insert_draft(&mut self, s: &str) {
+        let at = self.draft.range().1.min(self.draft.text.len());
+        let mut text = self.draft.text.clone();
+        let pad = if at > 0 && !text[..at].ends_with(char::is_whitespace) && s == "@" { " " } else { "" };
+        text.insert_str(at, &format!("{pad}{s}"));
+        self.draft.replace_text(text);
+        self.draft.set_caret(at + pad.len() + s.len());
+        self.draft.focused = true;
+    }
+
     /// Posts the draft and wakes the agents it addresses.
     pub fn send(&mut self) {
         let body = self.draft.text.trim().to_string();
         let Some(ch) = self.current_channel().cloned() else { return };
         if body.is_empty() {
+            return;
+        }
+        if body == "/clear" {
+            self.draft.clear();
+            self.clear_channel(ch.id);
             return;
         }
         if let Err(e) = work::post(ch.id, work::HUMAN, &body) {
