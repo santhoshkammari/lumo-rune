@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rune::tok::{self, Theme, radius, type_};
-use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{AppSpec, Cx, El, KeyEvent, ScrollSpec, Tx, TextEdit, col, row, text, text_input};
 use rune_kit::Kit;
 use rune_kit::diff::{DiffState, DiffView, FileDiff, parse};
 use ui::Kind;
@@ -40,6 +40,8 @@ struct State {
     pr_tabs: Vec<PrTab>,
     pr_cur: Option<PrTab>,
     pr_search: TextEdit,
+    show_left: bool,
+    show_right: bool,
     pr_filter: Option<prs::Status>,
     base: Option<String>,
     head: Option<String>,
@@ -109,6 +111,8 @@ impl State {
             pr_tabs: vec![],
             pr_cur: None,
             pr_search: TextEdit::new(""),
+            show_left: true,
+            show_right: true,
             pr_filter: Some(prs::Status::Open),
             base: None,
             head: None,
@@ -139,7 +143,7 @@ impl State {
             }
             Ok("pr") => {
                 s.tab = Tab::Pulls;
-                if let Some(id) = s.prs.first().map(|p| p.id) {
+                if let Some(id) = std::env::var("LUMO_PR").ok().and_then(|v| v.parse().ok()).or(s.prs.first().map(|p| p.id)) {
                     s.open_pr(id);
                 }
             }
@@ -166,7 +170,8 @@ impl State {
     fn select_repo(&mut self, path: PathBuf) {
         let config = self.config.clone();
         let repos = std::mem::take(&mut self.repos);
-        *self = State { repos, active: path.clone(), repo: path, ..State::blank(config) };
+        let (show_left, show_right) = (self.show_left, self.show_right);
+        *self = State { repos, show_left, show_right, active: path.clone(), repo: path, ..State::blank(config) };
         self.refresh();
     }
 
@@ -445,7 +450,10 @@ fn tab_bar(s: &State, t: Theme) -> El {
             }))
             .child(tab(if open > 0 { format!("Pull requests  {open}") } else { "Pull requests".into() }, "tab-prs", s.tab == Tab::Pulls, |s| s.tab = Tab::Pulls))
             .child(text(projects::name(&s.repo)).font(type_::LABEL).color(t.text_secondary)))
-        .child(ui::button("Refresh", "refresh", Kind::Secondary, t, |s| s.refresh()))
+        .child(row().gap(8.0).center_y()
+            .child(ui::button("Refresh", "refresh", Kind::Secondary, t, |s| s.refresh()))
+            .child(ui::button(if s.show_left { "Folders ✓  Ctrl+B" } else { "Folders  Ctrl+B" }, "tog-left", Kind::Secondary, t, |s| s.show_left = !s.show_left))
+            .child(ui::button(if s.show_right { "PR list ✓  Ctrl+Shift+B" } else { "PR list  Ctrl+Shift+B" }, "tog-right", Kind::Secondary, t, |s| s.show_right = !s.show_right)))
 }
 
 fn dropdown(s: &State, t: Theme, id: Dd, current: String, items: Vec<Item>, pick: fn(&mut State, String)) -> El {
@@ -735,13 +743,20 @@ fn pr_detail_view(s: &State, id: u32, t: Theme) -> El {
                 s.fail(r);
             }));
     }
+    if !open {
+        actions = actions.child(ui::button("Reopen", "reopen", Kind::Secondary, t, move |s| {
+            let r = prs::set_status(&s.repo, id, prs::Status::Open);
+            s.fail(r);
+        }));
+    }
     let head = row().w_full().gap(16.0).center_y()
         .child(col().grow(1.0).gap(3.0)
             .child(row().gap(10.0).center_y()
                 .child(text(format!("{}  #{id}", p.title)).font(type_::TITLE).color(t.text))
                 .child(ui::badge(p.status.label(), status_tint(p.status, t), t)))
             .child(text(format!("{}  →  {}    {} files changed", p.source, p.target, s.pr_files.len())).font(type_::LABEL).color(t.text_secondary)))
-        .child(actions);
+        .child(actions)
+        .child(ui::button("Close tab", "close-tab", Kind::Secondary, t, move |s| s.close_pr_tab(PrTab::Pr(id))));
     let mut files = col().gap(2.0);
     for (i, f) in s.pr_files.iter().enumerate() {
         let (plus, minus) = line_counts(f);
@@ -771,14 +786,14 @@ fn pr_detail_view(s: &State, id: u32, t: Theme) -> El {
         .child(ui::section(&format!("Files changed  {}", s.pr_files.len()), t))
         .child(files.scroll(ScrollSpec::default()).shrink().min_h(0.0));
     let diff = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, &Kit::neutral(true));
-    let mut body = col().grow(1.0).min_h(0.0).gap(14.0);
+    let mut body = col().grow(1.0).min_h(0.0).min_w(0.0).gap(14.0);
     if let Some(review) = s.reviews.get(&id) {
         body = body.child(ui::card(t).w_full().padding(14.0).gap(6.0).max_h(180.0)
             .child(ui::section("AI review", t))
             .child(col().child(text(review.clone()).font(type_::BODY).color(t.text)).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
     }
-    body = body.child(row().grow(1.0).min_h(0.0).gap(16.0).child(left).child(diff.grow(1.0)));
-    col().grow(1.0).min_h(0.0).gap(14.0).child(head).child(body)
+    body = body.child(row().grow(1.0).min_h(0.0).min_w(0.0).gap(16.0).child(left).child(diff.grow(1.0).min_w(0.0)));
+    col().grow(1.0).min_h(0.0).min_w(0.0).gap(14.0).child(head).child(body)
 }
 
 fn pr_hint(t: Theme) -> El {
@@ -794,7 +809,8 @@ fn pulls_view(s: &State, t: Theme) -> El {
         None => pr_hint(t),
     };
     let center = col().grow(1.0).min_h(0.0).min_w(0.0).gap(14.0).child(pr_tab_strip(s, t)).child(body);
-    row().grow(1.0).min_h(0.0).gap(16.0).child(center).child(pr_sidebar(s, t))
+    let r = row().grow(1.0).min_h(0.0).min_w(0.0).gap(16.0).child(center);
+    if s.show_right { r.child(pr_sidebar(s, t)) } else { r }
 }
 
 fn welcome(t: Theme) -> El {
@@ -813,15 +829,29 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             Tab::Code => code_view(s, t),
             Tab::Pulls => pulls_view(s, t),
         };
-        col().grow(1.0).min_h(0.0).gap(16.0).child(tab_bar(s, t)).child(body)
+        col().grow(1.0).min_h(0.0).min_w(0.0).gap(16.0).child(tab_bar(s, t)).child(body)
     };
     let footer = row().w_full().h(20.0).center_y().child(text(s.status.clone()).font(type_::LABEL).color(ui::bad()));
-    let main = col().grow(1.0).min_h(0.0).padding(20.0).gap(10.0).child(content).child(footer);
-    row().w_full().h_full().fill(t.bg).child(sidebar(s, t)).child(main)
+    let main = col().grow(1.0).min_h(0.0).min_w(0.0).padding(20.0).gap(10.0).child(content).child(footer);
+    let r = row().w_full().h_full().fill(t.bg);
+    let r = if s.show_left { r.child(sidebar(s, t)) } else { r };
+    r.child(main)
+}
+
+fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
+    if !e.mods.ctrl || e.mods.alt || !e.is_command('b') {
+        if e.mods.ctrl && e.is_command('w') {
+            if let Some(cur) = s.pr_cur { s.close_pr_tab(cur); return true; }
+        }
+        return false;
+    }
+    if e.mods.shift { s.show_right = !s.show_right } else { s.show_left = !s.show_left }
+    true
 }
 
 fn main() {
     rune::run(AppSpec::<State> {
+        on_key: Some(on_key),
         scenes: &[("default", |_| {})],
         ..AppSpec::new("Lumo", (1360.0, 800.0), State::new, view)
     });
