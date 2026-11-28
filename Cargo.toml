@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e", default-features = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e", default-features = true, features = ["markdown"] }
 serde_json = "1.0.154"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
