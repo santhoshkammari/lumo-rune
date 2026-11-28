@@ -131,26 +131,34 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (time, date) = work::local_clock(now);
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
-    let mut usage = col().gap(2.0);
+    let mut usage = col().w_full().gap(8.0);
     if let Ok(list) = &s.ws.usage {
-        for u in list {
-            if let Some((name, pct, _)) = u.windows.first() {
+        for u in list.iter().filter(|u| !u.windows.is_empty()) {
+            let mut bars = row().w_full().gap(10.0);
+            for (name, pct, _) in &u.windows {
                 let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
-                usage = usage.child(row().gap(4.0).center_y().child(dot(ink))
-                    .child(text(format!("{} {} {pct:.0}%", u.provider.split_whitespace().next().unwrap_or(""), name.split_whitespace().next().unwrap_or(""))).font(k.ty.small).color(k.c.text_muted)));
+                let label = if name.contains('_') { "month".to_string() } else { name.clone() };
+                bars = bars.child(col().grow(1.0).min_w(0.0).gap(3.0)
+                    .child(row().w_full().child(text(label).font(k.ty.small).color(k.c.text_faint)).child(el().grow(1.0))
+                        .child(text(format!("{pct:.0}%")).font(k.ty.small_medium).color(k.c.text_muted)))
+                    .child(row().w_full().h(4.0).radius(2.0).fill(k.c.layer_02)
+                        .child(el().h(4.0).radius(2.0).w_frac((*pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink))));
             }
+            let name = u.provider.split([' ', '/']).next().unwrap_or("").to_string();
+            usage = usage.child(col().w_full().gap(4.0).child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(bars));
         }
     }
-    let card = col().grow(1.0).min_w(0.0).gap(2.0)
-        .child(usage)
+    let card = col().grow(1.0).min_w(0.0).gap(4.0)
         .child(row().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
             .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate()))
         .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
         .child(text(date).font(k.ty.small).color(k.c.text_faint));
     let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).label("Settings").help("Settings")
         .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
-    col().w_full().padding(8.0).child(row().w_full().padding(12.0).gap(8.0).items_end().radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak)
-        .child(card).child(gear))
+    col().w_full().px(16.0).pt(14.0).pb(14.0).gap(14.0)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(usage)
+        .child(row().w_full().gap(8.0).items_end().child(card).child(gear))
 }
 
 pub(super) fn space_view(s: &State, k: &Kit) -> El {
@@ -242,7 +250,6 @@ fn channel_view(s: &State, k: &Kit) -> El {
     let input = chat_input(&ws.draft, format!("Message {title}")).on_edit(|s: &mut State| &mut s.ws.draft)
         .on_key(|s: &mut State, ev, _| s.ws.mention_key(&ev.key))
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
-    let send = send_button("send", k, |s: &mut State| s.ws.send());
     let tools = vec![
         chat_tool("@", "Tag an agent", "draft-at".into(), k, |s: &mut State| s.ws.insert_draft("@")),
         chat_tool("/", "Commands: /clear", "draft-slash".into(), k, |s: &mut State| {
@@ -285,7 +292,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         }
         composer = composer.child(menu);
     }
-    let composer = composer.child(composer_box(input, tools, send, k));
+    let composer = composer.child(composer_box(input, tools, k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
@@ -558,10 +565,9 @@ fn chat_view(s: &State, k: &Kit) -> El {
     }
     let input = chat_input(&ws.chat_draft, "Message Lumo".into()).on_edit(|s: &mut State| &mut s.ws.chat_draft)
         .on_submit(|s: &mut State, _| s.ws.send_chat()).build(k).key("chat-draft");
-    let send = send_button("chat-send", k, |s: &mut State| s.ws.send_chat());
     let new = Button::new("New chat").variant(ButtonVariant::Ghost).icon(&glyphs::PLUS).on_press(|s: &mut State| s.ws.new_chat()).build(k).key("chat-new");
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], send, k))))
+        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], k))))
 }

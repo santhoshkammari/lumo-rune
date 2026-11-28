@@ -43,7 +43,8 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
 }
 
 fn trigger(label: String, key: &str, k: &Kit, m: Menu) -> El {
-    Button::new(label).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).icon(&glyphs::CHEVRON_DOWN)
+    Button::new(label.clone()).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label_with(move |ty, ink| row().gap(4.0).center_y().child(text(label).font(ty).color(ink)).child(icon(&glyphs::CHEVRON_DOWN, 12.0).color(ink)))
         .on_press(move |s: &mut State| s.oc.toggle_menu(m)).build(k).key(key.to_string())
 }
 
@@ -52,13 +53,24 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
     let k = Kit::neutral(true);
     let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Add")
         .on_press(|s: &mut State| s.oc.toggle_menu(Menu::Plus)).build(&k).key("oc-plus");
-    vec![
+    let mut items = vec![
         plus,
         trigger(s.oc.agent_name(), "oc-agent", &k, Menu::Agent),
         trigger(short(&s.oc.model_label(), 60), "oc-model", &k, Menu::Model),
-        el().grow(1.0).h(28.0),
-    ]
+    ];
+    let (efforts, cur) = s.oc.efforts();
+    if !efforts.is_empty() {
+        items.push(trigger(if cur.is_empty() { "Default".into() } else { capital(&cur) }, "oc-effort", &k, Menu::Effort));
+    }
+    items.push(el().grow(1.0).h(28.0));
+    items
 }
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 
 fn menu_row(label: String, hint: String, on: bool, key: String, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
     let mut r = row().w_full().gap(10.0).px(10.0).py(6.0).center_y().radius(k.radius.sm)
@@ -93,6 +105,14 @@ fn menu_view(s: &State, m: Menu, k: &Kit) -> El {
             }
             c = c.child(caption("Ctrl+. next agent", k).px(10.0).py(4.0));
         }
+        Menu::Effort => {
+            let (efforts, cur) = oc.efforts();
+            c = c.child(menu_row("Default".into(), String::new(), cur.is_empty(), "oc-ef-default".into(), k, |s: &mut State| s.oc.set_effort(String::new())));
+            for e in efforts {
+                let pick = e.clone();
+                c = c.child(menu_row(capital(&e), String::new(), e == cur, format!("oc-ef-{e}"), k, move |s: &mut State| s.oc.set_effort(pick.clone())));
+            }
+        }
         Menu::Model => {
             let needle = oc.model_search.text.to_lowercase();
             c = c.child(TextInput::new(&oc.model_search).placeholder("Search models").on_edit(|s: &mut State| &mut s.oc.model_search).build(k).key("oc-model-search"));
@@ -105,7 +125,7 @@ fn menu_view(s: &State, m: Menu, k: &Kit) -> El {
             c = c.child(list.scroll(ScrollSpec::default()).max_h(320.0));
         }
     }
-    row().w_full().max_w(820.0).px(16.0).child(c)
+    row().w_full().px(28.0).child(c)
 }
 
 pub(super) fn sessions(s: &State, k: &Kit) -> El {
