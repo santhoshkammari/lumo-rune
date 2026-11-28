@@ -79,9 +79,75 @@ pub fn remove_worktree(repo: &Path, path: &Path) -> Result<(), String> {
     git(repo, &["worktree", "remove", &path.to_string_lossy()]).map(|_| ())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub code: String,
+}
+
+pub fn parse_status(porcelain: &str) -> Vec<Change> {
+    porcelain
+        .lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| {
+            let (x, y) = (l.as_bytes()[0] as char, l.as_bytes()[1] as char);
+            let path = l[3..].rsplit(" -> ").next().unwrap_or("").trim_matches('"').to_string();
+            Change { path, staged: x != ' ' && x != '?', unstaged: y != ' ', code: format!("{x}{y}") }
+        })
+        .collect()
+}
+
+pub fn changes(tree: &Path) -> Result<Vec<Change>, String> {
+    git(tree, &["status", "--porcelain", "-uall"]).map(|s| parse_status(&s))
+}
+
+pub fn stage(tree: &Path, path: &str) -> Result<(), String> {
+    git(tree, &["add", "--", path]).map(|_| ())
+}
+
+pub fn unstage(tree: &Path, path: &str) -> Result<(), String> {
+    git(tree, &["reset", "-q", "--", path]).map(|_| ())
+}
+
+pub fn commit(tree: &Path, message: &str) -> Result<(), String> {
+    if message.trim().is_empty() {
+        return Err("write a commit message first".into());
+    }
+    git(tree, &["commit", "-q", "-m", message]).map(|_| ())
+}
+
+/// The patch for one file: staged changes when `staged`, else the working tree
+/// (untracked files diff against nothing).
+pub fn file_patch(tree: &Path, change: &Change) -> String {
+    if change.code == "??" {
+        return git(tree, &["diff", "--no-index", "--", "/dev/null", &change.path]).unwrap_or_else(|_| {
+            // `--no-index` exits 1 when files differ, which `git` reports as an error.
+            let out = Command::new("git").arg("-C").arg(tree).args(["diff", "--no-index", "--", "/dev/null", &change.path]).output();
+            out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+        });
+    }
+    let args: &[&str] = if change.staged && !change.unstaged { &["diff", "--cached", "--", &change.path] } else { &["diff", "HEAD", "--", &change.path] };
+    git(tree, args).unwrap_or_default()
+}
+
+pub fn range_patch(repo: &Path, target: &str, source: &str) -> String {
+    git(repo, &["diff", &format!("{target}...{source}")]).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_status_codes() {
+        let c = parse_status("M  a.rs\n M b.rs\n?? c.rs\nR  old -> new.rs\n");
+        assert!(c[0].staged && !c[0].unstaged);
+        assert!(!c[1].staged && c[1].unstaged);
+        assert_eq!(c[2].code, "??");
+        assert_eq!(c[3].path, "new.rs");
+    }
 
     #[test]
     fn parses_porcelain_output() {
