@@ -55,6 +55,7 @@ pub struct Ws {
     pub board_load: Latest<Board>,
     pub board_at: Instant,
     pub draft: TextEdit,
+    pub mention_pick: usize,
     pub running: Vec<(String, i64)>,
     done_tx: Sender<AgentDone>,
     done_rx: Receiver<AgentDone>,
@@ -119,6 +120,7 @@ impl Default for Ws {
             board_load: Latest::default(),
             board_at: Instant::now(),
             draft: TextEdit::new(""),
+            mention_pick: 0,
             running: vec![],
             done_tx,
             done_rx,
@@ -271,6 +273,57 @@ impl Ws {
 
     pub fn current_channel(&self) -> Option<&work::Channel> {
         self.board.channels.iter().find(|c| Some(c.id) == self.channel)
+    }
+
+    /// The `@word` being typed at the caret: its byte start and the word after `@`.
+    pub fn mention_query(&self) -> Option<(usize, String)> {
+        let caret = self.draft.range().1.min(self.draft.text.len());
+        let before = &self.draft.text[..caret];
+        let at = before.rfind('@')?;
+        let word = &before[at + 1..];
+        let starts_word = at == 0 || before[..at].ends_with(char::is_whitespace);
+        (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, word.to_lowercase()))
+    }
+
+    /// Board members matching the `@word` at the caret, agents first.
+    pub fn mention_matches(&self) -> Vec<Member> {
+        let Some((_, q)) = self.mention_query() else { return vec![] };
+        let mut m: Vec<Member> = self.board.members.iter()
+            .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
+            .cloned().collect();
+        m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
+        m.truncate(6);
+        m
+    }
+
+    /// Replaces the `@word` at the caret with `@handle `.
+    pub fn accept_mention(&mut self, handle: &str) {
+        let Some((at, _)) = self.mention_query() else { return };
+        let caret = self.draft.range().1.min(self.draft.text.len());
+        let mut text = self.draft.text.clone();
+        text.replace_range(at..caret, &format!("@{handle} "));
+        self.draft.replace_text(text);
+        self.draft.set_caret(at + handle.len() + 2);
+        self.mention_pick = 0;
+    }
+
+    /// Up/Down move through the suggestions, Tab or Enter takes one.
+    pub fn mention_key(&mut self, key: &rune::Key) -> bool {
+        let matches = self.mention_matches();
+        if matches.is_empty() {
+            return false;
+        }
+        let n = matches.len();
+        match key {
+            rune::Key::Up => self.mention_pick = (self.mention_pick + n - 1) % n,
+            rune::Key::Down => self.mention_pick = (self.mention_pick + 1) % n,
+            rune::Key::Tab | rune::Key::Enter => {
+                let h = matches[self.mention_pick.min(n - 1)].handle.clone();
+                self.accept_mention(&h);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Posts the draft and wakes the agents it addresses.

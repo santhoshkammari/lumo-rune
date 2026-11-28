@@ -230,10 +230,30 @@ fn channel_view(s: &State, k: &Kit) -> El {
         }
     }
     let input = TextInput::new(&ws.draft).placeholder(format!("Message {title}")).height(44.0).on_edit(|s: &mut State| &mut s.ws.draft)
+        .on_key(|s: &mut State, ev, _| s.ws.mention_key(&ev.key))
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
     let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
         .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send()).build(k).key("send");
-    let composer = col().w_full().px(16.0).pb(14.0).pt(4.0).child(composer_box(input, send, "", k));
+    let mut composer = col().w_full().px(16.0).pb(14.0).pt(4.0).gap(6.0);
+    let matches = ws.mention_matches();
+    if !matches.is_empty() {
+        let pick = ws.mention_pick.min(matches.len() - 1);
+        let mut menu = col().w_full().padding(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
+        for (i, m) in matches.iter().enumerate() {
+            let h = m.handle.clone();
+            let mut r = row().w_full().gap(8.0).px(8.0).py(5.0).center_y().radius(k.radius.sm)
+                .child(avatar(&m.handle, 20.0, k))
+                .child(text(format!("@{}", m.handle)).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(m.display.clone()).font(k.ty.small).color(k.c.text_muted))
+                .on_press(move |s: &mut State| s.ws.accept_mention(&h)).key(format!("mention-{i}"));
+            if i == pick {
+                r = r.fill(k.c.layer_03);
+            }
+            menu = menu.child(r);
+        }
+        composer = composer.child(menu);
+    }
+    let composer = composer.child(composer_box(input, send, "", k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
