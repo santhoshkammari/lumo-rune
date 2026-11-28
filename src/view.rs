@@ -3,7 +3,10 @@
 
 use std::path::PathBuf;
 
-use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, row, text};
+use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, oklch, row, text};
+
+#[path = "space_view.rs"]
+mod space_view;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, glyphs};
@@ -180,6 +183,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder");
     let new_pr = SidebarRow::new("New pull request").icon(&PULL).height(32.0)
         .on_select(|s: &mut State, _| s.open_tab(Pane::New)).build(k).key("side-new-pr");
+    let (nav, chans, dms) = space_view::space_rows(s, k);
     let mut section = SidebarSection::new("Folders").count(s.repos.len());
     for p in &s.repos {
         section = section.rows(folder_rows(s, p, k));
@@ -191,6 +195,13 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .footer(foot);
     if s.has_repo() {
         sb = sb.header(new_pr);
+    }
+    sb = sb.section(SidebarSection::new("Spaces").rows(nav));
+    if !chans.is_empty() {
+        sb = sb.section(SidebarSection::new("Channels").count(chans.len()).rows(chans));
+    }
+    if !dms.is_empty() {
+        sb = sb.section(SidebarSection::new("Direct messages").count(dms.len()).rows(dms));
     }
     if s.repos.is_empty() {
         sb = sb.child(empty("No folders yet", "Add a git folder to start.", k));
@@ -793,6 +804,9 @@ fn nothing_open(k: &Kit) -> El {
 }
 
 fn center(s: &State, k: &Kit) -> El {
+    if s.ws.space != crate::space::Space::Code {
+        return space_view::space_view(s, k);
+    }
     if !s.has_repo() {
         return col().w_full().h_full().padding(8.0).child(welcome(k));
     }
