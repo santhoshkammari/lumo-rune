@@ -46,6 +46,45 @@ pub fn ensure_repo(path: &Path) -> Result<(), String> {
     crate::git::git(path, &["init", "-q"]).map(|_| ())
 }
 
+fn unique_sibling(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let base = name(path);
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 { "copy".to_string() } else { format!("copy{n}") };
+        let candidate = parent.join(format!("{base}-{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Copies the whole folder, uncommitted work included, next to the original.
+pub fn duplicate(path: &Path) -> Result<PathBuf, String> {
+    let dest = unique_sibling(path);
+    let out = Command::new("cp").arg("-a").arg(path).arg(&dest).output().map_err(|e| format!("cp: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(dest)
+}
+
+/// Renames the folder on disk and reconnects its worktrees.
+pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name.contains('/') {
+        return Err("Pick a name without slashes.".into());
+    }
+    let dest = path.parent().unwrap_or(Path::new(".")).join(new_name);
+    if dest.exists() {
+        return Err(format!("{} already exists.", dest.display()));
+    }
+    std::fs::rename(path, &dest).map_err(|e| e.to_string())?;
+    let _ = crate::git::git(&dest, &["worktree", "repair"]);
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +97,23 @@ mod tests {
         save(&file, &[dir.clone(), dir.join("gone")]);
         assert_eq!(load(&file), vec![dir.clone()]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicates_and_renames_a_folder() {
+        let root = std::env::temp_dir().join(format!("lumo-dup-{}", std::process::id()));
+        let src = root.join("proj");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "x").unwrap();
+        let copy = duplicate(&src).unwrap();
+        assert_eq!(copy, root.join("proj-copy"));
+        assert!(copy.join("a.txt").exists());
+        assert_eq!(duplicate(&src).unwrap(), root.join("proj-copy2"));
+        let moved = rename(&copy, "renamed").unwrap();
+        assert!(moved.join("a.txt").exists() && !copy.exists());
+        assert!(rename(&moved, "a/b").is_err());
+        assert!(rename(&moved, "proj").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
