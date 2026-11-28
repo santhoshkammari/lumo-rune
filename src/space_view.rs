@@ -1,6 +1,7 @@
 //! Views for the workspace spaces: channels, dash, chat, settings, and the sidebar's clock card.
 
 use super::*;
+use rune_kit::Markdown;
 use crate::space::{Space, Tab};
 use crate::work::{self, HUMAN};
 
@@ -173,7 +174,7 @@ fn header(title: String, sub: String, k: &Kit) -> El {
 
 fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
     let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
-    let body = text(m.body.clone()).font(k.ty.ui).color(k.c.text_base).wrap();
+    let body = Markdown::new(m.body.clone()).hard_breaks(true).build(k);
     let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
     if !grouped {
         c = c.child(row().gap(8.0).center_y()

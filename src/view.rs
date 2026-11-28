@@ -9,7 +9,7 @@ use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, okl
 mod space_view;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, glyphs};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextInput, glyphs};
 
 use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
 
@@ -716,7 +716,7 @@ fn bubble(author: &str, body: &str, k: &Kit) -> El {
         .child(row().size(24.0, 24.0).center().radius(12.0).fill(k.c.layer_03).child(text(initial).font(k.ty.small_medium).color(k.c.text_base)))
         .child(col().grow(1.0).min_w(0.0).padding(10.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
             .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
-            .child(text(if body.trim().is_empty() { "No description.".to_string() } else { body.to_string() }).font(k.ty.ui).color(k.c.text_base).wrap()))
+            .child(Markdown::new(if body.trim().is_empty() { "No description.".to_string() } else { body.to_string() }).hard_breaks(true).build(k)))
 }
 
 fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
