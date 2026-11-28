@@ -1,0 +1,688 @@
+//! The window, built from rune-kit's shell: a folder sidebar, a tab strip over the center, and a
+//! pull request panel on the right.
+
+use std::path::PathBuf;
+
+use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, row, text};
+use rune_kit::diff::{DiffView, FileDiff};
+use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, glyphs};
+
+use crate::{Dd, Item, Pane, State, git, projects, prs};
+
+static DOTS: Icon = Icon {
+    name: "lumo-dots",
+    view: 16.0,
+    body: r#"<circle cx="3.5" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.5" cy="8" r="1.2" fill="currentColor"/>"#,
+};
+static BRANCH: Icon = Icon {
+    name: "lumo-branch",
+    view: 16.0,
+    body: r#"<circle cx="5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 5.4V10.6M11 7.1C11 9 9 9.5 5.6 10.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
+};
+static PULL: Icon = Icon {
+    name: "lumo-pull",
+    view: 16.0,
+    body: r#"<circle cx="4.5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M4.5 5.4V10.6M11.5 10.6V6.5C11.5 5.4 10.8 4.5 9.5 4.5H7.5M8.8 3L7.3 4.5L8.8 6" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static REFRESH: Icon = Icon {
+    name: "lumo-refresh",
+    view: 16.0,
+    body: r#"<path d="M12.5 8A4.5 4.5 0 1 1 11.2 4.8M12.5 3V5.5H10" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+
+fn green() -> Color {
+    rune::oklch(0.80, 0.15, 150.0)
+}
+fn red() -> Color {
+    rune::oklch(0.65, 0.21, 25.0)
+}
+fn amber() -> Color {
+    rune::oklch(0.83, 0.13, 90.0)
+}
+fn violet() -> Color {
+    rune::oklch(0.71, 0.16, 295.0)
+}
+
+fn status_ink(st: prs::Status, k: &Kit) -> Color {
+    match st {
+        prs::Status::Open => green(),
+        prs::Status::Merged => violet(),
+        prs::Status::Closed => k.c.text_faint,
+    }
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+}
+
+fn file_name(f: &FileDiff) -> String {
+    f.new_path.clone().or_else(|| f.old_path.clone()).unwrap_or_default()
+}
+
+fn line_counts(f: &FileDiff) -> (usize, usize) {
+    let patch = f.patch();
+    let plus = patch.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count();
+    let minus = patch.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count();
+    (plus, minus)
+}
+
+/// A rounded pane on the window's deep background, like OpenCode's panels.
+fn panel(k: &Kit) -> El {
+    col().radius(k.radius.lg).fill(k.c.bg_base).border(1.0, k.c.border_weak).min_w(0.0).min_h(0.0)
+}
+
+fn caption(label: &str, k: &Kit) -> El {
+    text(label.to_string()).font(k.ty.small_medium).color(k.c.text_faint)
+}
+
+fn dot(color: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(color)
+}
+
+fn pill(label: String, color: Color, k: &Kit) -> El {
+    row().h(20.0).px(8.0).gap(6.0).center_y().radius(10.0).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(dot(color))
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_base))
+}
+
+fn field(edit: &TextEdit, hint: &str, pick: fn(&mut State) -> &mut TextEdit) -> TextInput {
+    TextInput::new(edit).placeholder(hint).label(hint).height(32.0).on_edit(pick)
+}
+
+fn search(edit: &TextEdit, key: &str, hint: &str, k: &Kit, pick: fn(&mut State) -> &mut TextEdit) -> El {
+    field(edit, hint, pick).leading_icon(&glyphs::SEARCH).clear_button().build(k).key(key.to_string())
+}
+
+fn empty(title: &str, body: &str, k: &Kit) -> El {
+    col().w_full().py(28.0).gap(6.0).items_center()
+        .child(text(title.to_string()).font(k.ty.ui_medium).color(k.c.text_muted))
+        .child(text(body.to_string()).font(k.ty.small).color(k.c.text_faint))
+}
+
+// ---------- left: folders ----------
+
+fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
+    let on = *p == s.repo;
+    let menu_open = s.menu.as_ref() == Some(p);
+    let parent = p.parent().map(|d| d.display().to_string().replace(&std::env::var("HOME").unwrap_or_default(), "~")).unwrap_or_default();
+    let dots_path = p.clone();
+    let dots = IconButton::new(&DOTS)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(menu_open)
+        .label("Folder actions")
+        .on_press(move |s: &mut State| {
+            s.menu = if s.menu.as_ref() == Some(&dots_path) { None } else { Some(dots_path.clone()) };
+            s.renaming = None;
+        })
+        .build(k)
+        .key(format!("dots-{}", p.display()));
+    let open = p.clone();
+    let mut r = SidebarRow::new(projects::name(p))
+        .icon(if on { &glyphs::FOLDER_OPEN } else { &glyphs::FOLDER })
+        .subtitle(short(&parent, 30))
+        .height(42.0)
+        .selected(on)
+        .trailing(dots)
+        .on_select(move |s: &mut State, _| {
+            if s.repo != open {
+                s.select_repo(open.clone());
+            }
+        });
+    if s.renaming.as_ref() == Some(p) {
+        let ren = p.clone();
+        r = r.renaming(&s.rename_input, |s: &mut State| &mut s.rename_input, move |s: &mut State, _| s.rename_repo(&ren), |s: &mut State, _| s.renaming = None);
+    }
+    let mut out = vec![r.build(k).key(format!("repo-{}", p.display()))];
+    if menu_open && s.renaming.is_none() {
+        let (dup, ren, rm) = (p.clone(), p.clone(), p.clone());
+        out.push(SidebarRow::new("Duplicate").icon(&glyphs::COPY).depth(1).height(30.0)
+            .on_select(move |s: &mut State, _| {
+                s.menu = None;
+                s.duplicate_repo(&dup);
+            }).build(k).key(format!("dup-{}", p.display())));
+        out.push(SidebarRow::new("Rename").icon(&glyphs::CURSOR_TEXT).depth(1).height(30.0)
+            .on_select(move |s: &mut State, _| {
+                let mut edit = TextEdit::new(projects::name(&ren));
+                edit.anchor = 0;
+                edit.focused = true;
+                s.rename_input = edit;
+                s.renaming = Some(ren.clone());
+            }).build(k).key(format!("ren-{}", p.display())));
+        out.push(SidebarRow::new("Remove from Lumo").icon(&glyphs::CLOSE).depth(1).height(30.0)
+            .on_select(move |s: &mut State, _| {
+                s.menu = None;
+                s.close_repo(&rm);
+            }).build(k).key(format!("rm-{}", p.display())));
+    }
+    out
+}
+
+fn sidebar(s: &State, k: &Kit) -> El {
+    let add = SidebarRow::new("Add folder").icon(&glyphs::PLUS).height(32.0)
+        .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder");
+    let new_pr = SidebarRow::new("New pull request").icon(&PULL).height(32.0)
+        .on_select(|s: &mut State, _| s.open_tab(Pane::New)).build(k).key("side-new-pr");
+    let mut section = SidebarSection::new("Folders").count(s.repos.len());
+    for p in &s.repos {
+        section = section.rows(folder_rows(s, p, k));
+    }
+    let foot = row().w_full().px(10.0).py(6.0).gap(8.0).center_y()
+        .child(text("Ctrl+B folders · Ctrl+Shift+B pulls").font(k.ty.small).color(k.c.text_faint));
+    let mut sb = Sidebar::new().label("Folders").inset(0.0).header_gap(2.0).header_padding(0.0, 14.0).row_gap(2.0)
+        .header(add)
+        .footer(foot);
+    if s.has_repo() {
+        sb = sb.header(new_pr);
+    }
+    if s.repos.is_empty() {
+        sb = sb.child(empty("No folders yet", "Add a git folder to start.", k));
+    } else {
+        sb = sb.section(section);
+    }
+    sb.build(k)
+}
+
+// ---------- right: pull requests ----------
+
+fn pr_row(s: &State, p: &prs::LocalPr, k: &Kit) -> El {
+    let id = p.id;
+    let on = s.cur == Some(Pane::Pr(id));
+    let stat = Badge::new(p.status.label()).variant(if p.status == prs::Status::Open { BadgeVariant::Accent } else { BadgeVariant::Subtle }).build(k);
+    SidebarRow::new(format!("#{id}  {}", p.title))
+        .icon(&PULL)
+        .subtitle(format!("{} → {}", short(&p.source, 18), short(&p.target, 14)))
+        .height(46.0)
+        .selected(on)
+        .trailing(stat)
+        .on_select(move |s: &mut State, _| s.open_tab(Pane::Pr(id)))
+        .build(k)
+        .key(format!("pr-{id}"))
+}
+
+fn pr_panel(s: &State, k: &Kit) -> El {
+    let needle = s.pr_search.text.to_lowercase();
+    let count = |st| s.prs.iter().filter(|p| p.status == st).count();
+    let chip = |label: String, key: &'static str, on: bool, pick: Option<prs::Status>| {
+        Button::new(label)
+            .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.pr_filter = pick)
+            .build(k)
+            .key(key)
+    };
+    let filters = row().w_full().gap(4.0)
+        .child(chip(format!("Open {}", count(prs::Status::Open)), "f-open", s.pr_filter == Some(prs::Status::Open), Some(prs::Status::Open)))
+        .child(chip(format!("Merged {}", count(prs::Status::Merged)), "f-merged", s.pr_filter == Some(prs::Status::Merged), Some(prs::Status::Merged)))
+        .child(chip(format!("Closed {}", count(prs::Status::Closed)), "f-closed", s.pr_filter == Some(prs::Status::Closed), Some(prs::Status::Closed)))
+        .child(chip(format!("All {}", s.prs.len()), "f-all", s.pr_filter.is_none(), None));
+    let shown: Vec<&prs::LocalPr> = s.prs.iter().rev()
+        .filter(|p| s.pr_filter.is_none() || s.pr_filter == Some(p.status))
+        .filter(|p| needle.is_empty() || format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase().contains(&needle))
+        .collect();
+    let mut list = col().w_full().gap(2.0);
+    if shown.is_empty() {
+        list = list.child(empty("No pull requests", "Nothing matches this filter.", k));
+    }
+    for p in shown {
+        list = list.child(pr_row(s, p, k));
+    }
+    let head = row().w_full().h(36.0).center_y().gap(8.0)
+        .child(text("Pull requests").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(el().grow(1.0))
+        .child(IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+            .label("New pull request").help("New pull request")
+            .on_press(|s: &mut State| s.open_tab(Pane::New)).build(k).key("new-pr"));
+    col().key("pr-panel").w_full().h_full().px(12.0).pt(8.0).pb(12.0).gap(10.0)
+        .child(head)
+        .child(search(&s.pr_search, "pr-search", "Search pull requests", k, |s| &mut s.pr_search))
+        .child(filters)
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+// ---------- center: tabs ----------
+
+fn tab_title(s: &State, p: Pane) -> (String, &'static Icon) {
+    match p {
+        Pane::Code => ("Code".into(), &glyphs::FILE_CODE),
+        Pane::New => ("New pull request".into(), &glyphs::PLUS),
+        Pane::Pr(id) => {
+            let t = s.prs.iter().find(|x| x.id == id).map(|x| short(&x.title, 22)).unwrap_or_default();
+            (format!("#{id} {t}"), &PULL)
+        }
+        Pane::Launch(_) => ("New tab".into(), &glyphs::SEARCH),
+    }
+}
+
+fn tab_strip(s: &State, k: &Kit) -> El {
+    let ids: Vec<String> = s.tabs.iter().map(|t| t.id()).collect();
+    let titles: Vec<(String, &'static Icon)> = s.tabs.iter().map(|t| tab_title(s, *t)).collect();
+    let items = ids.iter().zip(&titles).map(|(id, (title, ic))| TabItem::new(id.as_str(), title.as_str()).icon(ic).closable(true));
+    let cur = s.cur.map(|c| c.id());
+    let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label("New tab").help("New tab").shortcut("Ctrl+T")
+        .on_press(|s: &mut State| s.new_launcher()).build(k).key("tab-plus");
+    TabStrip::new("tabs", TabOrientation::Horizontal)
+        .tabs(items)
+        .active(cur.as_deref())
+        .trailing_action(plus)
+        .on_select(|s: &mut State, id: &str, _| {
+            if let Some(p) = Pane::parse(id) {
+                s.open_tab(p);
+            }
+        })
+        .on_close(|s: &mut State, id: &str, _| {
+            if let Some(p) = Pane::parse(id) {
+                s.close_tab(p);
+            }
+        })
+        .build(k)
+}
+
+fn dropdown(s: &State, k: &Kit, id: Dd, glyph: &'static Icon, current: String, items: Vec<Item>, pick: fn(&mut State, String)) -> El {
+    let open = s.dd == Some(id);
+    let trigger = row().key(format!("dd-{}", id.key())).w_full().h(32.0).px(10.0).gap(8.0).center_y().radius(k.radius.md)
+        .fill(k.c.layer_01).border(1.0, if open { k.c.border_focus } else { k.c.border_weak })
+        .hover(k.c.layer_02)
+        .child(icon(glyph, 16.0).color(k.c.icon_muted))
+        .child(text(current).font(k.ty.ui).color(k.c.text_base).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(icon(if open { &glyphs::CHEVRON_UP } else { &glyphs::CHEVRON_DOWN }, 14.0).color(k.c.icon_faint))
+        .on_press(move |s: &mut State| s.toggle_dd(id));
+    let mut block = col().w_full().gap(6.0).child(trigger);
+    if open {
+        let needle = s.dd_search.text.to_lowercase();
+        let hits: Vec<&Item> = items.iter()
+            .filter(|i| needle.is_empty() || i.label.to_lowercase().contains(&needle) || i.tag.as_deref().is_some_and(|g| g.to_lowercase().contains(&needle)))
+            .collect();
+        let total = hits.len();
+        let mut list = col().w_full().gap(1.0);
+        for it in hits.into_iter().take(80) {
+            let value = it.value.clone();
+            let mut line = row().key(format!("dd-{}-{}", id.key(), it.value)).w_full().h(30.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
+                .hover(k.c.layer_02)
+                .child(icon(glyph, 14.0).color(k.c.icon_faint))
+                .child(text(it.label.clone()).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).truncate());
+            line = line.child(el().grow(1.0));
+            if let Some(tag) = &it.tag {
+                line = line.child(Badge::new(tag.clone()).variant(BadgeVariant::Subtle).build(k));
+            }
+            list = list.child(line.on_press(move |s: &mut State| {
+                pick(s, value.clone());
+                s.dd = None;
+                s.dd_search.clear();
+            }));
+        }
+        if total == 0 {
+            list = list.child(empty("No match", "Try another name.", k));
+        } else if total > 80 {
+            list = list.child(row().px(8.0).h(26.0).center_y().child(caption(&format!("{} more, keep typing", total - 80), k)));
+        }
+        let menu = col().w_full().padding(6.0).gap(6.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_base)
+            .child(search(&s.dd_search, "dd-search", "Search branches and worktrees", k, |s| &mut s.dd_search))
+            .child(list.scroll(ScrollSpec::default()).shrink().max_h(280.0));
+        block = block.child(k.elevate(menu, &k.elevation.floating));
+    }
+    block
+}
+
+fn change_row(c: &git::Change, selected: bool, k: &Kit) -> El {
+    let (path, toggle_path, staged) = (c.path.clone(), c.path.clone(), c.staged);
+    let (name, dir) = match c.path.rsplit_once('/') {
+        Some((d, n)) => (n.to_string(), d.to_string()),
+        None => (c.path.clone(), String::new()),
+    };
+    let (letter, tint) = match c.code.trim() {
+        "A" | "??" => ("A", green()),
+        "D" => ("D", red()),
+        _ => ("M", amber()),
+    };
+    let toggle = IconButton::new(if staged { &glyphs::MINUS } else { &glyphs::PLUS })
+        .variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label(if staged { "Unstage" } else { "Stage" }).help(if staged { "Unstage" } else { "Stage" })
+        .on_press(move |s: &mut State| {
+            let r = if staged { git::unstage(&s.active, &toggle_path) } else { git::stage(&s.active, &toggle_path) };
+            s.fail(r);
+        })
+        .build(k)
+        .key(format!("tg-{}", c.path));
+    row().key(format!("file-{}", c.path)).w_full().h(28.0).pl(8.0).pr(2.0).gap(8.0).center_y().radius(k.radius.sm)
+        .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+        .hover(if selected { k.c.layer_02 } else { k.c.layer_01 })
+        .child(icon(&glyphs::FILE, 14.0).color(k.c.icon_muted))
+        .child(row().grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
+            .child(text(name).font(k.ty.ui).color(if selected { k.c.text_base } else { k.c.text_muted }).shrink().min_w(0.0).truncate())
+            .child(text(dir).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
+        .child(toggle)
+        .child(el().w(14.0).center().child(text(letter).font(k.ty.small_medium).color(tint)))
+        .on_press(move |s: &mut State| {
+            s.selected = Some(path.clone());
+            s.load_diff();
+        })
+}
+
+fn diff_pane(s: &State, k: &Kit) -> El {
+    let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(d.grow(1.0).min_w(0.0).min_h(0.0))
+}
+
+fn code_view(s: &State, k: &Kit) -> El {
+    let current = s.worktrees.iter().find(|w| w.path == s.active)
+        .map(|w| w.branch.clone().unwrap_or_else(|| "(detached)".into())).unwrap_or_else(|| "Choose a worktree".into());
+    let picker = dropdown(s, k, Dd::Tree, &BRANCH, current, s.tree_items(), |s, v| {
+        s.active = PathBuf::from(v);
+        s.selected = None;
+        s.refresh();
+    });
+    let add_wt = row().w_full().gap(6.0).center_y()
+        .child(col().grow(1.0).min_w(0.0).child(field(&s.branch_name, "New worktree branch", |s| &mut s.branch_name).build(k).key("branch")))
+        .child(Button::new("Add").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut State| {
+            let typed = s.branch_name.text.trim().to_string();
+            let branch = if typed.is_empty() { format!("wt-{}", s.worktrees.len() + 1) } else { typed };
+            let r = git::add_worktree(&s.repo, &branch).map(|_| ());
+            if r.is_ok() {
+                s.branch_name.clear();
+            }
+            s.fail(r);
+        }).build(k).key("create-wt"));
+    let mut top = col().w_full().px(10.0).pt(10.0).gap(8.0).child(picker).child(add_wt);
+    if s.active != s.repo {
+        top = top.child(Button::new("Remove this worktree").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).icon(&glyphs::CLOSE)
+            .on_press(|s: &mut State| {
+                let path = s.active.clone();
+                s.active = s.repo.clone();
+                s.selected = None;
+                let r = git::remove_worktree(&s.repo, &path);
+                s.fail(r);
+            }).build(k).key("rm-wt"));
+    }
+
+    let (staged, unstaged): (Vec<&git::Change>, Vec<&git::Change>) = s.changes.iter().partition(|c| c.staged);
+    let group = |label: &str, items: &[&git::Change]| {
+        let mut g = col().w_full().gap(1.0)
+            .child(row().w_full().h(26.0).px(8.0).center_y().gap(6.0)
+                .child(caption(label, k))
+                .child(caption(&items.len().to_string(), k)));
+        for c in items {
+            g = g.child(change_row(c, s.selected.as_deref() == Some(c.path.as_str()), k));
+        }
+        g
+    };
+    let mut files = col().w_full().px(6.0).gap(8.0);
+    if s.changes.is_empty() {
+        files = files.child(empty("Working tree clean", "Nothing to commit.", k));
+    }
+    if !staged.is_empty() {
+        files = files.child(group("Staged", &staged));
+    }
+    if !unstaged.is_empty() {
+        files = files.child(group("Changes", &unstaged));
+    }
+    let (plus, minus) = s.diff.files().iter().map(line_counts).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let header = row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+        .child(text("Git changes").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(caption(&s.changes.len().to_string(), k))
+        .child(el().grow(1.0))
+        .child(text(format!("+{plus}")).font(k.ty.small_medium).color(green()))
+        .child(text(format!("-{minus}")).font(k.ty.small_medium).color(red()));
+    let commit = col().w_full().padding(10.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+        .child(field(&s.message, "Commit message", |s| &mut s.message).build(k).key("msg"))
+        .child(row().w_full().gap(6.0)
+            .child(Button::new("Stage all").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut State| {
+                let r = git::stage(&s.active, ".");
+                s.fail(r);
+            }).build(k).key("stage-all"))
+            .child(el().grow(1.0))
+            .child(Button::new("Commit").variant(ButtonVariant::Submit).control_size(ControlSize::Small).icon(&glyphs::CHECK).on_press(|s: &mut State| {
+                let msg = s.message.text.clone();
+                let r = git::commit(&s.active, &msg);
+                if r.is_ok() {
+                    s.message.clear();
+                    s.selected = None;
+                }
+                s.fail(r);
+            }).build(k).key("commit")));
+    let left = panel(k).w(320.0).h_full()
+        .child(header)
+        .child(top)
+        .child(col().w_full().pt(10.0).child(files).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(commit);
+    row().grow(1.0).min_h(0.0).min_w(0.0).gap(8.0).child(left).child(diff_pane(s, k))
+}
+
+fn pr_new_view(s: &State, k: &Kit) -> El {
+    let ready = s.base.is_some() && s.head.is_some() && s.base != s.head;
+    let summary = match (&s.base, &s.head) {
+        (Some(b), Some(h)) if b != h => {
+            let stat = git::diff_stat(&s.repo, b, h);
+            let last = stat.lines().last().unwrap_or("").trim().to_string();
+            if last.is_empty() { format!("{h} has no changes over {b}.") } else { last }
+        }
+        _ => "Choose two different branches.".to_string(),
+    };
+    let base_label = s.base.clone().unwrap_or_else(|| "Choose a branch".into());
+    let head_label = s.head.clone().unwrap_or_else(|| "Choose a branch".into());
+    let pickers = row().w_full().gap(10.0).items_start()
+        .child(col().grow(1.0).w(0.0).min_w(0.0).gap(6.0).child(caption("Base, merge into", k))
+            .child(dropdown(s, k, Dd::Base, &BRANCH, base_label, s.branch_items(), |s, b| s.base = Some(b))))
+        .child(col().pt(26.0).child(icon(&glyphs::ARROW_RIGHT, 16.0).color(k.c.icon_faint).rotate(180.0)))
+        .child(col().grow(1.0).w(0.0).min_w(0.0).gap(6.0).child(caption("Compare, changes from", k))
+            .child(dropdown(s, k, Dd::Head, &BRANCH, head_label, s.branch_items(), |s, b| s.head = Some(b))));
+    let card = col().w_full().max_w(720.0).padding(24.0).gap(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(col().gap(4.0)
+            .child(text("Open a pull request").font(k.ty.body_medium).color(k.c.text_base))
+            .child(text("Pick any branch or worktree. Branches checked out in a worktree are listed first.").font(k.ty.small).color(k.c.text_muted)))
+        .child(pickers)
+        .child(row().w_full().gap(8.0).center_y()
+            .child(icon(&glyphs::FILE_TEXT, 14.0).color(k.c.icon_faint))
+            .child(text(summary).font(k.ty.small).color(k.c.text_muted)))
+        .child(field(&s.pr_title, "Title (blank uses the branch name)", |s| &mut s.pr_title)
+            .on_submit(|s: &mut State, _| s.create_pr()).build(k).key("pr-title"))
+        .child(row().w_full().gap(8.0)
+            .child(el().grow(1.0))
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.close_tab(Pane::New)).build(k).key("cancel-pr"))
+            .child(Button::new("Create pull request").variant(ButtonVariant::Submit).disabled(!ready)
+                .on_press(|s: &mut State| s.create_pr()).build(k).key("create-pr")));
+    panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(card).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
+    let Some(p) = s.prs.iter().find(|p| p.id == id) else {
+        return panel(k).grow(1.0).h_full().center().child(empty("Pull request not found", "It may have been removed.", k));
+    };
+    let open = p.status == prs::Status::Open;
+    let mut actions = row().gap(6.0).center_y()
+        .child(Button::new("AI review").variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"));
+    if open {
+        actions = actions
+            .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| {
+                let r = prs::set_status(&s.repo, id, prs::Status::Closed);
+                s.fail(r);
+            }).build(k).key("close"))
+            .child(Button::new("Merge").variant(ButtonVariant::Submit).icon(&glyphs::CHECK).on_press(move |s: &mut State| {
+                let r = prs::merge(&s.repo, id);
+                s.fail(r);
+            }).build(k).key("merge"));
+    } else {
+        actions = actions.child(Button::new("Reopen").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| {
+            let r = prs::set_status(&s.repo, id, prs::Status::Open);
+            s.fail(r);
+        }).build(k).key("reopen"));
+    }
+    let (plus, minus) = s.pr_files.iter().map(line_counts).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let head = row().w_full().px(16.0).py(12.0).gap(16.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(6.0)
+            .child(row().gap(10.0).center_y()
+                .child(text(p.title.clone()).font(k.ty.body_medium).color(k.c.text_base).shrink().min_w(0.0).truncate())
+                .child(text(format!("#{id}")).font(k.ty.body).color(k.c.text_faint)))
+            .child(row().gap(8.0).center_y()
+                .child(pill(p.status.label().to_string(), status_ink(p.status, k), k))
+                .child(Badge::new(p.source.clone()).variant(BadgeVariant::Subtle).build(k))
+                .child(icon(&glyphs::ARROW_RIGHT, 12.0).color(k.c.icon_faint))
+                .child(Badge::new(p.target.clone()).variant(BadgeVariant::Subtle).build(k))
+                .child(caption(&format!("{} files", s.pr_files.len()), k))
+                .child(text(format!("+{plus}")).font(k.ty.small_medium).color(green()))
+                .child(text(format!("-{minus}")).font(k.ty.small_medium).color(red()))))
+        .child(actions);
+    let mut files = col().w_full().px(6.0).gap(1.0);
+    for (i, f) in s.pr_files.iter().enumerate() {
+        let (plus, minus) = line_counts(f);
+        let letter: String = format!("{:?}", f.status).chars().take(1).collect();
+        let tint = match letter.as_str() {
+            "A" => green(),
+            "D" => red(),
+            _ => amber(),
+        };
+        let name = file_name(f);
+        let (base, dir) = match name.rsplit_once('/') {
+            Some((d, n)) => (n.to_string(), d.to_string()),
+            None => (name.clone(), String::new()),
+        };
+        let on = i == s.pr_file;
+        files = files.child(row().key(format!("prf-{i}")).w_full().h(28.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
+            .fill(if on { k.c.layer_02 } else { Color::TRANSPARENT })
+            .hover(if on { k.c.layer_02 } else { k.c.layer_01 })
+            .child(icon(&glyphs::FILE, 14.0).color(k.c.icon_muted))
+            .child(row().grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
+                .child(text(base).font(k.ty.ui).color(if on { k.c.text_base } else { k.c.text_muted }).shrink().min_w(0.0).truncate())
+                .child(text(dir).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
+            .child(text(format!("+{plus}")).font(k.ty.small).color(green()))
+            .child(text(format!("-{minus}")).font(k.ty.small).color(red()))
+            .child(el().w(14.0).center().child(text(letter).font(k.ty.small_medium).color(tint)))
+            .on_press(move |s: &mut State| {
+                s.pr_file = i;
+                s.show_pr_file();
+            }));
+    }
+    if s.pr_files.is_empty() {
+        files = files.child(empty("No file changes", "The branches are the same.", k));
+    }
+    let left = col().w(300.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+            .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(caption(&s.pr_files.len().to_string(), k)))
+        .child(files.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
+    let mut right = col().grow(1.0).min_w(0.0).min_h(0.0);
+    if let Some(review) = s.reviews.get(&id) {
+        right = right.child(col().w_full().max_h(200.0).padding(12.0).gap(6.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
+            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base)))
+            .child(col().w_full().child(text(review.clone()).font(k.ty.ui).color(k.c.text_muted).wrap()).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
+    }
+    right = right.child(d.grow(1.0).min_w(0.0).min_h(0.0));
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(head)
+        .child(row().grow(1.0).min_h(0.0).min_w(0.0).child(left).child(right))
+}
+
+fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
+    let tile = |key: &'static str, glyph: &'static Icon, title: &str, body: &str, to: Pane| {
+        row().key(key).grow(1.0).w(0.0).padding(14.0).gap(12.0).center_y().radius(k.radius.md)
+            .fill(k.c.layer_01).border(1.0, k.c.border_weak).hover(k.c.layer_02)
+            .child(row().size(32.0, 32.0).center().radius(k.radius.md).fill(k.c.layer_03).child(icon(glyph, 16.0).color(k.c.icon_base)))
+            .child(col().gap(2.0).shrink().min_w(0.0)
+                .child(text(title.to_string()).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(body.to_string()).font(k.ty.small).color(k.c.text_faint)))
+            .on_press(move |s: &mut State| s.launch(me, to))
+    };
+    let needle = s.launch_search.text.to_lowercase();
+    let mut list = col().w_full().gap(2.0);
+    let hits: Vec<&prs::LocalPr> = s.prs.iter().rev()
+        .filter(|p| needle.is_empty() || format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase().contains(&needle))
+        .collect();
+    if hits.is_empty() {
+        list = list.child(empty("No pull requests", "Create one from any branch.", k));
+    }
+    for p in hits {
+        let id = p.id;
+        list = list.child(row().key(format!("lp-{id}")).w_full().h(36.0).px(10.0).gap(10.0).center_y().radius(k.radius.sm).hover(k.c.layer_01)
+            .child(icon(&PULL, 14.0).color(status_ink(p.status, k)))
+            .child(text(format!("#{id}")).font(k.ty.ui).color(k.c.text_faint))
+            .child(text(p.title.clone()).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).truncate())
+            .child(el().grow(1.0))
+            .child(caption(&format!("{} → {}", short(&p.source, 18), short(&p.target, 14)), k))
+            .child(pill(p.status.label().to_string(), status_ink(p.status, k), k))
+            .on_press(move |s: &mut State| s.launch(me, Pane::Pr(id))));
+    }
+    let body = col().w_full().max_w(760.0).gap(18.0)
+        .child(text("Open in this tab").font(k.ty.body_medium).color(k.c.text_base))
+        .child(row().w_full().gap(10.0)
+            .child(tile("lt-code", &glyphs::FILE_CODE, "Code", "Changes, stage and commit", Pane::Code))
+            .child(tile("lt-new", &glyphs::PLUS, "New pull request", "From any branch to any other", Pane::New)))
+        .child(search(&s.launch_search, "launch-search", "Search pull requests", k, |s| &mut s.launch_search))
+        .child(list);
+    panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn welcome(k: &Kit) -> El {
+    panel(k).grow(1.0).h_full().center().gap(14.0)
+        .child(row().size(44.0, 44.0).center().radius(k.radius.lg).fill(k.c.layer_02).child(icon(&glyphs::FOLDER_OPEN, 22.0).color(k.c.icon_base)))
+        .child(text("Open a folder to begin").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text("Lumo shows its changes, worktrees and pull requests.").font(k.ty.small).color(k.c.text_muted))
+        .child(Button::new("Add folder").variant(ButtonVariant::Submit).icon(&glyphs::PLUS).on_press(|s: &mut State| s.add_folder()).build(k).key("welcome-add"))
+}
+
+fn nothing_open(k: &Kit) -> El {
+    panel(k).grow(1.0).h_full().center().gap(12.0)
+        .child(text("No tab open").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text("Press + or Ctrl+T to open one.").font(k.ty.small).color(k.c.text_muted))
+        .child(Button::new("New tab").variant(ButtonVariant::Neutral).icon(&glyphs::PLUS).on_press(|s: &mut State| s.new_launcher()).build(k).key("empty-new"))
+}
+
+fn center(s: &State, k: &Kit) -> El {
+    if !s.has_repo() {
+        return col().w_full().h_full().padding(8.0).child(welcome(k));
+    }
+    let body = match s.cur {
+        Some(Pane::Code) => code_view(s, k),
+        Some(Pane::New) => pr_new_view(s, k),
+        Some(Pane::Pr(id)) => pr_detail_view(s, id, k),
+        Some(me @ Pane::Launch(_)) => launcher_view(s, me, k),
+        None => nothing_open(k),
+    };
+    let mut c = col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
+        .child(row().w_full().h(40.0).px(4.0).center_y().min_w(0.0).child(tab_strip(s, k).grow(1.0).min_w(0.0)))
+        .child(col().grow(1.0).min_h(0.0).min_w(0.0).px(8.0).pb(8.0).child(body));
+    if !s.status.is_empty() {
+        c = c.child(row().w_full().h(26.0).px(14.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+            .child(dot(red()))
+            .child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).shrink().min_w(0.0).truncate())
+            .child(el().grow(1.0))
+            .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+                .label("Dismiss").on_press(|s: &mut State| s.status.clear()).build(k).key("status-x")));
+    }
+    c
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = Kit::neutral(true);
+    let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
+    let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
+    let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
+    let lead = row().gap(8.0).center_y()
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+        .children((!branch.is_empty()).then(|| pill(branch, green(), &k)));
+    let trail = row().gap(2.0).center_y()
+        .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh")
+            .on_press(|s: &mut State| s.refresh()).build(&k).key("refresh"))
+        .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+            .control_size(ControlSize::Small).icon(&PULL)
+            .on_press(|s: &mut State| s.right.toggle()).build(&k).key("pulls-toggle"))
+        .child(IconButton::new(&shell::INSPECTOR).variant(IconButtonVariant::GhostMuted).expanded(s.right.is_open())
+            .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
+            .on_press(|s: &mut State| s.right.toggle()).build(&k).key("inspector-toggle"));
+    let toolbar = Toolbar::new().leading(lead).trailing(trail);
+    SplitView::new(center(s, &k))
+        .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
+        .inspector(&s.right, |s: &mut State| &mut s.right, pr_panel(s, &k))
+        .toolbar(toolbar)
+        .titlebar_inset(cx.titlebar_inset())
+        .frame_inset(8.0)
+        .toolbar_in_panel()
+        .sidebar_padding(14.0, 8.0)
+        .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).edge(14.0).gap(4.0).in_header())
+        .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
+        .reduced_motion(cx.is_reduced_motion())
+        .build(&k)
+}
