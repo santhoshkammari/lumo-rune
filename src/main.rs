@@ -6,6 +6,7 @@ mod ai;
 mod git;
 mod projects;
 mod prs;
+mod session;
 mod view;
 
 use std::collections::HashMap;
@@ -156,9 +157,24 @@ impl State {
                 repos.push(p.clone());
             }
         }
-        let repo = arg.or_else(|| repos.first().cloned()).unwrap_or_default();
+        let saved = session::load(&session::path(&config), None);
+        let last = saved.repo.filter(|p| repos.contains(p));
+        let repo = arg.or(last).or_else(|| repos.first().cloned()).unwrap_or_default();
         let mut s = State { repos, active: repo.clone(), repo, ..State::blank(config) };
+        if !saved.left {
+            s.left.toggle();
+        }
+        if !saved.right {
+            s.right.toggle();
+        }
+        s.pr_filter = match saved.filter.as_str() {
+            "all" => None,
+            "merged" => Some(prs::Status::Merged),
+            "closed" => Some(prs::Status::Closed),
+            _ => Some(prs::Status::Open),
+        };
         s.refresh();
+        s.restore_tabs();
         match std::env::var("LUMO_TAB").as_deref() {
             Ok("new") => s.open_tab(Pane::New),
             Ok("launch") => s.new_launcher(),
@@ -190,8 +206,50 @@ impl State {
         let config = self.config.clone();
         let repos = std::mem::take(&mut self.repos);
         let (left, right) = (self.left.clone(), self.right.clone());
-        *self = State { repos, left, right, active: path.clone(), repo: path, ..State::blank(config) };
+        let filter = self.pr_filter;
+        *self = State { repos, left, right, pr_filter: filter, active: path.clone(), repo: path, ..State::blank(config) };
         self.refresh();
+        self.restore_tabs();
+    }
+
+    /// Reopens the tabs this folder had last time.
+    fn restore_tabs(&mut self) {
+        if !self.has_repo() {
+            return;
+        }
+        let saved = session::load(&session::path(&self.config), Some(&self.repo));
+        let tabs: Vec<Pane> = saved.tabs.iter().filter_map(|t| Pane::parse(t))
+            .filter(|p| match p {
+                Pane::Pr(id) => self.prs.iter().any(|x| x.id == *id),
+                _ => true,
+            })
+            .collect();
+        if saved.tabs.is_empty() {
+            return;
+        }
+        self.launch_seq = tabs.iter().filter_map(|t| if let Pane::Launch(n) = t { Some(*n) } else { None }).max().unwrap_or(0);
+        self.tabs = tabs.clone();
+        self.cur = None;
+        let cur = saved.cur.as_deref().and_then(Pane::parse).filter(|c| tabs.contains(c)).or(tabs.first().copied());
+        if let Some(c) = cur {
+            self.open_tab(c);
+        }
+    }
+
+    /// Writes the view so the next start opens where this one left off.
+    pub fn persist(&self) {
+        let filter = match self.pr_filter {
+            None => "all",
+            Some(st) => st.label(),
+        };
+        session::store(&session::path(&self.config), &session::Saved {
+            repo: self.has_repo().then(|| self.repo.clone()),
+            left: self.left.is_open(),
+            right: self.right.is_open(),
+            filter: filter.to_string(),
+            tabs: self.tabs.iter().map(|t| t.id()).collect(),
+            cur: self.cur.map(|c| c.id()),
+        });
     }
 
     fn save_repos(&self) {

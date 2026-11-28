@@ -656,6 +656,7 @@ fn center(s: &State, k: &Kit) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.persist();
     let k = Kit::neutral(true);
     let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
     let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
