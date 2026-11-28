@@ -1,4 +1,4 @@
-//! State for the workspace spaces (channels, dash, fuel, timer, settings). Everything slow runs
+//! State for the workspace spaces (channels, dash, chat, settings). Everything slow runs
 //! on background threads and lands through `poll`.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -6,16 +6,27 @@ use std::time::{Duration, Instant};
 
 use rune::{Latest, TextEdit, Waker};
 
-use crate::work::{self, Board, Fuel, Member, Task};
+use crate::convo;
+use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
+
+pub const CHAT: &str = "chat";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
     Code,
     Channels,
     Dash,
-    Fuel,
-    Timer,
+    Chat,
     Settings,
+}
+
+/// The Settings tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Agents,
+    Skills,
+    Usage,
+    Fuel,
 }
 
 impl Space {
@@ -24,18 +35,18 @@ impl Space {
             Space::Code => "code",
             Space::Channels => "channels",
             Space::Dash => "dash",
-            Space::Fuel => "fuel",
-            Space::Timer => "timer",
+            Space::Chat => "chat",
             Space::Settings => "settings",
         }
     }
 
     pub fn parse(s: &str) -> Space {
-        [Space::Channels, Space::Dash, Space::Fuel, Space::Timer, Space::Settings].into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
+        [Space::Channels, Space::Dash, Space::Chat, Space::Settings].into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
     }
 }
 
 type AgentDone = (String, i64, Result<String, String>);
+type TalkDone = (String, String, Result<String, String>);
 
 pub struct Ws {
     pub space: Space,
@@ -48,6 +59,12 @@ pub struct Ws {
     done_tx: Sender<AgentDone>,
     done_rx: Receiver<AgentDone>,
     waker: Option<Waker>,
+    talk_tx: Sender<TalkDone>,
+    talk_rx: Receiver<TalkDone>,
+    /// (conversation key, agent handle) turns in flight.
+    pub talking: Vec<(String, String)>,
+    /// Conversations that changed since the last poll.
+    pub talk_done: Vec<String>,
     pub tasks: Vec<Task>,
     pub archive: bool,
     pub task_load: Latest<Result<Vec<Task>, String>>,
@@ -61,10 +78,22 @@ pub struct Ws {
     pub fuel: Fuel,
     pub fuel_hours: i64,
     pub fuel_load: Latest<Fuel>,
-    pub timer_minutes: u64,
-    pub timer_end: Option<Instant>,
-    pub timer_left: Duration,
-    pub timer_done: u32,
+    pub tab: Tab,
+    pub skills: Vec<Skill>,
+    pub skills_load: Latest<Vec<Skill>>,
+    pub skill_search: TextEdit,
+    pub usage: Result<Vec<Usage>, String>,
+    pub usage_load: Latest<Result<Vec<Usage>, String>>,
+    pub chat: Vec<convo::Note>,
+    pub chat_draft: TextEdit,
+    /// The sidebar card's 24h fuel, refreshed each minute.
+    pub card: Fuel,
+    card_load: Latest<Fuel>,
+    card_at: Option<Instant>,
+    last_sec: u64,
+    /// Inline "new channel" name while creating one.
+    pub new_channel: Option<TextEdit>,
+    pub chan_menu: Option<i64>,
     pub agent: Option<String>,
     pub a_handle: TextEdit,
     pub a_display: TextEdit,
@@ -74,9 +103,15 @@ pub struct Ws {
     pub note: String,
 }
 
+/// The assistant chat's store: `~/.local/share/lumo/chat/`.
+pub fn chat_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/lumo/chat")
+}
+
 impl Default for Ws {
     fn default() -> Self {
         let (done_tx, done_rx) = channel();
+        let (talk_tx, talk_rx) = channel();
         Ws {
             space: Space::Code,
             board: Board::default(),
@@ -88,6 +123,10 @@ impl Default for Ws {
             done_tx,
             done_rx,
             waker: None,
+            talk_tx,
+            talk_rx,
+            talking: vec![],
+            talk_done: vec![],
             tasks: vec![],
             archive: false,
             task_load: Latest::default(),
@@ -101,10 +140,20 @@ impl Default for Ws {
             fuel: Fuel::default(),
             fuel_hours: 24,
             fuel_load: Latest::default(),
-            timer_minutes: 25,
-            timer_end: None,
-            timer_left: Duration::from_secs(25 * 60),
-            timer_done: 0,
+            tab: Tab::Agents,
+            skills: vec![],
+            skills_load: Latest::default(),
+            skill_search: TextEdit::new(""),
+            usage: Ok(vec![]),
+            usage_load: Latest::default(),
+            chat: convo::load(&chat_dir(), CHAT),
+            chat_draft: TextEdit::new(""),
+            card: Fuel::default(),
+            card_load: Latest::default(),
+            card_at: None,
+            last_sec: 0,
+            new_channel: None,
+            chan_menu: None,
             agent: None,
             a_handle: TextEdit::new(""),
             a_display: TextEdit::new(""),
@@ -122,8 +171,11 @@ impl Ws {
         self.task_load.set_waker(waker.clone());
         self.task_job.set_waker(waker.clone());
         self.fuel_load.set_waker(waker.clone());
+        self.card_load.set_waker(waker.clone());
+        self.skills_load.set_waker(waker.clone());
+        self.usage_load.set_waker(waker.clone());
         self.waker = Some(waker.clone());
-        // One heartbeat for live channels and the timer; poll decides whether anything is due.
+        // One heartbeat for live channels and the clock; poll decides whether anything is due.
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             waker();
@@ -134,10 +186,74 @@ impl Ws {
     pub fn go(&mut self, space: Space) {
         self.space = space;
         match space {
-            Space::Channels | Space::Settings => self.reload_board(),
+            Space::Channels => self.reload_board(),
             Space::Dash if self.tasks.is_empty() => self.reload_tasks(),
-            Space::Fuel => self.reload_fuel(),
+            Space::Settings => self.open_tab(self.tab),
             _ => {}
+        }
+    }
+
+    pub fn open_tab(&mut self, tab: Tab) {
+        self.space = Space::Settings;
+        self.tab = tab;
+        match tab {
+            Tab::Agents => self.reload_board(),
+            Tab::Skills if self.skills.is_empty() => self.skills_load.request((), work::skills),
+            Tab::Usage => self.usage_load.request((), work::usage),
+            Tab::Fuel => self.reload_fuel(),
+            _ => {}
+        }
+    }
+
+    /// Sends the chat draft to the default OpenCode agent; one session carries the whole chat.
+    pub fn send_chat(&mut self) {
+        let body = self.chat_draft.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        self.chat_draft.clear();
+        match convo::add(&chat_dir(), CHAT, work::HUMAN, &body) {
+            Ok(n) => self.chat = n,
+            Err(e) => return self.note = e,
+        }
+        let me = Member { handle: "lumo".into(), kind: "agent".into(), display: "Lumo".into(), directory: work::WORKSPACE.into(),
+            persona: "You are the user's home assistant, running in their workspace folder.".into(), model: String::new() };
+        self.spawn_talk(CHAT.into(), me.handle.clone(), move || convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo."));
+    }
+
+    pub fn new_chat(&mut self) {
+        let dir = chat_dir();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        convo::rename(&dir, CHAT, &format!("chat-{stamp}"));
+        self.chat.clear();
+    }
+
+    pub fn create_channel(&mut self) {
+        let Some(name) = self.new_channel.take() else { return };
+        if name.text.trim().is_empty() {
+            return;
+        }
+        match work::create_channel(&name.text) {
+            Ok(id) => self.open_channel(id),
+            Err(e) => {
+                self.note = e;
+                self.new_channel = Some(name);
+            }
+        }
+    }
+
+    pub fn drop_channel(&mut self, id: i64, delete: bool) {
+        self.chan_menu = None;
+        let r = if delete { work::delete_channel(id) } else { work::archive_channel(id) };
+        match r {
+            Ok(()) => {
+                if self.channel == Some(id) {
+                    self.channel = None;
+                    self.board.messages.clear();
+                }
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
         }
     }
 
@@ -192,6 +308,22 @@ impl Ws {
         });
     }
 
+    /// Runs one agent turn for a conversation on a background thread.
+    pub fn spawn_talk(&mut self, key: String, handle: String, turn: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if self.talking.contains(&(key.clone(), handle.clone())) {
+            return;
+        }
+        self.talking.push((key.clone(), handle.clone()));
+        let (tx, waker) = (self.talk_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let r = turn();
+            let _ = tx.send((key, handle, r));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     pub fn reload_tasks(&mut self) {
         self.task_load.request(self.archive, work::tasks);
     }
@@ -214,26 +346,6 @@ impl Ws {
 
     pub fn reload_fuel(&mut self) {
         self.fuel_load.request(self.fuel_hours, work::fuel);
-    }
-
-    pub fn timer_remaining(&self) -> Duration {
-        match self.timer_end {
-            Some(end) => end.saturating_duration_since(Instant::now()),
-            None => self.timer_left,
-        }
-    }
-
-    pub fn timer_toggle(&mut self) {
-        match self.timer_end.take() {
-            Some(end) => self.timer_left = end.saturating_duration_since(Instant::now()),
-            None => self.timer_end = Some(Instant::now() + self.timer_left),
-        }
-    }
-
-    pub fn timer_set(&mut self, minutes: u64) {
-        self.timer_minutes = minutes;
-        self.timer_end = None;
-        self.timer_left = Duration::from_secs(minutes * 60);
     }
 
     pub fn edit_agent(&mut self, m: Option<Member>) {
@@ -300,6 +412,21 @@ impl Ws {
             self.reload_board();
             changed = true;
         }
+        while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
+            self.talking.retain(|x| *x != (key.clone(), handle.clone()));
+            if let Err(e) = r {
+                if key == CHAT {
+                    let _ = convo::add(&chat_dir(), CHAT, &handle, &format!("⚠️ {e}"));
+                } else {
+                    self.note = format!("@{handle}: {e}");
+                }
+            }
+            if key == CHAT {
+                self.chat = convo::load(&chat_dir(), CHAT);
+            }
+            self.talk_done.push(key);
+            changed = true;
+        }
         if let Some(r) = self.task_load.take() {
             match r {
                 Ok(t) => self.tasks = t,
@@ -322,15 +449,27 @@ impl Ws {
         if live && !self.board_load.is_pending() && self.board_at.elapsed() > Duration::from_secs(3) {
             self.reload_board();
         }
-        if let Some(end) = self.timer_end {
-            if Instant::now() >= end {
-                self.timer_end = None;
-                self.timer_left = Duration::from_secs(self.timer_minutes * 60);
-                self.timer_done += 1;
-                self.note = "Focus block done".into();
-                let _ = std::process::Command::new("notify-send").args(["Lumo", "Focus block done"]).spawn();
-            }
-            changed |= self.space == Space::Timer;
+        if let Some(f) = self.card_load.take() {
+            self.card = f;
+            changed = true;
+        }
+        if self.card_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !self.card_load.is_pending() {
+            self.card_at = Some(Instant::now());
+            self.card_load.request(24, work::fuel);
+        }
+        if let Some(sk) = self.skills_load.take() {
+            self.skills = sk;
+            changed = true;
+        }
+        if let Some(u) = self.usage_load.take() {
+            self.usage = u;
+            changed = true;
+        }
+        // The sidebar clock ticks every second.
+        let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if sec != self.last_sec {
+            self.last_sec = sec;
+            changed = true;
         }
         changed
     }

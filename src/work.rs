@@ -10,7 +10,7 @@ use serde_json::Value;
 
 pub const HUMAN: &str = "santhosh";
 const OPENCODE: &str = "/home/ntlpt24/.opencode/bin/opencode";
-const WORKSPACE: &str = "/home/ntlpt24/Master/Projects/workspace";
+pub const WORKSPACE: &str = "/home/ntlpt24/Master/Projects/workspace";
 
 pub fn board_db() -> PathBuf {
     std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("ws-vision/.run/board.db"))
@@ -400,5 +400,160 @@ mod tests {
     fn compacts_numbers() {
         assert_eq!(compact(1_500_000), "1.5M");
         assert_eq!(compact(999), "999");
+    }
+}
+
+// ---------- channels: create, archive, delete ----------
+
+pub fn create_channel(name: &str) -> Result<i64, String> {
+    let name = name.trim().trim_start_matches('#').to_lowercase().replace(' ', "-");
+    if !valid_handle(&name) {
+        return Err("Channel name: 2-32 chars, a-z 0-9 - _, starting with a letter".into());
+    }
+    let c = open().map_err(|e| e.to_string())?;
+    c.execute("INSERT INTO channels (name, topic, kind, created_by, created_at) VALUES (?1, '', 'channel', ?2, ?3)",
+        params![name, HUMAN, now()]).map_err(|e| e.to_string())?;
+    let id = c.last_insert_rowid();
+    c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) SELECT ?1, handle FROM members WHERE COALESCE(hidden, 0) = 0",
+        [id]).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub fn archive_channel(id: i64) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    c.execute("UPDATE channels SET archived_at = ?2 WHERE id = ?1", params![id, now()]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_channel(id: i64) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    for sql in ["DELETE FROM messages WHERE channel_id = ?1", "DELETE FROM channel_members WHERE channel_id = ?1",
+        "DELETE FROM agent_sessions WHERE channel_id = ?1", "DELETE FROM channels WHERE id = ?1"] {
+        c.execute(sql, [id]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// ---------- skills ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub workflow: bool,
+}
+
+fn frontmatter(text: &str, key: &str) -> String {
+    let body = text.strip_prefix("---").and_then(|t| t.split("\n---").next()).unwrap_or("");
+    body.lines().find_map(|l| l.strip_prefix(&format!("{key}:"))).map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default()
+}
+
+fn find_skills(dir: &std::path::Path, workflow: bool, out: &mut Vec<Skill>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            find_skills(&p, workflow, out);
+        } else if p.file_name().is_some_and(|n| n == "SKILL.md") {
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let dir_name = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = Some(frontmatter(&text, "name")).filter(|n| !n.is_empty()).unwrap_or(dir_name);
+            out.push(Skill { name, description: frontmatter(&text, "description"), path: p.display().to_string(), workflow });
+        }
+    }
+}
+
+/// OpenCode skills and workflows in the workspace, by name.
+pub fn skills(_: ()) -> Vec<Skill> {
+    let root = std::path::Path::new(WORKSPACE).join("opencode");
+    let mut out = vec![];
+    find_skills(&root.join("skills"), false, &mut out);
+    find_skills(&root.join("workflows"), true, &mut out);
+    out.sort_by(|a, b| (a.workflow, a.name.to_lowercase()).cmp(&(b.workflow, b.name.to_lowercase())));
+    out
+}
+
+// ---------- AI usage ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub provider: String,
+    pub plan: String,
+    pub error: String,
+    /// (window, used percent, reset at in unix seconds)
+    pub windows: Vec<(String, f64, f64)>,
+}
+
+pub fn parse_usage(text: &str) -> Vec<Usage> {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let Some(list) = v["providers"].as_array() else { return vec![] };
+    list.iter().filter(|p| p["configured"].as_bool().unwrap_or(false)).map(|p| Usage {
+        provider: p["providerName"].as_str().or(p["providerId"].as_str()).unwrap_or("").to_string(),
+        plan: p["plan"].as_str().unwrap_or("").to_string(),
+        error: p["error"].as_str().unwrap_or("").to_string(),
+        windows: p["windows"].as_object().map(|w| w.iter().map(|(n, x)| (n.replace('_', " "), x["usedPercent"].as_f64().unwrap_or(0.0), x["resetAt"].as_f64().unwrap_or(0.0) / 1000.0)).collect()).unwrap_or_default(),
+    }).collect()
+}
+
+pub fn usage(_: ()) -> Result<Vec<Usage>, String> {
+    let script = format!("{WORKSPACE}/opencode/skills/ai-usage/usage.py");
+    let out = Command::new("/home/ntlpt24/main/bin/python").arg(script).arg("--json").stdin(Stdio::null()).output().map_err(|e| format!("ai-usage: {e}"))?;
+    let list = parse_usage(&String::from_utf8_lossy(&out.stdout));
+    if list.is_empty() {
+        return Err(format!("ai-usage: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no providers")));
+    }
+    Ok(list)
+}
+
+// ---------- local time without a date crate ----------
+
+fn utc_offset() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let d = z.trim_start_matches(['+', '-']);
+        let (h, m) = (d.get(0..2).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0), d.get(2..4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0));
+        sign * (h * 3600 + m * 60)
+    })
+}
+
+/// ("14:05:09", "Sun, 29 Nov 2026") for unix seconds, in local time.
+pub fn local_clock(unix: i64) -> (String, String) {
+    let t = unix + utc_offset();
+    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
+    (format!("{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60), format!("{wd}, {d} {mon} {y}"))
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn usage_and_frontmatter_parse() {
+        let u = parse_usage(r#"{"providers":[{"providerId":"claude","providerName":"Claude","configured":true,"plan":"pro","windows":{"5h":{"usedPercent":50.0,"resetAt":1000}}},{"providerId":"x","configured":false}]}"#);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
+        assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
+    }
+
+    #[test]
+    fn clock_formats_known_day() {
+        let (_, date) = local_clock(1_795_893_444 - utc_offset());
+        assert!(date.ends_with("2026"), "{date}");
+        assert_eq!(local_clock(-utc_offset()).1, "Thu, 1 Jan 1970");
     }
 }
