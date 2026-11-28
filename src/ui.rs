@@ -63,3 +63,11 @@ pub fn empty(title: &str, hint: &str, t: Theme) -> El {
         .child(text(title.to_string()).font(type_::TITLE).color(t.text))
         .child(text(hint.to_string()).font(type_::BODY).color(t.text_secondary))
 }
+
+pub fn chip(label: &str, key: String, on: bool, t: Theme, press: impl Fn(&mut State) + 'static) -> El {
+    row().key(key).h(28.0).px(12.0).center().radius(radius::LG)
+        .fill(if on { accent() } else { t.card })
+        .border(1.0, if on { accent() } else { t.card_border })
+        .child(text(label.to_string()).font(type_::LABEL).color(if on { t.bg } else { t.text }))
+        .on_press(press)
+}
