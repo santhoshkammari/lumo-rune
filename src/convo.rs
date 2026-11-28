@@ -86,7 +86,8 @@ pub fn ask(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &
     prompt.push_str(&talk.join("\n"));
     let work_dir = if dir.as_os_str().is_empty() { agent.directory.clone() } else { dir.display().to_string() };
     let work_dir = if work_dir.is_empty() { std::env::var("HOME").unwrap_or_default() } else { work_dir };
-    let (reply, sid) = work::opencode_turn(&work_dir, &agent.model, session.as_deref(), &format!("{}_{key}", agent.display), &prompt)?;
+    let title = session.is_none().then(|| format!("{}_{key}", agent.display));
+    let (reply, sid) = work::opencode_turn(&work_dir, &agent.model, session.as_deref(), title.as_deref(), &prompt, &work::opencode_bin())?;
     if session.is_none() && !sid.is_empty() {
         all[&skey] = json!(sid);
         let _ = std::fs::create_dir_all(store);

@@ -10,6 +10,32 @@ use serde_json::Value;
 
 pub const HUMAN: &str = "santhosh";
 const OPENCODE: &str = "/home/ntlpt24/.opencode/bin/opencode";
+
+/// The opencode binary the app runs turns with.
+pub fn opencode_bin() -> PathBuf {
+    PathBuf::from(OPENCODE)
+}
+
+/// How one agent turn reads and writes the board: which board.db to use, which opencode to run,
+/// and the directory agents default to when they carry no directory of their own.
+/// `production()` is the app's own wiring; tests pass a scratch board and a stub opencode.
+#[derive(Clone, Debug)]
+pub struct TurnDeps {
+    pub board_db: PathBuf,
+    pub opencode: PathBuf,
+    pub workspace: PathBuf,
+}
+
+impl TurnDeps {
+    pub fn production() -> Self {
+        Self {
+            board_db: board_db(),
+            opencode: opencode_bin(),
+            workspace: PathBuf::from(WORKSPACE),
+        }
+    }
+}
+
 pub const WORKSPACE: &str = "/home/ntlpt24/Master/Projects/workspace";
 
 pub fn board_db() -> PathBuf {
@@ -66,10 +92,14 @@ pub struct Board {
     pub error: Option<String>,
 }
 
-fn open() -> rusqlite::Result<Connection> {
-    let c = Connection::open(board_db())?;
+fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(c)
+}
+
+fn open() -> rusqlite::Result<Connection> {
+    open_at(&board_db())
 }
 
 /// The whole board as the sidebar needs it, plus the top-level messages of `channel`.
@@ -130,12 +160,18 @@ pub fn mentions(body: &str) -> Vec<String> {
 }
 
 pub fn post(channel: i64, author: &str, body: &str) -> Result<i64, String> {
-    let c = open().map_err(|e| e.to_string())?;
+    post_at(&board_db(), channel, author, body)
+}
+
+pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64, String> {
+    let c = open_at(db).map_err(|e| e.to_string())?;
     let next: i64 = c.query_row(
-        "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'messages.highest_id'), 0)) + 1",
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), \
+         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'messages.highest_id'), 0)) + 1",
         [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let tags = serde_json::to_string(&mentions(body)).unwrap_or_else(|_| "[]".into());
-    c.execute("INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6)",
+    c.execute(
+        "INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6)",
         params![next, channel, author, body, tags, now()]).map_err(|e| e.to_string())?;
     c.execute("INSERT INTO settings (key, value) VALUES ('messages.highest_id', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         [next.to_string()]).map_err(|e| e.to_string())?;
@@ -189,13 +225,25 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
 
 /// One agent turn: the channel's messages since the agent last spoke go to its OpenCode session
 /// for this channel (created on first use), and the reply is posted back in the channel.
-pub fn run_agent(handle: &str, channel: i64) -> Result<String, String> {
-    let c = open().map_err(|e| e.to_string())?;
-    let m: Member = c.query_row("SELECT handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,'') FROM members WHERE handle = ?1",
-        [handle], |r| Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?, directory: r.get(5)? }))
-        .map_err(|_| format!("no agent @{handle}"))?;
+pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, String> {
+    let c = open_at(&deps.board_db).map_err(|e| e.to_string())?;
+    let m: Member = c.query_row(
+        "SELECT handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,'') FROM members WHERE handle = ?1",
+        [handle],
+        |r| Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?,
+                       model: r.get(4)?, directory: r.get(5)? }),
+    ).map_err(|_| format!("no agent @{handle}"))?;
     let name: String = c.query_row("SELECT name FROM channels WHERE id = ?1", [channel], |r| r.get(0)).map_err(|e| e.to_string())?;
     let session: Option<String> = c.query_row("SELECT session_id FROM agent_sessions WHERE handle = ?1 AND channel_id = ?2", params![handle, channel], |r| r.get(0)).ok();
+    // On the first turn, bind the session before the turn runs: the board-tools plugin
+    // looks sessions up by id while the turn is in flight, so the row must already exist.
+    let pre_session = session.is_none().then(fresh_session_id);
+    if let Some(sid) = &pre_session {
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO agent_sessions (handle, channel_id, session_id) VALUES (?1, ?2, ?3)",
+            params![handle, channel, sid],
+        );
+    }
     let since: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1 AND author = ?2", params![channel, handle], |r| r.get(0)).unwrap_or(0);
     let mut st = c.prepare("SELECT author, body FROM messages WHERE channel_id = ?1 AND thread_id IS NULL AND id > ?2 ORDER BY id DESC LIMIT 30").map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = st.query_map(params![channel, since], |r| Ok(format!("@{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -205,32 +253,44 @@ pub fn run_agent(handle: &str, channel: i64) -> Result<String, String> {
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!(
-            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\n\n",
+            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nIf a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
             m.handle, m.display, m.persona));
     }
     prompt.push_str(&lines.join("\n"));
-    let dir = if m.directory.is_empty() { WORKSPACE.to_string() } else { m.directory.clone() };
-    let (reply, sid) = opencode_turn(&dir, &m.model, session.as_deref(), &format!("{}_{name}", m.display), &prompt)?;
+    let workspace = deps.workspace.to_string_lossy().to_string();
+    let dir = if m.directory.is_empty() { workspace } else { m.directory.clone() };
+    let title = session.is_none().then(|| format!("{}_{name}", m.display));
+    let (reply, sid) = opencode_turn(
+        &dir, &m.model, session.as_deref().or(pre_session.as_deref()),
+        title.as_deref(), &prompt, &deps.opencode,
+    )?;
     if session.is_none() && !sid.is_empty() {
-        let _ = c.execute("INSERT OR REPLACE INTO agent_sessions (handle, channel_id, session_id) VALUES (?1, ?2, ?3)", params![handle, channel, sid]);
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO agent_sessions (handle, channel_id, session_id) VALUES (?1, ?2, ?3)",
+            params![handle, channel, sid],
+        );
     }
     drop(c);
     let body = if reply.trim().is_empty() { "(no reply)".to_string() } else { reply.trim().to_string() };
-    post(channel, handle, &body)?;
+    post_at(&deps.board_db, channel, handle, &body)?;
     Ok(body)
 }
 
 /// Runs `opencode run` in `dir` and returns the reply text and the session id.
-pub fn opencode_turn(dir: &str, model: &str, session: Option<&str>, title: &str, prompt: &str) -> Result<(String, String), String> {
-    let mut cmd = Command::new(OPENCODE);
+pub fn opencode_turn(
+    dir: &str, model: &str, session: Option<&str>, title: Option<&str>, prompt: &str, bin: &Path,
+) -> Result<(String, String), String> {
+    let mut cmd = Command::new(bin);
     cmd.current_dir(dir).arg("run").arg("--format").arg("json");
     if !model.is_empty() {
         cmd.arg("-m").arg(model);
     }
-    match session {
-        Some(s) => cmd.arg("--session").arg(s),
-        None => cmd.arg("--title").arg(title),
-    };
+    if let Some(s) = session {
+        cmd.arg("--session").arg(s);
+    }
+    if let Some(t) = title {
+        cmd.arg("--title").arg(t);
+    }
     let out = cmd.arg(prompt).stdin(Stdio::null()).output().map_err(|e| format!("opencode: {e}"))?;
     let (text, sid, err) = parse_run(&String::from_utf8_lossy(&out.stdout));
     if text.is_empty() {
@@ -238,10 +298,36 @@ pub fn opencode_turn(dir: &str, model: &str, session: Option<&str>, title: &str,
             return Err(e);
         }
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("opencode failed").to_string());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(stderr.lines().last().unwrap_or("opencode failed").to_string());
         }
     }
     Ok((text, sid))
+}
+
+/// A fresh `ses_` session id, mirroring opencode's SessionID shape (a `ses_`
+/// prefix plus a unique suffix): the pre-created id the board-tools plugin gates on.
+fn fresh_session_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 20];
+    let mut filled = false;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        filled = f.read_exact(&mut bytes).is_ok();
+    }
+    if !filled {
+        // No urandom (non-Linux): nanos + counter still keeps ids unique in-process.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seed = nanos ^ ((counter as u128) << 64);
+        bytes[..16].copy_from_slice(&seed.to_le_bytes());
+    }
+    let mut out = String::from("ses_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// The reply text, session id and last error from `opencode run --format json` output.
@@ -376,6 +462,7 @@ pub fn compact(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn finds_mentions() {
@@ -400,6 +487,88 @@ mod tests {
     fn compacts_numbers() {
         assert_eq!(compact(1_500_000), "1.5M");
         assert_eq!(compact(999), "999");
+    }
+
+    #[test]
+    fn fresh_session_ids_are_opencode_shaped() {
+        let a = fresh_session_id();
+        let b = fresh_session_id();
+        assert!(a.starts_with("ses_"), "{a}");
+        assert_eq!(a.len(), 44, "{a}");
+        assert_ne!(a, b);
+    }
+
+    /// First turn end-to-end against a scratch board.db and a stub opencode: the session id is
+    /// pre-bound, the turn passes it with `--session`, and the prompt names the lumo_create_agent tool.
+    #[test]
+    fn first_turn_binds_a_session() {
+        let dir = std::env::temp_dir().join(format!("lumo-run-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("scratch.db");
+        let args = dir.join("argv.txt");
+        let bin = dir.join("fake-opencode.sh");
+        std::fs::write(&bin, r#"#!/bin/bash
+printf '%s\n' "$@" > "$(dirname "$0")/argv.txt"
+sid=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--session" ]; then sid="$arg"; fi
+  prev="$arg"
+done
+printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agent"}}\n' "$sid"
+"#).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, topic TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'channel', created_by TEXT DEFAULT '', created_at REAL, archived_at REAL); \
+             CREATE TABLE channel_members (channel_id INTEGER, handle TEXT, PRIMARY KEY (channel_id, handle)); \
+             CREATE TABLE agent_sessions (handle TEXT, channel_id INTEGER, session_id TEXT NOT NULL, PRIMARY KEY (handle, channel_id)); \
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL, UNIQUE (author, request_id)); \
+             CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', session_id TEXT DEFAULT '', created_by TEXT DEFAULT '', hidden INTEGER DEFAULT 0, color TEXT DEFAULT '', created_at REAL, role TEXT DEFAULT 'worker');",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (1, 'general', 'channel', 'santhosh', 1.0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO members (handle, kind, display, persona, model, directory, created_by, created_at) VALUES ('santhosh', 'human', 'Santhosh', '', '', '', 'santhosh', 1.0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO members (handle, kind, display, persona, model, directory, created_by, created_at) VALUES ('testbot', 'agent', 'TestBot', 'a fake test agent', '', '', 'santhosh', 1.0)",
+            [],
+        ).unwrap();
+        conn.execute("INSERT INTO channel_members (channel_id, handle) VALUES (1, 'santhosh')", []).unwrap();
+        conn.execute("INSERT INTO channel_members (channel_id, handle) VALUES (1, 'testbot')", []).unwrap();
+        conn.close().unwrap();
+
+        let deps = TurnDeps { board_db: db.clone(), opencode: bin.clone(), workspace: dir.clone() };
+        let reply = run_agent("testbot", 1, &deps).unwrap();
+        assert_eq!(reply, "hello from the fake agent");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let sid: String = conn.query_row(
+            "SELECT session_id FROM agent_sessions WHERE handle = 'testbot' AND channel_id = 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(sid.starts_with("ses_"), "{sid}");
+        let body: String = conn.query_row(
+            "SELECT body FROM messages WHERE author = 'testbot' AND channel_id = 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(body, "hello from the fake agent");
+        conn.close().unwrap();
+
+        let argv = std::fs::read_to_string(&args).unwrap();
+        assert!(argv.contains("--session"), "{argv}");
+        assert!(argv.contains("--title"), "{argv}");
+        assert!(argv.contains("ses_"), "{argv}");
+        assert!(argv.contains("lumo_create_agent"), "{argv}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
