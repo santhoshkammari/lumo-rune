@@ -1,0 +1,393 @@
+//! Views for the workspace spaces: channels, dash, fuel, timer and agent settings.
+
+use super::*;
+use crate::space::Space;
+use crate::work::{self, HUMAN};
+
+static HASH: Icon = Icon {
+    name: "lumo-hash",
+    view: 16.0,
+    body: r#"<path d="M6 2.5L5 13.5M11 2.5L10 13.5M2.5 6H13.5M2.5 10H13.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
+};
+static AT: Icon = Icon {
+    name: "lumo-at",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M10.5 8V9C10.5 10.2 12.8 10.6 13.3 8.8C14.2 5.4 11.6 2.5 8 2.5C4.9 2.5 2.5 4.9 2.5 8S4.9 13.5 8 13.5C9.1 13.5 10 13.2 10.8 12.7" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
+};
+static CHECKS: Icon = Icon {
+    name: "lumo-checks",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5.5 8.2L7.2 9.8L10.5 6.3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static FLAME: Icon = Icon {
+    name: "lumo-flame",
+    view: 16.0,
+    body: r#"<path d="M8 14C5.5 14 3.8 12.2 3.8 9.9C3.8 7.2 6.3 5.9 6.6 2.5C8.8 3.7 9.6 5.8 9.4 7.4C10 6.9 10.4 6.2 10.5 5.5C11.6 6.5 12.2 8 12.2 9.6C12.2 12.2 10.4 14 8 14Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
+};
+static CLOCK: Icon = Icon {
+    name: "lumo-clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8.5" r="5.2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 5.8V8.5L9.8 9.8M6.5 1.8H9.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
+};
+static GEAR: Icon = Icon {
+    name: "lumo-gear",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2V3.6M8 12.4V14M2 8H3.6M12.4 8H14M3.8 3.8L4.9 4.9M11.1 11.1L12.2 12.2M3.8 12.2L4.9 11.1M11.1 4.9L12.2 3.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
+};
+
+fn author_color(handle: &str) -> Color {
+    if handle == HUMAN {
+        return oklch(0.78, 0.12, 250.0);
+    }
+    let h = handle.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    oklch(0.76, 0.13, (h % 360) as f32)
+}
+
+/// The top of the left sidebar: one row per space, plus channel and DM rows.
+pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>, Vec<El>) {
+    let ws = &s.ws;
+    let mut nav = vec![];
+    let items: [(Space, &str, &'static Icon); 5] = [
+        (Space::Code, "Code", &glyphs::FILE_CODE),
+        (Space::Dash, "Dash", &CHECKS),
+        (Space::Fuel, "Fuel", &FLAME),
+        (Space::Timer, "Timer", &CLOCK),
+        (Space::Settings, "Agents", &GEAR),
+    ];
+    for (sp, label, ic) in items {
+        let mut r = SidebarRow::new(label).icon(ic).height(30.0).selected(ws.space == sp).on_select(move |s: &mut State, _| s.ws.go(sp));
+        if sp == Space::Timer && ws.timer_end.is_some() {
+            r = r.trailing(text(clock(ws.timer_remaining().as_secs())).font(k.ty.small).color(green()));
+        }
+        nav.push(r.build(k).key(format!("space-{}", sp.id())));
+    }
+    let (mut chans, mut dms) = (vec![], vec![]);
+    for c in &ws.board.channels {
+        let id = c.id;
+        let on = ws.space == Space::Channels && ws.channel == Some(id);
+        let busy = ws.running.iter().any(|(_, ch)| *ch == id);
+        let label = if c.dm { c.name.trim_start_matches("dm-").to_string() } else { c.name.clone() };
+        let mut r = SidebarRow::new(label).icon(if c.dm { &AT } else { &HASH }).height(28.0).selected(on)
+            .on_select(move |s: &mut State, _| s.ws.open_channel(id));
+        if busy {
+            r = r.trailing(dot(amber()));
+        } else if c.unread > 0 && !on {
+            r = r.trailing(Badge::new(c.unread.to_string()).variant(BadgeVariant::Accent).build(k));
+        }
+        let el = r.build(k).key(format!("ch-{id}"));
+        if c.dm { dms.push(el) } else { chans.push(el) }
+    }
+    (nav, chans, dms)
+}
+
+fn clock(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+pub(super) fn space_view(s: &State, k: &Kit) -> El {
+    let body = match s.ws.space {
+        Space::Channels => channel_view(s, k),
+        Space::Dash => dash_view(s, k),
+        Space::Fuel => fuel_view(s, k),
+        Space::Timer => timer_view(s, k),
+        Space::Settings => settings_view(s, k),
+        Space::Code => nothing_open(k),
+    };
+    let mut c = col().key("space").w_full().h_full().min_w(0.0).min_h(0.0).padding(8.0).child(body);
+    if !s.ws.note.is_empty() {
+        c = c.child(row().w_full().h(26.0).px(10.0).gap(8.0).center_y()
+            .child(text(s.ws.note.clone()).font(k.ty.small).color(k.c.text_muted).shrink().min_w(0.0).truncate())
+            .child(el().grow(1.0))
+            .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+                .label("Dismiss").on_press(|s: &mut State| s.ws.note.clear()).build(k).key("ws-note-x")));
+    }
+    c
+}
+
+fn header(title: String, sub: String, k: &Kit) -> El {
+    row().w_full().px(18.0).py(14.0).gap(12.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(text(title).font(k.ty.body_medium).color(k.c.text_base).truncate())
+            .children((!sub.is_empty()).then(|| text(sub).font(k.ty.small).color(k.c.text_faint).truncate())))
+}
+
+// ---------- channels ----------
+
+fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
+    let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
+    let body = text(m.body.clone()).font(k.ty.ui).color(k.c.text_base).wrap();
+    let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
+    if !grouped {
+        c = c.child(row().gap(8.0).center_y()
+            .child(text(m.author.clone()).font(k.ty.ui_medium).color(author_color(&m.author)))
+            .child(text(when(m.at)).font(k.ty.small).color(k.c.text_faint)));
+    }
+    c = c.child(body);
+    if m.replies > 0 {
+        c = c.child(text(format!("{} repl{} in thread", m.replies, if m.replies == 1 { "y" } else { "ies" })).font(k.ty.small).color(k.c.text_faint));
+    }
+    let avatar = if grouped {
+        el().w(28.0)
+    } else {
+        let initial = m.author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
+        row().size(28.0, 28.0).center().radius(8.0).fill(author_color(&m.author).alpha(0.22))
+            .child(text(initial).font(k.ty.small_medium).color(author_color(&m.author)))
+    };
+    row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().child(avatar).child(c)
+}
+
+fn when(at: f64) -> String {
+    let secs = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) - at).max(0.0) as u64;
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+fn channel_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let Some(ch) = ws.current_channel() else {
+        let hint = ws.board.error.clone().unwrap_or_else(|| "Loading the board…".into());
+        return panel(k).grow(1.0).h_full().center().child(empty("Channels", &hint, k));
+    };
+    let title = if ch.dm { format!("@{}", ch.name.trim_start_matches("dm-")) } else { format!("#{}", ch.name) };
+    let agents: Vec<String> = ws.board.members.iter().filter(|m| m.kind == "agent").map(|m| format!("@{}", m.handle)).collect();
+    let sub = if !ch.topic.is_empty() { ch.topic.clone() } else { format!("Agents: {}", agents.join(" ")) };
+    let mut list = col().w_full().pb(12.0);
+    if ws.board.messages.is_empty() {
+        list = list.child(empty("No messages yet", "Say something, or tag an agent with @name.", k));
+    }
+    let mut prev = None;
+    for m in &ws.board.messages {
+        list = list.child(message_el(m, prev, k));
+        prev = Some(m);
+    }
+    for (h, c) in &ws.running {
+        if *c == ch.id {
+            list = list.child(row().w_full().px(18.0).pt(10.0).gap(8.0).center_y().child(dot(amber()))
+                .child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
+        }
+    }
+    let hint = if work::board_service_up() { format!("Message {title} (ws-vision's board service answers)") } else { format!("Message {title} · tag @agent to put it to work") };
+    let composer = row().w_full().padding(12.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+        .child(TextInput::new(&ws.draft).placeholder(hint).on_edit(|s: &mut State| &mut s.ws.draft)
+            .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft").grow(1.0).min_w(0.0))
+        .child(Button::new("Send").variant(ButtonVariant::Submit).icon(&glyphs::ARROW_RIGHT).on_press(|s: &mut State| s.ws.send()).build(k).key("send"));
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header(title, sub, k))
+        .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
+        .child(composer)
+}
+
+// ---------- dash ----------
+
+fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+    Button::new(label.to_string())
+        .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+        .control_size(ControlSize::Small)
+        .on_press(press)
+        .build(k)
+        .key(key)
+}
+
+fn dash_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let needle = ws.task_search.text.to_lowercase();
+    let shown: Vec<&work::Task> = ws.tasks.iter()
+        .filter(|t| ws.group_filter.is_none_or(|g| t.group == g))
+        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
+        .collect();
+    let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
+    let filters = row().w_full().gap(4.0).center_y()
+        .child(chip(if ws.archive { "Archive" } else { "Tasks" }, "d-view".into(), true, k, |s| {
+            s.ws.archive = !s.ws.archive;
+            s.ws.tasks.clear();
+            s.ws.reload_tasks();
+        }))
+        .child(el().w(8.0))
+        .child(chip(&format!("All {}", ws.tasks.len()), "d-all".into(), ws.group_filter.is_none(), k, |s| s.ws.group_filter = None))
+        .child(chip(&format!("Office {}", count("office")), "d-office".into(), ws.group_filter == Some("office"), k, |s| s.ws.group_filter = Some("office")))
+        .child(chip(&format!("Personal {}", count("personal")), "d-personal".into(), ws.group_filter == Some("personal"), k, |s| s.ws.group_filter = Some("personal")))
+        .child(el().grow(1.0))
+        .child(TextInput::new(&ws.task_search).placeholder("Search tasks").leading_icon(&glyphs::SEARCH).clear_button()
+            .on_edit(|s: &mut State| &mut s.ws.task_search).build(k).key("task-search").w(260.0));
+    let mut add = row().w_full().gap(6.0).center_y()
+        .child(TextInput::new(&ws.task_title).placeholder("New task: the outcome, in one line").leading_icon(&glyphs::PLUS)
+            .on_edit(|s: &mut State| &mut s.ws.task_title).on_submit(|s: &mut State, _| s.ws.add_task()).build(k).key("task-title").grow(1.0).min_w(0.0));
+    for g in ["office", "personal"] {
+        add = add.child(chip(g, format!("tg-{g}"), ws.task_group == g, k, move |s| s.ws.task_group = g));
+    }
+    add = add.child(el().w(6.0));
+    for t in ["quick", "today", "anytime"] {
+        add = add.child(chip(t, format!("tk-{t}"), ws.task_kind == t, k, move |s| s.ws.task_kind = t));
+    }
+    add = add.child(Button::new("Add").variant(ButtonVariant::Submit).on_press(|s: &mut State| s.ws.add_task()).build(k).key("task-add"));
+    let mut list = col().w_full().gap(1.0);
+    if shown.is_empty() {
+        let hint = if ws.task_load.is_pending() { "Loading…" } else { "Nothing matches." };
+        list = list.child(empty("No tasks", hint, k));
+    }
+    for t in shown.iter().take(300) {
+        let id = t.id;
+        let open = ws.open_task == Some(id);
+        let kind_ink = match t.kind.as_str() {
+            "today" => amber(),
+            "quick" => green(),
+            _ => k.c.text_faint,
+        };
+        let check = IconButton::new(if ws.archive { &glyphs::MINUS } else { &glyphs::CHECK }).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+            .label(if ws.archive { "Restore" } else { "Done" }).help(if ws.archive { "Restore" } else { "Done: archive" })
+            .on_press(move |s: &mut State| s.ws.toggle_task(id)).build(k).key(format!("tdone-{id}"));
+        let mut line = row().w_full().h(36.0).px(10.0).gap(10.0).center_y().radius(k.radius.sm).hover(k.c.layer_01)
+            .child(check)
+            .child(text(format!("{id}")).font(k.ty.small).color(k.c.text_faint).w(40.0))
+            .child(text(t.title.clone()).font(k.ty.ui).color(k.c.text_base).grow(1.0).shrink().min_w(0.0).truncate());
+        for tag in t.tags.split([',', ' ']).filter(|x| !x.is_empty()).take(3) {
+            line = line.child(Badge::new(tag.to_string()).variant(BadgeVariant::Subtle).build(k));
+        }
+        line = line.child(text(t.kind.clone()).font(k.ty.small).color(kind_ink).w(56.0))
+            .child(text(t.group.clone()).font(k.ty.small).color(k.c.text_faint).w(60.0))
+            .on_press(move |s: &mut State| s.ws.open_task = if s.ws.open_task == Some(id) { None } else { Some(id) });
+        list = list.child(line.key(format!("t-{id}")));
+        if open && !t.body.trim().is_empty() {
+            list = list.child(col().w_full().ml(60.0).mr(10.0).mb(6.0).padding(12.0).radius(k.radius.md).fill(k.c.layer_01)
+                .child(text(t.body.clone()).font(k.ty.ui).color(k.c.text_muted).wrap()));
+        }
+    }
+    let sub = format!("{} {} · dash.csv", ws.tasks.len(), if ws.archive { "archived" } else { "open" });
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header("Dash".into(), sub, k))
+        .child(col().w_full().px(18.0).pt(12.0).gap(10.0).child(add).child(filters))
+        .child(list.px(8.0).py(8.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+// ---------- fuel ----------
+
+fn stat(label: &str, value: String, k: &Kit) -> El {
+    col().grow(1.0).min_w(0.0).padding(14.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(text(label.to_string()).font(k.ty.small).color(k.c.text_faint))
+        .child(text(value).font(rune::TextStyle { size: 24.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
+}
+
+fn fuel_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let f = &ws.fuel;
+    let mut ranges = row().gap(4.0);
+    for (label, h) in [("24h", 24), ("7d", 168), ("30d", 720)] {
+        ranges = ranges.child(chip(label, format!("fr-{h}"), ws.fuel_hours == h, k, move |s| {
+            s.ws.fuel_hours = h;
+            s.ws.reload_fuel();
+        }));
+    }
+    let stats = row().w_full().gap(10.0)
+        .child(stat("Tokens", work::compact(f.tokens), k))
+        .child(stat("Output", work::compact(f.output), k))
+        .child(stat("Agent calls", work::compact(f.calls), k))
+        .child(stat("Your prompts", work::compact(f.prompts), k))
+        .child(stat("Sessions", f.sessions.to_string(), k))
+        .child(stat("Cost", format!("${:.2}", f.cost), k));
+    // Bars: hours bucketed to at most 48 columns.
+    let per = (f.hours.len() / 48).max(1);
+    let buckets: Vec<i64> = f.hours.chunks(per).map(|c| c.iter().sum()).collect();
+    let top = buckets.iter().copied().max().unwrap_or(0).max(1);
+    let mut bars = row().w_full().h(140.0).gap(3.0).items_end();
+    for (i, b) in buckets.iter().enumerate() {
+        let h = (*b as f32 / top as f32 * 132.0).max(if *b > 0 { 3.0 } else { 1.0 });
+        bars = bars.child(el().key(format!("bar-{i}")).grow(1.0).h(h).radius(2.0).fill(if *b > 0 { oklch(0.72, 0.15, 45.0) } else { k.c.layer_02 }));
+    }
+    let chart = col().w_full().padding(14.0).gap(8.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(row().w_full().child(text("Tokens over time").font(k.ty.ui_medium).color(k.c.text_base)).child(el().grow(1.0))
+            .child(caption(&format!("peak {} per {}h", work::compact(top), per), k)))
+        .child(bars);
+    let mut models = col().w_full().padding(14.0).gap(8.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(text("Models").font(k.ty.ui_medium).color(k.c.text_base));
+    let most = f.models.first().map(|m| m.1).unwrap_or(1).max(1);
+    for (m, t, c) in &f.models {
+        models = models.child(col().w_full().gap(4.0)
+            .child(row().w_full().gap(8.0)
+                .child(text(m.clone()).font(k.ty.ui).color(k.c.text_base).grow(1.0).min_w(0.0).truncate())
+                .child(text(format!("{} · {c} calls", work::compact(*t))).font(k.ty.small).color(k.c.text_faint)))
+            .child(row().w_full().h(4.0).radius(2.0).fill(k.c.layer_02)
+                .child(el().h(4.0).radius(2.0).w_frac(*t as f32 / most as f32).fill(oklch(0.72, 0.15, 45.0)))));
+    }
+    if f.models.is_empty() {
+        models = models.child(caption(if ws.fuel_load.is_pending() { "Loading…" } else { "No agent calls in this range." }, k));
+    }
+    let sub = f.error.clone().unwrap_or_else(|| "OpenCode token use, read from opencode.db".into());
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header("Fuel".into(), sub, k).child(ranges))
+        .child(col().w_full().padding(18.0).gap(14.0).child(stats).child(chart).child(models).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+// ---------- timer ----------
+
+fn timer_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let left = ws.timer_remaining().as_secs();
+    let running = ws.timer_end.is_some();
+    let total = (ws.timer_minutes * 60).max(1);
+    let frac = 1.0 - left as f32 / total as f32;
+    let mut presets = row().gap(6.0);
+    for m in [15u64, 25, 45, 60, 90] {
+        presets = presets.child(chip(&format!("{m}m"), format!("tm-{m}"), ws.timer_minutes == m, k, move |s| s.ws.timer_set(m)));
+    }
+    let big = rune::TextStyle { size: 88.0, line_height: 0.0, ..k.ty.body_medium };
+    let face = col().center().gap(18.0)
+        .child(text(clock(left)).font(big).color(if running { k.c.text_base } else { k.c.text_muted }))
+        .child(row().w(420.0).h(6.0).radius(3.0).fill(k.c.layer_02).child(el().h(6.0).radius(3.0).w_frac(frac.clamp(0.0, 1.0)).fill(green())))
+        .child(row().gap(8.0)
+            .child(Button::new(if running { "Pause" } else if left < total { "Resume" } else { "Start focus" }).variant(ButtonVariant::Submit)
+                .on_press(|s: &mut State| s.ws.timer_toggle()).build(k).key("timer-go"))
+            .child(Button::new("Reset").variant(ButtonVariant::Ghost).on_press(|s: &mut State| {
+                let m = s.ws.timer_minutes;
+                s.ws.timer_set(m);
+            }).build(k).key("timer-reset")))
+        .child(presets)
+        .child(caption(&format!("{} focus block{} done this session", ws.timer_done, if ws.timer_done == 1 { "" } else { "s" }), k));
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header("Timer".into(), "A focus block; a desktop notification when it ends".into(), k))
+        .child(col().grow(1.0).w_full().center().child(face))
+}
+
+// ---------- settings: agents ----------
+
+fn settings_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let mut list = col().w_full().gap(2.0);
+    for m in ws.board.members.iter().filter(|m| m.kind == "agent") {
+        let mm = m.clone();
+        let on = ws.agent.as_deref() == Some(m.handle.as_str());
+        list = list.child(SidebarRow::new(format!("@{}", m.handle)).icon(&AT)
+            .subtitle(if m.model.is_empty() { "default model".to_string() } else { m.model.clone() })
+            .height(44.0).selected(on)
+            .on_select(move |s: &mut State, _| s.ws.edit_agent(Some(mm.clone()))).build(k).key(format!("ag-{}", m.handle)));
+    }
+    let left = col().w(300.0).h_full().padding(12.0).gap(10.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(Button::new("New agent").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.ws.edit_agent(None)).build(k).key("ag-new"))
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    let form = if ws.agent.is_some() {
+        let new = ws.agent.as_deref() == Some("");
+        let f = |label: &str, hint: &str, edit: &TextEdit, key: &str, pick: fn(&mut State) -> &mut TextEdit| {
+            col().w_full().gap(6.0).child(text(label.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(TextInput::new(edit).placeholder(hint.to_string()).on_edit(pick).build(k).key(key.to_string()))
+        };
+        col().w_full().max_w(640.0).padding(24.0).gap(16.0)
+            .child(text(if new { "New agent".to_string() } else { format!("@{}", ws.a_handle.text) }).font(k.ty.body_medium).color(k.c.text_base))
+            .child(caption("Agents are board members backed by an OpenCode session per channel. Tag @handle in any channel and it runs `opencode run` in its folder, then posts its reply.", k).wrap())
+            .child(f("Handle", "fix", &ws.a_handle, "ag-handle", |s| &mut s.ws.a_handle))
+            .child(f("Display name", "Fix", &ws.a_display, "ag-display", |s| &mut s.ws.a_display))
+            .child(f("Model", "provider/model", &ws.a_model, "ag-model", |s| &mut s.ws.a_model))
+            .child(f("Folder", "/home/ntlpt24/Master/Projects/workspace", &ws.a_dir, "ag-dir", |s| &mut s.ws.a_dir))
+            .child(f("Role prompt", "What this agent owns and how it works", &ws.a_persona, "ag-persona", |s| &mut s.ws.a_persona))
+            .child(row().w_full().gap(8.0).child(el().grow(1.0))
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.ws.agent = None).build(k).key("ag-cancel"))
+                .child(Button::new("Save agent").variant(ButtonVariant::Submit).on_press(|s: &mut State| s.ws.save_agent()).build(k).key("ag-save")))
+    } else {
+        col().w_full().h_full().center().child(empty("Taggable agents", "Pick an agent to edit it, or make a new one.", k))
+    };
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header("Agents".into(), format!("{} agents on the board", ws.board.members.iter().filter(|m| m.kind == "agent").count()), k))
+        .child(row().grow(1.0).min_h(0.0).child(left).child(form.scroll(ScrollSpec::default()).grow(1.0).min_w(0.0)))
+}

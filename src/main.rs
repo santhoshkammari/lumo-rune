@@ -8,7 +8,9 @@ mod projects;
 mod prs;
 mod remote;
 mod session;
+mod space;
 mod view;
+mod work;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,7 @@ pub struct State {
     shown: Option<Detail>,
     reply: TextEdit,
     note: String,
+    ws: space::Ws,
 }
 
 /// What the right panel lists.
@@ -185,6 +188,7 @@ impl State {
             shown: None,
             reply: TextEdit::new(""),
             note: String::new(),
+            ws: space::Ws::default(),
         }
     }
 
@@ -215,6 +219,9 @@ impl State {
         };
         s.refresh();
         s.restore_tabs();
+        if let Ok(sp) = std::env::var("LUMO_SPACE") {
+            s.ws.go(space::Space::parse(&sp));
+        }
         match std::env::var("LUMO_TAB").as_deref() {
             Ok("new") => s.open_tab(Pane::New),
             Ok("launch") => s.new_launcher(),
@@ -251,7 +258,8 @@ impl State {
         syncing.cancel();
         job.cancel();
         detail.cancel();
-        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, active: path.clone(), repo: path, ..State::blank(config) };
+        let ws = std::mem::take(&mut self.ws);
+        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, active: path.clone(), repo: path, ..State::blank(config) };
         self.sync();
         self.refresh();
         self.restore_tabs();
@@ -578,12 +586,13 @@ impl State {
 fn setup(s: &mut State, waker: Waker) {
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
-    s.detail.set_waker(waker);
+    s.detail.set_waker(waker.clone());
+    s.ws.set_waker(waker);
     s.sync();
 }
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = s.ws.poll();
     if let Some(sync) = s.syncing.take() {
         if let Some(e) = &sync.error {
             s.note = e.lines().next().unwrap_or("").to_string();
