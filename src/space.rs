@@ -14,6 +14,7 @@ pub const CHAT: &str = "chat";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
     Code,
+    Agents,
     Channels,
     Dash,
     Chat,
@@ -33,6 +34,7 @@ impl Space {
     pub fn id(self) -> &'static str {
         match self {
             Space::Code => "code",
+            Space::Agents => "agents",
             Space::Channels => "channels",
             Space::Dash => "dash",
             Space::Chat => "chat",
@@ -41,7 +43,7 @@ impl Space {
     }
 
     pub fn parse(s: &str) -> Space {
-        [Space::Channels, Space::Dash, Space::Chat, Space::Settings].into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
+        [Space::Agents, Space::Channels, Space::Dash, Space::Chat, Space::Settings].into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
     }
 }
 

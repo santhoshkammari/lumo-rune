@@ -7,6 +7,8 @@ use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, okl
 
 #[path = "space_view.rs"]
 mod space_view;
+#[path = "agents_view.rs"]
+mod agents_view;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextInput, glyphs};
@@ -908,7 +910,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
     SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, pr_panel(s, &k))
+        .inspector(&s.right, |s: &mut State| &mut s.right, if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)

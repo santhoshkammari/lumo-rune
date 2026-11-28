@@ -59,8 +59,12 @@ pub(super) fn top_rows(s: &State, k: &Kit) -> Vec<El> {
     vec![
         SidebarRow::new("Dash").icon(&CHECKS).height(32.0).selected(ws.space == Space::Dash)
             .on_select(|s: &mut State, _| s.ws.go(Space::Dash)).build(k).key("side-dash"),
-        SidebarRow::new("Agents").icon(&ROBOT).height(32.0).selected(ws.space == Space::Settings && ws.tab == Tab::Agents)
-            .on_select(|s: &mut State, _| s.ws.open_tab(Tab::Agents)).build(k).key("side-agents"),
+        SidebarRow::new("Agents").icon(&ROBOT).height(32.0).selected(ws.space == Space::Agents)
+            .on_select(|s: &mut State, _| {
+                s.ws.go(Space::Agents);
+                s.right.set_open(true);
+                s.oc.refresh();
+            }).build(k).key("side-agents"),
     ]
 }
 
@@ -122,13 +126,13 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (time, date) = work::local_clock(now);
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
-    let mut usage = row().gap(10.0).center_y();
+    let mut usage = col().gap(2.0);
     if let Ok(list) = &s.ws.usage {
         for u in list {
             if let Some((name, pct, _)) = u.windows.first() {
                 let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
                 usage = usage.child(row().gap(4.0).center_y().child(dot(ink))
-                    .child(text(format!("{} {name} {pct:.0}%", u.provider.split_whitespace().next().unwrap_or(""))).font(k.ty.small).color(k.c.text_muted)));
+                    .child(text(format!("{} {} {pct:.0}%", u.provider.split_whitespace().next().unwrap_or(""), name.split_whitespace().next().unwrap_or(""))).font(k.ty.small).color(k.c.text_muted)));
             }
         }
     }
@@ -151,6 +155,7 @@ pub(super) fn space_view(s: &State, k: &Kit) -> El {
         Space::Chat => chat_view(s, k),
         Space::Settings => settings_view(s, k),
         Space::Code => nothing_open(k),
+        Space::Agents => agents_view::center(s, k),
     };
     let mut c = col().key("space").w_full().h_full().min_w(0.0).min_h(0.0).padding(8.0).child(body);
     if !s.ws.note.is_empty() {
