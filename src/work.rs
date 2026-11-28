@@ -431,6 +431,15 @@ pub fn archive_channel(id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Empties a channel: its messages go, and its agents start fresh sessions.
+pub fn clear_channel(id: i64) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    for sql in ["DELETE FROM messages WHERE channel_id = ?1", "DELETE FROM agent_sessions WHERE channel_id = ?1"] {
+        c.execute(sql, [id]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn delete_channel(id: i64) -> Result<(), String> {
     let c = open().map_err(|e| e.to_string())?;
     for sql in ["DELETE FROM messages WHERE channel_id = ?1", "DELETE FROM channel_members WHERE channel_id = ?1",
