@@ -6,13 +6,14 @@ mod ai;
 mod git;
 mod projects;
 mod prs;
+mod remote;
 mod session;
 mod view;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rune::{AppSpec, KeyEvent, TextEdit, Tx};
+use rune::{AppSpec, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_kit::diff::{DiffState, FileDiff, parse};
 use rune_kit::shell::PaneState;
 
@@ -49,6 +50,30 @@ pub struct State {
     pr_files: Vec<FileDiff>,
     pr_file: usize,
     reviews: HashMap<u32, String>,
+    side: Side,
+    remote: remote::Sync,
+    syncing: Latest<remote::Sync>,
+    job: Latest<Result<String, String>>,
+    busy: Option<&'static str>,
+    detail: Latest<Detail>,
+    shown: Option<Detail>,
+    reply: TextEdit,
+    note: String,
+}
+
+/// What the right panel lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Pulls,
+    Issues,
+}
+
+/// A GitHub pull request's or issue's diff and comments, loaded off the main thread.
+#[derive(Clone, Default)]
+pub struct Detail {
+    pub pane: Option<Pane>,
+    pub diff: String,
+    pub comments: Vec<(String, String)>,
 }
 
 /// One tab in the center strip.
@@ -58,6 +83,8 @@ pub enum Pane {
     New,
     Pr(u32),
     Launch(u32),
+    Gh(u32),
+    Issue(u32),
 }
 
 impl Pane {
@@ -67,6 +94,8 @@ impl Pane {
             Pane::New => "new".into(),
             Pane::Pr(n) => format!("pr-{n}"),
             Pane::Launch(n) => format!("launch-{n}"),
+            Pane::Gh(n) => format!("gh-{n}"),
+            Pane::Issue(n) => format!("issue-{n}"),
         }
     }
 
@@ -80,6 +109,8 @@ impl Pane {
                 match kind {
                     "pr" => Some(Pane::Pr(n)),
                     "launch" => Some(Pane::Launch(n)),
+                    "gh" => Some(Pane::Gh(n)),
+                    "issue" => Some(Pane::Issue(n)),
                     _ => None,
                 }
             }
@@ -145,6 +176,15 @@ impl State {
             pr_files: vec![],
             pr_file: 0,
             reviews: HashMap::new(),
+            side: Side::Pulls,
+            remote: remote::Sync::default(),
+            syncing: Latest::default(),
+            job: Latest::default(),
+            busy: None,
+            detail: Latest::default(),
+            shown: None,
+            reply: TextEdit::new(""),
+            note: String::new(),
         }
     }
 
@@ -207,7 +247,12 @@ impl State {
         let repos = std::mem::take(&mut self.repos);
         let (left, right) = (self.left.clone(), self.right.clone());
         let filter = self.pr_filter;
-        *self = State { repos, left, right, pr_filter: filter, active: path.clone(), repo: path, ..State::blank(config) };
+        let (syncing, job, detail) = (std::mem::take(&mut self.syncing), std::mem::take(&mut self.job), std::mem::take(&mut self.detail));
+        syncing.cancel();
+        job.cancel();
+        detail.cancel();
+        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, active: path.clone(), repo: path, ..State::blank(config) };
+        self.sync();
         self.refresh();
         self.restore_tabs();
     }
@@ -370,6 +415,9 @@ impl State {
             self.tabs.push(pane);
         }
         self.cur = Some(pane);
+        if matches!(pane, Pane::Gh(_) | Pane::Issue(_)) {
+            self.load_detail(pane);
+        }
         self.dd = None;
         match pane {
             Pane::Code => self.load_diff(),
@@ -413,6 +461,67 @@ impl State {
                 None => self.cur = None,
             }
         }
+    }
+
+    /// Fetches and lists the remote side, off the main thread.
+    fn sync(&mut self) {
+        if !self.has_repo() {
+            return;
+        }
+        let repo = self.repo.clone();
+        self.syncing.request(repo, |r| remote::sync(&r));
+    }
+
+    /// Runs a pull or push in the background and refreshes when it lands.
+    fn run_job(&mut self, what: &'static str) {
+        let tree = self.active.clone();
+        self.busy = Some(what);
+        self.note = format!("{what}…");
+        self.job.request(tree, move |t| if what == "Pull" { remote::pull(&t) } else { remote::push(&t) });
+    }
+
+    fn load_detail(&mut self, pane: Pane) {
+        let Some(slug) = self.remote.github.clone() else { return };
+        if self.shown.as_ref().is_some_and(|d| d.pane == Some(pane)) {
+            if let Pane::Gh(_) = pane {
+                self.show_pr_file();
+            }
+            return;
+        }
+        self.shown = Some(Detail { pane: Some(pane), ..Detail::default() });
+        self.pr_files.clear();
+        self.diff.set_files(vec![]);
+        self.detail.request((slug, pane), |(slug, pane)| match pane {
+            Pane::Gh(n) => Detail { pane: Some(pane), diff: remote::pr_diff(&slug, n), comments: remote::comments(&slug, "pr", n) },
+            Pane::Issue(n) => Detail { pane: Some(pane), diff: String::new(), comments: remote::comments(&slug, "issue", n) },
+            _ => Detail::default(),
+        });
+    }
+
+    /// Posts a comment on the open GitHub pull request or issue, then reloads its comments.
+    fn post_comment(&mut self, pane: Pane) {
+        let (Some(slug), body) = (self.remote.github.clone(), self.reply.text.trim().to_string()) else { return };
+        if body.is_empty() {
+            return;
+        }
+        let (kind, n) = match pane {
+            Pane::Gh(n) => ("pr", n),
+            Pane::Issue(n) => ("issue", n),
+            _ => return,
+        };
+        self.reply.clear();
+        if let Some(d) = self.shown.as_mut() {
+            d.comments.push(("you".into(), body.clone()));
+        }
+        self.detail.request((slug, body), move |(slug, body)| {
+            let posted = remote::comment(&slug, kind, n, &body);
+            let diff = if kind == "pr" { remote::pr_diff(&slug, n) } else { String::new() };
+            let mut comments = remote::comments(&slug, kind, n);
+            if let Err(e) = posted {
+                comments.push(("lumo".into(), format!("Comment failed: {e}")));
+            }
+            Detail { pane: Some(pane), diff, comments }
+        });
     }
 
     fn show_pr_file(&mut self) {
@@ -466,6 +575,56 @@ impl State {
     }
 }
 
+fn setup(s: &mut State, waker: Waker) {
+    s.syncing.set_waker(waker.clone());
+    s.job.set_waker(waker.clone());
+    s.detail.set_waker(waker);
+    s.sync();
+}
+
+fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(sync) = s.syncing.take() {
+        if let Some(e) = &sync.error {
+            s.note = e.lines().next().unwrap_or("").to_string();
+        } else if s.busy.is_none() {
+            s.note = match &sync.github {
+                Some(g) => format!("Synced with {g}"),
+                None => "Fetched".into(),
+            };
+        }
+        s.remote = sync;
+        s.refresh();
+        changed = true;
+    }
+    if let Some(r) = s.job.take() {
+        let what = s.busy.take().unwrap_or("Job");
+        match r {
+            Ok(out) => s.note = format!("{what} done. {}", out.lines().last().unwrap_or("").trim()),
+            Err(e) => s.status = format!("{what} failed: {e}"),
+        }
+        s.refresh();
+        changed = true;
+    }
+    if let Some(d) = s.detail.take() {
+        if d.pane.is_some() && d.pane == s.shown.as_ref().and_then(|x| x.pane) {
+            if !d.diff.is_empty() {
+                s.pr_files = rune_kit::diff::parse(&d.diff);
+                s.pr_file = 0;
+                if s.cur == d.pane {
+                    s.show_pr_file();
+                }
+            }
+            s.shown = Some(d);
+        }
+        changed = true;
+    }
+    if changed {
+        tx.instant();
+    }
+    changed
+}
+
 fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }
@@ -487,6 +646,8 @@ fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
 fn main() {
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),
+        setup: Some(setup),
+        poll: Some(poll),
         scenes: &[("default", |_| {})],
         ..AppSpec::new("Lumo", (1440.0, 860.0), State::new, view::view)
     });
