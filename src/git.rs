@@ -12,7 +12,7 @@ pub struct Worktree {
     pub dirty: usize,
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -47,6 +47,19 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
         wt.dirty = git(&wt.path, &["status", "--porcelain"]).map(|s| s.lines().count()).unwrap_or(0);
     }
     Ok(list)
+}
+
+pub fn git_dir(repo: &Path) -> Result<PathBuf, String> {
+    let out = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    Ok(PathBuf::from(out.trim()))
+}
+
+pub fn diff_stat(repo: &Path, target: &str, source: &str) -> String {
+    git(repo, &["diff", "--stat", &format!("{target}...{source}")]).unwrap_or_default()
+}
+
+pub fn merge_branch(tree: &Path, source: &str, message: &str) -> Result<(), String> {
+    git(tree, &["-c", "user.name=Lumo", "-c", "user.email=lumo@localhost", "merge", "--no-ff", "-m", message, source]).map(|_| ())
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<String>, String> {
