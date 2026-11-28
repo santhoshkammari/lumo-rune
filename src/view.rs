@@ -798,7 +798,7 @@ fn composer_box(input: El, send: El, hint: &str, k: &Kit) -> El {
     col().w_full().gap(0.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
         .child(row().w_full().px(6.0).pt(6.0).child(input.grow(1.0).min_w(0.0)))
         .child(row().w_full().h(34.0).px(12.0).pb(4.0).gap(8.0).center_y()
-            .child(text(hint.to_string()).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate())
+            .children((!hint.is_empty()).then(|| text(hint.to_string()).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
             .child(el().grow(1.0))
             .child(send))
 }
@@ -809,9 +809,7 @@ fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
     let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
         .label("Send").help("Send (Enter)").on_press(move |s: &mut State| s.send_talk(me)).build(k).key("talk-send");
-    let agents: Vec<String> = s.ws.board.members.iter().filter(|m| m.kind == "agent").map(|m| format!("@{}", m.handle)).collect();
-    let hint = if agents.is_empty() { "Enter to send".to_string() } else { format!("Enter to send · {}", agents.join(" ")) };
-    col().w_full().padding(10.0).child(composer_box(input, send, &hint, k))
+    col().w_full().padding(10.0).child(composer_box(input, send, "", k))
 }
 
 /// A pull request's conversation: comments, agents at work, and the composer.

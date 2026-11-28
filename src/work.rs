@@ -406,9 +406,9 @@ mod tests {
 // ---------- channels: create, archive, delete ----------
 
 pub fn create_channel(name: &str) -> Result<i64, String> {
-    let name = name.trim().trim_start_matches('#').to_lowercase().replace(' ', "-");
-    if !valid_handle(&name) {
-        return Err("Channel name: 2-32 chars, a-z 0-9 - _, starting with a letter".into());
+    let name = channel_slug(name);
+    if name.is_empty() {
+        return Err("Give the channel a name".into());
     }
     let c = open().map_err(|e| e.to_string())?;
     c.execute("INSERT INTO channels (name, topic, kind, created_by, created_at) VALUES (?1, '', 'channel', ?2, ?3)",
@@ -417,6 +417,12 @@ pub fn create_channel(name: &str) -> Result<i64, String> {
     c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) SELECT ?1, handle FROM members WHERE COALESCE(hidden, 0) = 0",
         [id]).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// "My Channel #2" -> "my-channel-2".
+pub fn channel_slug(name: &str) -> String {
+    let raw: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' }).collect();
+    raw.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-").chars().take(64).collect()
 }
 
 pub fn archive_channel(id: i64) -> Result<(), String> {
@@ -519,7 +525,7 @@ fn utc_offset() -> i64 {
     })
 }
 
-/// ("14:05:09", "Sun, 29 Nov 2026") for unix seconds, in local time.
+/// ("2:05:09 PM", "Sun, 29 Nov 2026") for unix seconds, in local time.
 pub fn local_clock(unix: i64) -> (String, String) {
     let t = unix + utc_offset();
     let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
@@ -535,7 +541,9 @@ pub fn local_clock(unix: i64) -> (String, String) {
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
     let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
-    (format!("{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60), format!("{wd}, {d} {mon} {y}"))
+    let h = secs / 3600;
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    (format!("{h12}:{:02}:{:02} {}", secs % 3600 / 60, secs % 60, if h < 12 { "AM" } else { "PM" }), format!("{wd}, {d} {mon} {y}"))
 }
 
 #[cfg(test)]
@@ -555,5 +563,8 @@ mod more_tests {
         let (_, date) = local_clock(1_795_893_444 - utc_offset());
         assert!(date.ends_with("2026"), "{date}");
         assert_eq!(local_clock(-utc_offset()).1, "Thu, 1 Jan 1970");
+        assert_eq!(local_clock(13 * 3600 + 5 * 60 + 9 - utc_offset()).0, "1:05:09 PM");
+        assert_eq!(local_clock(-utc_offset()).0, "12:00:00 AM");
+        assert_eq!(channel_slug(" My Channel #2 "), "my-channel-2");
     }
 }
