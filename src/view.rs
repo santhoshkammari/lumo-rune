@@ -8,7 +8,7 @@ use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput, glyphs};
 
-use crate::{Dd, Item, Pane, State, git, projects, prs};
+use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
 
 static DOTS: Icon = Icon {
     name: "lumo-dots",
@@ -24,6 +24,21 @@ static PULL: Icon = Icon {
     name: "lumo-pull",
     view: 16.0,
     body: r#"<circle cx="4.5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M4.5 5.4V10.6M11.5 10.6V6.5C11.5 5.4 10.8 4.5 9.5 4.5H7.5M8.8 3L7.3 4.5L8.8 6" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ISSUE: Icon = Icon {
+    name: "lumo-issue",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/>"#,
+};
+static DOWN: Icon = Icon {
+    name: "lumo-down",
+    view: 16.0,
+    body: r#"<path d="M8 3V12M4.5 8.5L8 12L11.5 8.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static UP: Icon = Icon {
+    name: "lumo-up",
+    view: 16.0,
+    body: r#"<path d="M8 13V4M4.5 7.5L8 4L11.5 7.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 static REFRESH: Icon = Icon {
     name: "lumo-refresh",
@@ -202,9 +217,38 @@ fn pr_row(s: &State, p: &prs::LocalPr, k: &Kit) -> El {
         .key(format!("pr-{id}"))
 }
 
+fn remote_status(state: &str) -> prs::Status {
+    match state {
+        "merged" => prs::Status::Merged,
+        "closed" => prs::Status::Closed,
+        _ => prs::Status::Open,
+    }
+}
+
+fn remote_row(s: &State, r: &remote::Remote, pane: Pane, k: &Kit) -> El {
+    let st = remote_status(&r.state);
+    let stat = Badge::new(r.state.clone()).variant(if st == prs::Status::Open { BadgeVariant::Accent } else { BadgeVariant::Subtle }).build(k);
+    let sub = if r.head.is_empty() { format!("GitHub · {}", r.author) } else { format!("GitHub · {} → {}", short(&r.head, 16), short(&r.base, 12)) };
+    SidebarRow::new(format!("#{}  {}", r.number, r.title))
+        .icon(if matches!(pane, Pane::Issue(_)) { &ISSUE } else { &PULL })
+        .subtitle(sub)
+        .height(46.0)
+        .selected(s.cur == Some(pane))
+        .trailing(stat)
+        .on_select(move |s: &mut State, _| s.open_tab(pane))
+        .build(k)
+        .key(pane.id())
+}
+
 fn pr_panel(s: &State, k: &Kit) -> El {
     let needle = s.pr_search.text.to_lowercase();
-    let count = |st| s.prs.iter().filter(|p| p.status == st).count();
+    let hit = |t: String| needle.is_empty() || t.to_lowercase().contains(&needle);
+    let pulls = s.side == Side::Pulls;
+    let remote_items: &[remote::Remote] = if pulls { &s.remote.prs } else { &s.remote.issues };
+    let count = |st: prs::Status| {
+        remote_items.iter().filter(|r| remote_status(&r.state) == st).count() + if pulls { s.prs.iter().filter(|p| p.status == st).count() } else { 0 }
+    };
+    let total = remote_items.len() + if pulls { s.prs.len() } else { 0 };
     let chip = |label: String, key: &'static str, on: bool, pick: Option<prs::Status>| {
         Button::new(label)
             .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
@@ -217,27 +261,56 @@ fn pr_panel(s: &State, k: &Kit) -> El {
         .child(chip(format!("Open {}", count(prs::Status::Open)), "f-open", s.pr_filter == Some(prs::Status::Open), Some(prs::Status::Open)))
         .child(chip(format!("Merged {}", count(prs::Status::Merged)), "f-merged", s.pr_filter == Some(prs::Status::Merged), Some(prs::Status::Merged)))
         .child(chip(format!("Closed {}", count(prs::Status::Closed)), "f-closed", s.pr_filter == Some(prs::Status::Closed), Some(prs::Status::Closed)))
-        .child(chip(format!("All {}", s.prs.len()), "f-all", s.pr_filter.is_none(), None));
-    let shown: Vec<&prs::LocalPr> = s.prs.iter().rev()
-        .filter(|p| s.pr_filter.is_none() || s.pr_filter == Some(p.status))
-        .filter(|p| needle.is_empty() || format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase().contains(&needle))
-        .collect();
+        .child(chip(format!("All {total}"), "f-all", s.pr_filter.is_none(), None));
+    let keep = |st: prs::Status| s.pr_filter.is_none() || s.pr_filter == Some(st);
     let mut list = col().w_full().gap(2.0);
-    if shown.is_empty() {
-        list = list.child(empty("No pull requests", "Nothing matches this filter.", k));
+    let mut any = false;
+    if pulls {
+        let local: Vec<&prs::LocalPr> = s.prs.iter().rev().filter(|p| keep(p.status))
+            .filter(|p| hit(format!("#{} {} {} {}", p.id, p.title, p.source, p.target))).collect();
+        if !local.is_empty() && !s.remote.prs.is_empty() {
+            list = list.child(row().h(24.0).px(8.0).center_y().child(caption("Local", k)));
+        }
+        for p in local {
+            any = true;
+            list = list.child(pr_row(s, p, k));
+        }
     }
-    for p in shown {
-        list = list.child(pr_row(s, p, k));
+    let remote_hits: Vec<&remote::Remote> = remote_items.iter().filter(|r| keep(remote_status(&r.state)))
+        .filter(|r| hit(format!("#{} {} {} {} {}", r.number, r.title, r.author, r.head, r.base))).collect();
+    if !remote_hits.is_empty() {
+        list = list.child(row().h(24.0).px(8.0).center_y().child(caption(&format!("GitHub · {}", s.remote.github.clone().unwrap_or_default()), k)));
     }
-    let head = row().w_full().h(36.0).center_y().gap(8.0)
-        .child(text("Pull requests").font(k.ty.ui_medium).color(k.c.text_base))
+    for r in remote_hits {
+        any = true;
+        let pane = if pulls { Pane::Gh(r.number) } else { Pane::Issue(r.number) };
+        list = list.child(remote_row(s, r, pane, k));
+    }
+    if !any {
+        let hint = match (&s.remote.github, pulls) {
+            (None, false) => "This folder has no GitHub remote.",
+            _ => "Nothing matches this filter.",
+        };
+        list = list.child(empty(if pulls { "No pull requests" } else { "No issues" }, hint, k));
+    }
+    let tab = |label: &str, key: &'static str, side: Side| {
+        Button::new(label.to_string())
+            .variant(if s.side == side { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.side = side)
+            .build(k)
+            .key(key)
+    };
+    let head = row().w_full().h(36.0).center_y().gap(4.0)
+        .child(tab("Pull requests", "side-pulls", Side::Pulls))
+        .child(tab("Issues", "side-issues", Side::Issues))
         .child(el().grow(1.0))
-        .child(IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .children(pulls.then(|| IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
             .label("New pull request").help("New pull request")
-            .on_press(|s: &mut State| s.open_tab(Pane::New)).build(k).key("new-pr"));
+            .on_press(|s: &mut State| s.open_tab(Pane::New)).build(k).key("new-pr")));
     col().key("pr-panel").w_full().h_full().px(12.0).pt(8.0).pb(12.0).gap(10.0)
         .child(head)
-        .child(search(&s.pr_search, "pr-search", "Search pull requests", k, |s| &mut s.pr_search))
+        .child(search(&s.pr_search, "pr-search", if pulls { "Search pull requests" } else { "Search issues" }, k, |s| &mut s.pr_search))
         .child(filters)
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
@@ -253,6 +326,14 @@ fn tab_title(s: &State, p: Pane) -> (String, &'static Icon) {
             (format!("#{id} {t}"), &PULL)
         }
         Pane::Launch(_) => ("New tab".into(), &glyphs::SEARCH),
+        Pane::Gh(n) => {
+            let t = s.remote.prs.iter().find(|x| x.number == n).map(|x| short(&x.title, 22)).unwrap_or_default();
+            (format!("#{n} {t}"), &PULL)
+        }
+        Pane::Issue(n) => {
+            let t = s.remote.issues.iter().find(|x| x.number == n).map(|x| short(&x.title, 22)).unwrap_or_default();
+            (format!("#{n} {t}"), &ISSUE)
+        }
     }
 }
 
@@ -615,6 +696,87 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
+fn bubble(author: &str, body: &str, k: &Kit) -> El {
+    let initial = author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
+    row().w_full().gap(10.0).items_start()
+        .child(row().size(24.0, 24.0).center().radius(12.0).fill(k.c.layer_03).child(text(initial).font(k.ty.small_medium).color(k.c.text_base)))
+        .child(col().grow(1.0).min_w(0.0).padding(10.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+            .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
+            .child(text(if body.trim().is_empty() { "No description.".to_string() } else { body.to_string() }).font(k.ty.ui).color(k.c.text_base).wrap()))
+}
+
+fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
+    let (items, n) = match me {
+        Pane::Gh(n) => (&s.remote.prs, n),
+        Pane::Issue(n) => (&s.remote.issues, n),
+        _ => return nothing_open(k),
+    };
+    let Some(r) = items.iter().find(|x| x.number == n) else {
+        return panel(k).grow(1.0).h_full().center().child(empty("Loading from GitHub", "Press refresh if this stays.", k));
+    };
+    let url = r.url.clone();
+    let mut tags = row().gap(8.0).center_y().child(pill(r.state.clone(), status_ink(remote_status(&r.state), k), k)).child(caption(&format!("by {}", r.author), k));
+    if !r.head.is_empty() {
+        tags = tags.child(Badge::new(r.head.clone()).variant(BadgeVariant::Subtle).build(k))
+            .child(icon(&glyphs::ARROW_RIGHT, 12.0).color(k.c.icon_faint))
+            .child(Badge::new(r.base.clone()).variant(BadgeVariant::Subtle).build(k));
+    }
+    let head = row().w_full().px(16.0).py(12.0).gap(16.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(6.0)
+            .child(row().gap(10.0).center_y()
+                .child(text(r.title.clone()).font(k.ty.body_medium).color(k.c.text_base).shrink().min_w(0.0).truncate())
+                .child(text(format!("#{n}")).font(k.ty.body).color(k.c.text_faint)))
+            .child(tags))
+        .child(Button::new("Open on GitHub").variant(ButtonVariant::Ghost).icon(&glyphs::ARROW_RIGHT).on_press(move |_: &mut State| {
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }).build(k).key("open-gh"));
+    let loading = s.detail.is_pending();
+    let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, k));
+    if let Some(d) = s.shown.as_ref().filter(|d| d.pane == Some(me)) {
+        for (who, body) in &d.comments {
+            thread = thread.child(bubble(who, body, k));
+        }
+    }
+    if loading {
+        thread = thread.child(caption("Loading comments…", k));
+    }
+    let composer = col().w_full().padding(12.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+        .child(field(&s.reply, "Leave a comment", |s| &mut s.reply).on_submit(move |s: &mut State, _| s.post_comment(me)).build(k).key("reply"))
+        .child(row().w_full().child(el().grow(1.0))
+            .child(Button::new("Comment").variant(ButtonVariant::Submit).on_press(move |s: &mut State| s.post_comment(me)).build(k).key("comment")));
+    let convo = col().h_full().min_h(0.0)
+        .child(thread.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(composer);
+    let body = if let Pane::Gh(_) = me {
+        let mut files = col().w_full().px(6.0).gap(1.0);
+        for (i, f) in s.pr_files.iter().enumerate() {
+            let (plus, minus) = line_counts(f);
+            let name = file_name(f);
+            let on = i == s.pr_file;
+            files = files.child(row().key(format!("ghf-{i}")).w_full().h(28.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
+                .fill(if on { k.c.layer_02 } else { Color::TRANSPARENT }).hover(if on { k.c.layer_02 } else { k.c.layer_01 })
+                .child(icon(&glyphs::FILE, 14.0).color(k.c.icon_muted))
+                .child(text(name.rsplit('/').next().unwrap_or(&name).to_string()).font(k.ty.ui).color(if on { k.c.text_base } else { k.c.text_muted }).grow(1.0).shrink().min_w(0.0).truncate())
+                .child(text(format!("+{plus}")).font(k.ty.small).color(green()))
+                .child(text(format!("-{minus}")).font(k.ty.small).color(red()))
+                .on_press(move |s: &mut State| {
+                    s.pr_file = i;
+                    s.show_pr_file();
+                }));
+        }
+        let left = col().w(340.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+            .child(col().w_full().max_h(240.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                .child(row().w_full().h(32.0).px(12.0).gap(8.0).center_y().child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.pr_files.len().to_string(), k)))
+                .child(files.scroll(ScrollSpec::default()).shrink().min_h(0.0)))
+            .child(convo.grow(1.0));
+        let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
+        row().grow(1.0).min_h(0.0).min_w(0.0).child(left).child(d.grow(1.0).min_w(0.0).min_h(0.0))
+    } else {
+        row().grow(1.0).min_h(0.0).min_w(0.0).justify_center().child(convo.w_full().max_w(820.0))
+    };
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(head).child(body)
+}
+
 fn welcome(k: &Kit) -> El {
     panel(k).grow(1.0).h_full().center().gap(14.0)
         .child(row().size(44.0, 44.0).center().radius(k.radius.lg).fill(k.c.layer_02).child(icon(&glyphs::FOLDER_OPEN, 22.0).color(k.c.icon_base)))
@@ -639,6 +801,7 @@ fn center(s: &State, k: &Kit) -> El {
         Some(Pane::New) => pr_new_view(s, k),
         Some(Pane::Pr(id)) => pr_detail_view(s, id, k),
         Some(me @ Pane::Launch(_)) => launcher_view(s, me, k),
+        Some(me @ (Pane::Gh(_) | Pane::Issue(_))) => remote_view(s, me, k),
         None => nothing_open(k),
     };
     let mut c = col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
@@ -664,9 +827,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let lead = row().gap(8.0).center_y()
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
         .children((!branch.is_empty()).then(|| pill(branch, green(), &k)));
+    let syncing = s.syncing.is_pending() || s.busy.is_some();
     let trail = row().gap(2.0).center_y()
-        .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh")
-            .on_press(|s: &mut State| s.refresh()).build(&k).key("refresh"))
+        .children((!s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
+        .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
+            .on_press(|s: &mut State| {
+                s.refresh();
+                s.note = "Syncing…".into();
+                s.sync();
+            }).build(&k).key("refresh"))
+        .child(IconButton::new(&DOWN).variant(IconButtonVariant::GhostMuted).label("Pull").help("Pull (fast-forward)")
+            .on_press(|s: &mut State| s.run_job("Pull")).build(&k).key("pull"))
+        .child(IconButton::new(&UP).variant(IconButtonVariant::GhostMuted).label("Push").help("Push")
+            .on_press(|s: &mut State| s.run_job("Push")).build(&k).key("push"))
         .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
             .control_size(ControlSize::Small).icon(&PULL)
             .on_press(|s: &mut State| s.right.toggle()).build(&k).key("pulls-toggle"))
