@@ -399,7 +399,7 @@ impl Ws {
         self.running.push((handle.clone(), channel));
         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            let r = work::run_agent(&handle, channel);
+            let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
             let _ = tx.send((handle, channel, r));
             if let Some(w) = waker {
                 w();
