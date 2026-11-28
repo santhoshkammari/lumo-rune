@@ -564,7 +564,19 @@ impl Ws {
             changed = true;
         }
         if let Some(u) = self.usage_load.take() {
-            self.usage = u;
+            // A provider that failed this round keeps its last windows (Claude's 5h / 7d).
+            match (u, &self.usage) {
+                (Ok(mut new), Ok(old)) => {
+                    for n in new.iter_mut().filter(|n| n.windows.is_empty()) {
+                        if let Some(o) = old.iter().find(|o| o.provider == n.provider) {
+                            n.windows = o.windows.clone();
+                        }
+                    }
+                    self.usage = Ok(new);
+                }
+                (Err(_), Ok(old)) if !old.is_empty() => {}
+                (u, _) => self.usage = u,
+            }
             changed = true;
         }
         // The sidebar clock ticks every second.

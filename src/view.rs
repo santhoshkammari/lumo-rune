@@ -799,10 +799,12 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
 /// A Slack-style message box: a roomy input, a hint line and a send button inside one frame.
 /// The chat box used everywhere (channels, DMs, PR conversations, Chat): a borderless input
 /// over a toolbar of `tools` on the left and Send on the right, in one rounded box.
-fn composer_box(input: El, tools: Vec<El>, send: El, k: &Kit) -> El {
-    col().w_full().radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
-        .child(row().w_full().px(12.0).pt(10.0).child(input.grow(1.0).min_w(0.0)))
-        .child(row().w_full().px(6.0).pb(6.0).gap(2.0).center_y().children(tools).child(el().grow(1.0)).child(send))
+/// Enter sends; there is no send button (as in opencode-rune's composer).
+fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
+    col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
+        .child(row().w_full().px(14.0).pt(12.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().px(8.0).pb(8.0).gap(2.0).center_y().children(tools).child(el().grow(1.0))
+            .child(text("Enter to send · Shift+Enter new line").font(k.ty.small).color(k.c.text_faint)).child(el().w(6.0)))
 }
 
 /// The chat box's text field: plain (the box is its frame), roomy, and taller as lines are added.
@@ -816,23 +818,18 @@ fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut 
         .on_press(press).build(k).key(key)
 }
 
-fn send_button(key: &str, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
-    IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::Submit).control_size(ControlSize::Small)
-        .label("Send").help("Send (Enter)").on_press(press).build(k).key(key.to_string())
-}
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
     let input = chat_input(&s.talk_draft, "Comment, or tag an agent: @fix work on this".into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
-    let send = send_button("talk-send", k, move |s: &mut State| s.send_talk(me));
     let at = chat_tool("@", "Tag an agent", "talk-at".into(), k, |s: &mut State| {
         let n = s.talk_draft.text.len();
         s.talk_draft.set_caret(n);
         s.talk_draft.insert("@");
         s.talk_draft.focused = true;
     });
-    col().w_full().padding(8.0).child(composer_box(input, vec![at], send, k))
+    col().w_full().padding(8.0).child(composer_box(input, vec![at], k))
 }
 
 /// A pull request's conversation: comments, agents at work, and the composer.

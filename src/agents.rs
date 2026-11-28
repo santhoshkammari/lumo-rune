@@ -40,6 +40,7 @@ pub enum Menu {
     Plus,
     Agent,
     Model,
+    Effort,
 }
 
 /// What the pickers offer: primary agents (id, name) and models (ref, name).
@@ -47,6 +48,8 @@ pub enum Menu {
 pub struct Catalog {
     pub agents: Vec<(String, String)>,
     pub models: Vec<(ModelRef, String)>,
+    /// Reasoning efforts per "provider/model".
+    pub efforts: std::collections::HashMap<String, Vec<String>>,
 }
 
 fn load_catalog(server: Server) -> Catalog {
@@ -60,7 +63,11 @@ fn load_catalog(server: Server) -> Catalog {
         .map(|m| (ModelRef { id: m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("").to_string(), provider: m["providerID"].as_str().unwrap_or("").to_string(), variant: String::new() },
             m["name"].as_str().unwrap_or("").to_string()))
         .collect();
-    Catalog { agents, models }
+    let efforts = server.read("/api/model").map(|v| list(&v)).unwrap_or_default().iter()
+        .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
+            m["variants"].as_array().map(|a| a.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()))
+        .collect();
+    Catalog { agents, models, efforts }
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
@@ -224,6 +231,18 @@ impl Oc {
         format!("{} / {name}", m.provider)
     }
 
+    /// The open session's model efforts, and the one it runs with ("" = default).
+    pub fn efforts(&self) -> (Vec<String>, String) {
+        let m = self.current().map(|c| c.model.clone()).unwrap_or_default();
+        (self.catalog.efforts.get(&format!("{}/{}", m.provider, m.id)).cloned().unwrap_or_default(), m.variant)
+    }
+
+    pub fn set_effort(&mut self, variant: String) {
+        if let Some(m) = self.current().map(|c| c.model.clone()) {
+            self.set_model(ModelRef { variant, ..m });
+        }
+    }
+
     pub fn set_agent(&mut self, agent: String) {
         self.menu = None;
         let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) else { return };
@@ -368,6 +387,9 @@ pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
 }
 
 impl TimelineHost for State {
+    fn content_width(&self) -> f32 {
+        1400.0
+    }
     fn knobs(&self) -> &Knobs {
         &self.oc.knobs
     }
