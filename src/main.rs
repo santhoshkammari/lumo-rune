@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod agents;
 mod ai;
 mod convo;
 mod git;
@@ -63,6 +64,8 @@ pub struct State {
     reply: TextEdit,
     note: String,
     ws: space::Ws,
+    oc: agents::Oc,
+    ov: session_view::ViewState,
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
@@ -193,6 +196,8 @@ impl State {
             reply: TextEdit::new(""),
             note: String::new(),
             ws: space::Ws::default(),
+            oc: agents::Oc::default(),
+            ov: session_view::ViewState::default(),
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
@@ -686,12 +691,15 @@ fn setup(s: &mut State, waker: Waker) {
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
     s.detail.set_waker(waker.clone());
+    s.oc.set_waker(waker.clone());
+    s.ov.setup(waker.clone(), false);
     s.ws.set_waker(waker);
     s.sync();
 }
 
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.ws.poll();
+    changed |= agents::poll(s, now, tx);
     for key in std::mem::take(&mut s.ws.talk_done) {
         if key == s.talk_key && s.has_repo() {
             s.talk = convo::load(&s.talk_store(), &key);
@@ -745,6 +753,9 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
+    if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
+        return true;
+    }
     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }
         return true;
