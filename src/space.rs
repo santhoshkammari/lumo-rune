@@ -456,6 +456,9 @@ impl Ws {
         if self.card_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !self.card_load.is_pending() {
             self.card_at = Some(Instant::now());
             self.card_load.request(24, work::fuel);
+            if !self.usage_load.is_pending() {
+                self.usage_load.request((), work::usage);
+            }
         }
         if let Some(sk) = self.skills_load.take() {
             self.skills = sk;

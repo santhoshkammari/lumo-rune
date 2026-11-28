@@ -30,6 +30,14 @@ static GEAR: Icon = Icon {
     body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2V3.6M8 12.4V14M2 8H3.6M12.4 8H14M3.8 3.8L4.9 4.9M11.1 11.1L12.2 12.2M3.8 12.2L4.9 11.1M11.1 4.9L12.2 3.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
 };
 
+/// A round initial in the handle's own colour: every agent gets one automatically.
+pub(super) fn avatar(handle: &str, size: f32, k: &Kit) -> El {
+    let c = author_color(handle);
+    let initial = handle.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    el().w(size).h(size).radius(size / 2.0).fill(c.alpha(0.22)).center()
+        .child(text(initial).font(rune::TextStyle { size: size * 0.55, line_height: 0.0, ..k.ty.small_medium }).color(c))
+}
+
 fn author_color(handle: &str) -> Color {
     if handle == HUMAN {
         return oklch(0.78, 0.12, 250.0);
@@ -38,28 +46,16 @@ fn author_color(handle: &str) -> Color {
     oklch(0.76, 0.13, (h % 360) as f32)
 }
 
-static CHAT_ICON: Icon = Icon {
-    name: "lumo-chat",
-    view: 16.0,
-    body: r#"<path d="M3 3.5H13V10.5H8L5 13V10.5H3Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
-};
 static ROBOT: Icon = Icon {
     name: "lumo-robot",
     view: 16.0,
     body: r#"<rect x="3" y="5" width="10" height="8" rx="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2.5V5M6 9H6.01M10 9H10.01" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/>"#,
 };
 
-/// The sidebar's top rows next to "Add folder": Chat, Dash, Agents.
+/// The sidebar's top rows next to "Add folder": Dash, Agents.
 pub(super) fn top_rows(s: &State, k: &Kit) -> Vec<El> {
     let ws = &s.ws;
-    let busy = ws.talking.iter().any(|(key, _)| key == crate::space::CHAT);
-    let mut chat = SidebarRow::new("Chat").icon(&CHAT_ICON).height(32.0).selected(ws.space == Space::Chat)
-        .on_select(|s: &mut State, _| s.ws.go(Space::Chat));
-    if busy {
-        chat = chat.trailing(dot(amber()));
-    }
     vec![
-        chat.build(k).key("side-chat"),
         SidebarRow::new("Dash").icon(&CHECKS).height(32.0).selected(ws.space == Space::Dash)
             .on_select(|s: &mut State, _| s.ws.go(Space::Dash)).build(k).key("side-dash"),
         SidebarRow::new("Agents").icon(&ROBOT).height(32.0).selected(ws.space == Space::Settings && ws.tab == Tab::Agents)
@@ -91,7 +87,7 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
         let on = ws.space == Space::Channels && ws.channel == Some(id);
         let busy = ws.running.iter().any(|(_, ch)| *ch == id);
         let label = if c.dm { c.name.trim_start_matches("dm-").to_string() } else { c.name.clone() };
-        let mut r = SidebarRow::new(label).icon(if c.dm { &AT } else { &HASH }).height(28.0).selected(on)
+        let mut r = SidebarRow::new(label.clone()).height(28.0).selected(on)
             .on_select(move |s: &mut State, _| s.ws.open_channel(id));
         let menu = ws.chan_menu == Some(id);
         if busy {
@@ -103,6 +99,7 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
                 .label("Channel actions").on_press(move |s: &mut State| s.ws.chan_menu = if s.ws.chan_menu == Some(id) { None } else { Some(id) })
                 .build(k).key(format!("ch-dots-{id}")));
         }
+        r = if c.dm { r.avatar(avatar(&label, 18.0, k)) } else { r.icon(&HASH) };
         let el = r.build(k).key(format!("ch-{id}"));
         if c.dm {
             dms.push(el);
@@ -124,7 +121,18 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (time, date) = work::local_clock(now);
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
+    let mut usage = row().gap(10.0).center_y();
+    if let Ok(list) = &s.ws.usage {
+        for u in list {
+            if let Some((name, pct, _)) = u.windows.first() {
+                let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
+                usage = usage.child(row().gap(4.0).center_y().child(dot(ink))
+                    .child(text(format!("{} {name} {pct:.0}%", u.provider.split_whitespace().next().unwrap_or(""))).font(k.ty.small).color(k.c.text_muted)));
+            }
+        }
+    }
     let card = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(usage)
         .child(row().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
             .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate()))
         .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
@@ -220,12 +228,11 @@ fn channel_view(s: &State, k: &Kit) -> El {
                 .child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
         }
     }
-    let hint = if work::board_service_up() { "Enter to send · ws-vision's board service answers".to_string() } else { format!("Enter to send · {}", agents.join(" ")) };
     let input = TextInput::new(&ws.draft).placeholder(format!("Message {title}")).height(44.0).on_edit(|s: &mut State| &mut s.ws.draft)
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
     let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
         .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send()).build(k).key("send");
-    let composer = col().w_full().px(16.0).pb(14.0).pt(4.0).child(composer_box(input, send, &hint, k));
+    let composer = col().w_full().px(16.0).pb(14.0).pt(4.0).child(composer_box(input, send, "", k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
@@ -504,5 +511,5 @@ fn chat_view(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, send, "Enter to send", k))))
+        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, send, "", k))))
 }
