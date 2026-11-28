@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod ai;
+mod convo;
 mod git;
 mod projects;
 mod prs;
@@ -62,6 +63,9 @@ pub struct State {
     reply: TextEdit,
     note: String,
     ws: space::Ws,
+    talk: Vec<convo::Note>,
+    talk_key: String,
+    talk_draft: TextEdit,
 }
 
 /// What the right panel lists.
@@ -189,6 +193,9 @@ impl State {
             reply: TextEdit::new(""),
             note: String::new(),
             ws: space::Ws::default(),
+            talk: vec![],
+            talk_key: String::new(),
+            talk_draft: TextEdit::new(""),
         }
     }
 
@@ -414,6 +421,8 @@ impl State {
 
     /// Shows a tab, adding it to the strip when it is not there yet.
     fn open_tab(&mut self, pane: Pane) {
+        self.ws.space = space::Space::Code;
+        self.load_talk(pane);
         if let Pane::Pr(id) = pane {
             let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
             self.pr_files = parse(&git::range_patch(&self.repo, &p.target, &p.source));
@@ -532,6 +541,95 @@ impl State {
         });
     }
 
+    fn talk_store(&self) -> PathBuf {
+        convo::repo_dir(&self.repo)
+    }
+
+    fn load_talk(&mut self, pane: Pane) {
+        let key = match pane {
+            Pane::Pr(n) => format!("pr-{n}"),
+            Pane::New => "new".into(),
+            Pane::Gh(n) => format!("gh-{n}"),
+            Pane::Issue(n) => format!("issue-{n}"),
+            _ => return,
+        };
+        if self.has_repo() {
+            self.talk = convo::load(&self.talk_store(), &key);
+        }
+        self.talk_key = key;
+    }
+
+    /// Folder of `branch`'s worktree, else the repo.
+    fn tree_of(&self, branch: &str) -> PathBuf {
+        self.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch)).map(|w| w.path.clone()).unwrap_or_else(|| self.repo.clone())
+    }
+
+    /// What a tagged agent is told about the conversation it was tagged in, and where it works.
+    fn talk_context(&self, pane: Pane) -> (String, PathBuf) {
+        let repo = self.repo.display().to_string();
+        let pr = |title: &str, src: &str, dst: &str, extra: &str| {
+            let tree = self.tree_of(src);
+            let stat = git::diff_stat(&self.repo, dst, src);
+            (format!("Context:\n- Repository folder: {repo}\n- Pull request: {title}\n- Changes from branch `{src}` into `{dst}`\n- Your working folder (the `{src}` checkout): {}\n{extra}- Diff stat:\n{stat}",
+                tree.display()), tree)
+        };
+        match pane {
+            Pane::Pr(n) => match self.prs.iter().find(|p| p.id == n) {
+                Some(p) => pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, ""),
+                None => (format!("Repository folder: {repo}"), self.repo.clone()),
+            },
+            Pane::New => match (&self.base, &self.head) {
+                (Some(b), Some(h)) => pr(&format!("new, not yet opened: {}", self.pr_title.text), h, b, "- The PR is being drafted; help shape it.\n"),
+                _ => (format!("Context:\n- Repository folder: {repo}\n- A new pull request is being drafted; no branches chosen yet."), self.repo.clone()),
+            },
+            Pane::Gh(n) => match self.remote.prs.iter().find(|p| p.number == n) {
+                Some(p) => pr(&format!("GitHub #{n} {} ({}) {}", p.title, p.state, p.url), &p.head, &p.base, &format!("- Description: {}\n", p.body)),
+                None => (format!("Repository folder: {repo}"), self.repo.clone()),
+            },
+            Pane::Issue(n) => {
+                let i = self.remote.issues.iter().find(|p| p.number == n);
+                (format!("Context:\n- Repository folder: {repo}\n- GitHub issue #{n}: {}\n- {}\n- Body: {}", i.map(|i| i.title.as_str()).unwrap_or(""), i.map(|i| i.url.as_str()).unwrap_or(""), i.map(|i| i.body.as_str()).unwrap_or("")), self.repo.clone())
+            }
+            _ => (String::new(), self.repo.clone()),
+        }
+    }
+
+    /// Posts the draft in the open PR's conversation and starts every agent it tags.
+    fn send_talk(&mut self, pane: Pane) {
+        let body = self.talk_draft.text.trim().to_string();
+        if body.is_empty() || !self.has_repo() {
+            return;
+        }
+        self.talk_draft.clear();
+        let store = self.talk_store();
+        let key = self.talk_key.clone();
+        let github = match pane {
+            Pane::Gh(n) => self.remote.github.clone().map(|g| (g, "pr", n)),
+            Pane::Issue(n) => self.remote.github.clone().map(|g| (g, "issue", n)),
+            _ => None,
+        };
+        if github.is_some() {
+            self.reply = TextEdit::new(&body);
+            self.post_comment(pane);
+        }
+        match convo::add(&store, &key, work::HUMAN, &body) {
+            Ok(notes) => self.talk = notes,
+            Err(e) => self.status = e,
+        }
+        let (context, dir) = self.talk_context(pane);
+        for agent in convo::tagged(&body) {
+            let (store, key2, context, dir, gh) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
+            let a = agent.clone();
+            self.ws.spawn_talk(key.clone(), agent.handle.clone(), move || {
+                let reply = convo::ask(&store, &key2, &a, &dir, &context)?;
+                if let Some((slug, kind, n)) = gh {
+                    remote::comment(&slug, kind, n, &format!("**@{}** (agent):\n\n{reply}", a.handle))?;
+                }
+                Ok(reply)
+            });
+        }
+    }
+
     fn show_pr_file(&mut self) {
         let one: Vec<FileDiff> = self.pr_files.get(self.pr_file).cloned().into_iter().collect();
         self.diff.set_files(one);
@@ -554,6 +652,7 @@ impl State {
         let title = if typed.is_empty() { head.clone() } else { typed };
         match prs::create(&self.repo, &head, &base, &title) {
             Ok(p) => {
+                convo::rename(&self.talk_store(), "new", &format!("pr-{}", p.id));
                 self.status.clear();
                 self.pr_title.clear();
                 self.refresh();
@@ -593,6 +692,17 @@ fn setup(s: &mut State, waker: Waker) {
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = s.ws.poll();
+    for key in std::mem::take(&mut s.ws.talk_done) {
+        if key == s.talk_key && s.has_repo() {
+            s.talk = convo::load(&s.talk_store(), &key);
+        }
+        if key.starts_with("gh-") || key.starts_with("issue-") {
+            if let Some(p) = s.cur {
+                s.shown = None;
+                s.load_detail(p);
+            }
+        }
+    }
     if let Some(sync) = s.syncing.take() {
         if let Some(e) = &sync.error {
             s.note = e.lines().next().unwrap_or("").to_string();

@@ -1,7 +1,7 @@
-//! Views for the workspace spaces: channels, dash, fuel, timer and agent settings.
+//! Views for the workspace spaces: channels, dash, chat, settings, and the sidebar's clock card.
 
 use super::*;
-use crate::space::Space;
+use crate::space::{Space, Tab};
 use crate::work::{self, HUMAN};
 
 static HASH: Icon = Icon {
@@ -24,11 +24,6 @@ static FLAME: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 14C5.5 14 3.8 12.2 3.8 9.9C3.8 7.2 6.3 5.9 6.6 2.5C8.8 3.7 9.6 5.8 9.4 7.4C10 6.9 10.4 6.2 10.5 5.5C11.6 6.5 12.2 8 12.2 9.6C12.2 12.2 10.4 14 8 14Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
 };
-static CLOCK: Icon = Icon {
-    name: "lumo-clock",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8.5" r="5.2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 5.8V8.5L9.8 9.8M6.5 1.8H9.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
-};
 static GEAR: Icon = Icon {
     name: "lumo-gear",
     view: 16.0,
@@ -43,25 +38,54 @@ fn author_color(handle: &str) -> Color {
     oklch(0.76, 0.13, (h % 360) as f32)
 }
 
-/// The top of the left sidebar: one row per space, plus channel and DM rows.
-pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>, Vec<El>) {
+static CHAT_ICON: Icon = Icon {
+    name: "lumo-chat",
+    view: 16.0,
+    body: r#"<path d="M3 3.5H13V10.5H8L5 13V10.5H3Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
+};
+static ROBOT: Icon = Icon {
+    name: "lumo-robot",
+    view: 16.0,
+    body: r#"<rect x="3" y="5" width="10" height="8" rx="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2.5V5M6 9H6.01M10 9H10.01" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// The sidebar's top rows next to "Add folder": Chat, Dash, Agents.
+pub(super) fn top_rows(s: &State, k: &Kit) -> Vec<El> {
     let ws = &s.ws;
-    let mut nav = vec![];
-    let items: [(Space, &str, &'static Icon); 5] = [
-        (Space::Code, "Code", &glyphs::FILE_CODE),
-        (Space::Dash, "Dash", &CHECKS),
-        (Space::Fuel, "Fuel", &FLAME),
-        (Space::Timer, "Timer", &CLOCK),
-        (Space::Settings, "Agents", &GEAR),
-    ];
-    for (sp, label, ic) in items {
-        let mut r = SidebarRow::new(label).icon(ic).height(30.0).selected(ws.space == sp).on_select(move |s: &mut State, _| s.ws.go(sp));
-        if sp == Space::Timer && ws.timer_end.is_some() {
-            r = r.trailing(text(clock(ws.timer_remaining().as_secs())).font(k.ty.small).color(green()));
-        }
-        nav.push(r.build(k).key(format!("space-{}", sp.id())));
+    let busy = ws.talking.iter().any(|(key, _)| key == crate::space::CHAT);
+    let mut chat = SidebarRow::new("Chat").icon(&CHAT_ICON).height(32.0).selected(ws.space == Space::Chat)
+        .on_select(|s: &mut State, _| s.ws.go(Space::Chat));
+    if busy {
+        chat = chat.trailing(dot(amber()));
     }
+    vec![
+        chat.build(k).key("side-chat"),
+        SidebarRow::new("Dash").icon(&CHECKS).height(32.0).selected(ws.space == Space::Dash)
+            .on_select(|s: &mut State, _| s.ws.go(Space::Dash)).build(k).key("side-dash"),
+        SidebarRow::new("Agents").icon(&ROBOT).height(32.0).selected(ws.space == Space::Settings && ws.tab == Tab::Agents)
+            .on_select(|s: &mut State, _| s.ws.open_tab(Tab::Agents)).build(k).key("side-agents"),
+    ]
+}
+
+/// The "+" on the Channels section header.
+pub(super) fn channel_add(k: &Kit) -> El {
+    IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("New channel")
+        .on_press(|s: &mut State| {
+            let mut e = TextEdit::new("");
+            e.focused = true;
+            s.ws.new_channel = Some(e);
+        }).build(k).key("chan-add")
+}
+
+/// Channel rows (with an inline create row and a ⋯ menu) and DM rows.
+pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
+    let ws = &s.ws;
     let (mut chans, mut dms) = (vec![], vec![]);
+    if let Some(edit) = &ws.new_channel {
+        chans.push(row().w_full().px(8.0).py(2.0).child(TextInput::new(edit).placeholder("new-channel · Enter")
+            .on_edit(|s: &mut State| s.ws.new_channel.get_or_insert_with(|| TextEdit::new("")))
+            .on_submit(|s: &mut State, _| s.ws.create_channel()).build(k).key("chan-new").grow(1.0)));
+    }
     for c in &ws.board.channels {
         let id = c.id;
         let on = ws.space == Space::Channels && ws.channel == Some(id);
@@ -69,27 +93,53 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>, Vec<El>) {
         let label = if c.dm { c.name.trim_start_matches("dm-").to_string() } else { c.name.clone() };
         let mut r = SidebarRow::new(label).icon(if c.dm { &AT } else { &HASH }).height(28.0).selected(on)
             .on_select(move |s: &mut State, _| s.ws.open_channel(id));
+        let menu = ws.chan_menu == Some(id);
         if busy {
             r = r.trailing(dot(amber()));
         } else if c.unread > 0 && !on {
             r = r.trailing(Badge::new(c.unread.to_string()).variant(BadgeVariant::Accent).build(k));
+        } else if !c.dm {
+            r = r.trailing(IconButton::new(&DOTS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).expanded(menu)
+                .label("Channel actions").on_press(move |s: &mut State| s.ws.chan_menu = if s.ws.chan_menu == Some(id) { None } else { Some(id) })
+                .build(k).key(format!("ch-dots-{id}")));
         }
         let el = r.build(k).key(format!("ch-{id}"));
-        if c.dm { dms.push(el) } else { chans.push(el) }
+        if c.dm {
+            dms.push(el);
+            continue;
+        }
+        chans.push(el);
+        if menu {
+            chans.push(SidebarRow::new("Archive channel").icon(&glyphs::FOLDER).depth(1).height(28.0)
+                .on_select(move |s: &mut State, _| s.ws.drop_channel(id, false)).build(k).key(format!("ch-arch-{id}")));
+            chans.push(SidebarRow::new("Delete channel").icon(&glyphs::CLOSE).depth(1).height(28.0)
+                .on_select(move |s: &mut State, _| s.ws.drop_channel(id, true)).build(k).key(format!("ch-del-{id}")));
+        }
     }
-    (nav, chans, dms)
+    (chans, dms)
 }
 
-fn clock(secs: u64) -> String {
-    format!("{:02}:{:02}", secs / 60, secs % 60)
+/// Bottom-left card: today's fuel and a live clock, with the Settings gear at the right.
+pub(super) fn clock_card(s: &State, k: &Kit) -> El {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (time, date) = work::local_clock(now);
+    let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
+    let card = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(row().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
+            .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate()))
+        .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
+        .child(text(date).font(k.ty.small).color(k.c.text_faint));
+    let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).label("Settings").help("Settings")
+        .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
+    col().w_full().padding(8.0).child(row().w_full().padding(12.0).gap(8.0).items_end().radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(card).child(gear))
 }
 
 pub(super) fn space_view(s: &State, k: &Kit) -> El {
     let body = match s.ws.space {
         Space::Channels => channel_view(s, k),
         Space::Dash => dash_view(s, k),
-        Space::Fuel => fuel_view(s, k),
-        Space::Timer => timer_view(s, k),
+        Space::Chat => chat_view(s, k),
         Space::Settings => settings_view(s, k),
         Space::Code => nothing_open(k),
     };
@@ -170,11 +220,12 @@ fn channel_view(s: &State, k: &Kit) -> El {
                 .child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
         }
     }
-    let hint = if work::board_service_up() { format!("Message {title} (ws-vision's board service answers)") } else { format!("Message {title} · tag @agent to put it to work") };
-    let composer = row().w_full().padding(12.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(TextInput::new(&ws.draft).placeholder(hint).on_edit(|s: &mut State| &mut s.ws.draft)
-            .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft").grow(1.0).min_w(0.0))
-        .child(Button::new("Send").variant(ButtonVariant::Submit).icon(&glyphs::ARROW_RIGHT).on_press(|s: &mut State| s.ws.send()).build(k).key("send"));
+    let hint = if work::board_service_up() { "Enter to send · ws-vision's board service answers".to_string() } else { format!("Enter to send · {}", agents.join(" ")) };
+    let input = TextInput::new(&ws.draft).placeholder(format!("Message {title}")).height(44.0).on_edit(|s: &mut State| &mut s.ws.draft)
+        .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
+    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send()).build(k).key("send");
+    let composer = col().w_full().px(16.0).pb(14.0).pt(4.0).child(composer_box(input, send, &hint, k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
@@ -316,44 +367,14 @@ fn fuel_view(s: &State, k: &Kit) -> El {
         models = models.child(caption(if ws.fuel_load.is_pending() { "Loading…" } else { "No agent calls in this range." }, k));
     }
     let sub = f.error.clone().unwrap_or_else(|| "OpenCode token use, read from opencode.db".into());
-    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
-        .child(header("Fuel".into(), sub, k).child(ranges))
+    col().grow(1.0).w_full().min_h(0.0)
+        .child(row().w_full().px(18.0).pt(14.0).gap(8.0).center_y().child(caption(&sub, k)).child(el().grow(1.0)).child(ranges))
         .child(col().w_full().padding(18.0).gap(14.0).child(stats).child(chart).child(models).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
-}
-
-// ---------- timer ----------
-
-fn timer_view(s: &State, k: &Kit) -> El {
-    let ws = &s.ws;
-    let left = ws.timer_remaining().as_secs();
-    let running = ws.timer_end.is_some();
-    let total = (ws.timer_minutes * 60).max(1);
-    let frac = 1.0 - left as f32 / total as f32;
-    let mut presets = row().gap(6.0);
-    for m in [15u64, 25, 45, 60, 90] {
-        presets = presets.child(chip(&format!("{m}m"), format!("tm-{m}"), ws.timer_minutes == m, k, move |s| s.ws.timer_set(m)));
-    }
-    let big = rune::TextStyle { size: 88.0, line_height: 0.0, ..k.ty.body_medium };
-    let face = col().center().gap(18.0)
-        .child(text(clock(left)).font(big).color(if running { k.c.text_base } else { k.c.text_muted }))
-        .child(row().w(420.0).h(6.0).radius(3.0).fill(k.c.layer_02).child(el().h(6.0).radius(3.0).w_frac(frac.clamp(0.0, 1.0)).fill(green())))
-        .child(row().gap(8.0)
-            .child(Button::new(if running { "Pause" } else if left < total { "Resume" } else { "Start focus" }).variant(ButtonVariant::Submit)
-                .on_press(|s: &mut State| s.ws.timer_toggle()).build(k).key("timer-go"))
-            .child(Button::new("Reset").variant(ButtonVariant::Ghost).on_press(|s: &mut State| {
-                let m = s.ws.timer_minutes;
-                s.ws.timer_set(m);
-            }).build(k).key("timer-reset")))
-        .child(presets)
-        .child(caption(&format!("{} focus block{} done this session", ws.timer_done, if ws.timer_done == 1 { "" } else { "s" }), k));
-    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
-        .child(header("Timer".into(), "A focus block; a desktop notification when it ends".into(), k))
-        .child(col().grow(1.0).w_full().center().child(face))
 }
 
 // ---------- settings: agents ----------
 
-fn settings_view(s: &State, k: &Kit) -> El {
+fn agents_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let mut list = col().w_full().gap(2.0);
     for m in ws.board.members.iter().filter(|m| m.kind == "agent") {
@@ -387,7 +408,101 @@ fn settings_view(s: &State, k: &Kit) -> El {
     } else {
         col().w_full().h_full().center().child(empty("Taggable agents", "Pick an agent to edit it, or make a new one.", k))
     };
+    row().grow(1.0).w_full().min_h(0.0).child(left).child(form.scroll(ScrollSpec::default()).grow(1.0).min_w(0.0))
+}
+
+fn settings_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let mut tabs = row().gap(4.0);
+    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel")] {
+        tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| s.ws.open_tab(t)));
+    }
+    let body = match ws.tab {
+        Tab::Agents => agents_view(s, k),
+        Tab::Skills => skills_view(s, k),
+        Tab::Usage => usage_view(s, k),
+        Tab::Fuel => fuel_view(s, k),
+    };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
-        .child(header("Agents".into(), format!("{} agents on the board", ws.board.members.iter().filter(|m| m.kind == "agent").count()), k))
-        .child(row().grow(1.0).min_h(0.0).child(left).child(form.scroll(ScrollSpec::default()).grow(1.0).min_w(0.0)))
+        .child(header("Settings".into(), String::new(), k).child(tabs))
+        .child(body)
+}
+
+fn skills_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let q = ws.skill_search.text.to_lowercase();
+    let mut list = col().w_full().gap(8.0);
+    let shown: Vec<&work::Skill> = ws.skills.iter().filter(|x| q.is_empty() || x.name.to_lowercase().contains(&q) || x.description.to_lowercase().contains(&q)).collect();
+    for (i, sk) in shown.iter().enumerate() {
+        list = list.child(col().key(format!("sk-{i}")).w_full().padding(12.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+            .child(row().gap(8.0).center_y().child(text(sk.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                .children(sk.workflow.then(|| pill("workflow".into(), violet(), k))))
+            .child(text(sk.description.clone()).font(k.ty.small).color(k.c.text_muted).wrap())
+            .child(text(sk.path.replace(&std::env::var("HOME").unwrap_or_default(), "~")).font(k.ty.small).color(k.c.text_faint).truncate()));
+    }
+    if shown.is_empty() {
+        list = list.child(caption(if ws.skills_load.is_pending() { "Loading skills…" } else { "No skills match." }, k));
+    }
+    col().grow(1.0).w_full().min_h(0.0)
+        .child(row().w_full().px(18.0).pt(14.0).gap(8.0).center_y()
+            .child(search(&ws.skill_search, "sk-search", "Search skills", k, |s| &mut s.ws.skill_search).w(320.0))
+            .child(caption(&format!("{} skills and workflows in workspace/opencode", ws.skills.len()), k)))
+        .child(list.padding(18.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn usage_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let mut list = col().w_full().gap(10.0);
+    match &ws.usage {
+        Err(e) => list = list.child(caption(e, k).wrap()),
+        Ok(v) if v.is_empty() => list = list.child(caption(if ws.usage_load.is_pending() { "Checking providers…" } else { "No providers configured." }, k)),
+        Ok(v) => for (i, u) in v.iter().enumerate() {
+            let mut card = col().key(format!("use-{i}")).w_full().padding(14.0).gap(10.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+                .child(row().gap(8.0).center_y().child(text(u.provider.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                    .children((!u.plan.is_empty()).then(|| caption(&u.plan, k))));
+            if !u.error.is_empty() {
+                card = card.child(text(u.error.clone()).font(k.ty.small).color(red()));
+            }
+            for (name, pct, reset) in &u.windows {
+                let left = (reset - now).max(0.0) as u64;
+                let resets = if *reset <= 0.0 { String::new() } else if left >= 86400 { format!(" · resets in {}d {}h", left / 86400, left % 86400 / 3600) } else { format!(" · resets in {}h {}m", left / 3600, left % 3600 / 60) };
+                let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
+                card = card.child(col().w_full().gap(4.0)
+                    .child(row().w_full().child(text(name.clone()).font(k.ty.small_medium).color(k.c.text_muted)).child(el().grow(1.0))
+                        .child(text(format!("{pct:.0}% used{resets}")).font(k.ty.small).color(k.c.text_faint)))
+                    .child(row().w_full().h(6.0).radius(3.0).fill(k.c.layer_02)
+                        .child(el().h(6.0).radius(3.0).w_frac((*pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink))));
+            }
+            list = list.child(card);
+        },
+    }
+    col().grow(1.0).w_full().min_h(0.0)
+        .child(row().w_full().px(18.0).pt(14.0).gap(8.0).center_y()
+            .child(caption("Quota windows from the ai-usage skill", k)).child(el().grow(1.0))
+            .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.ws.open_tab(Tab::Usage)).build(k).key("use-refresh")))
+        .child(list.padding(18.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn chat_view(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let mut list = col().w_full().max_w(820.0).padding(18.0).gap(12.0);
+    if ws.chat.is_empty() {
+        list = list.child(empty("Chat", "Ask anything. Replies come from OpenCode's default model, working in your workspace folder.", k));
+    }
+    for n in &ws.chat {
+        list = list.child(bubble(&n.author, &n.body, k));
+    }
+    if ws.talking.iter().any(|(key, _)| key == crate::space::CHAT) {
+        list = list.child(row().gap(8.0).center_y().child(dot(amber())).child(text("Lumo is thinking…").font(k.ty.small).color(k.c.text_muted)));
+    }
+    let input = TextInput::new(&ws.chat_draft).placeholder("Message Lumo").height(44.0).on_edit(|s: &mut State| &mut s.ws.chat_draft)
+        .on_submit(|s: &mut State, _| s.ws.send_chat()).build(k).key("chat-draft");
+    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label("Send").help("Send (Enter)").on_press(|s: &mut State| s.ws.send_chat()).build(k).key("chat-send");
+    let new = Button::new("New chat").variant(ButtonVariant::Ghost).icon(&glyphs::PLUS).on_press(|s: &mut State| s.ws.new_chat()).build(k).key("chat-new");
+    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+        .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
+        .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
+        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, send, "Enter to send", k))))
 }

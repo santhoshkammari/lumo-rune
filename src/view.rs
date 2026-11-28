@@ -145,6 +145,7 @@ fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
         .selected(on)
         .trailing(dots)
         .on_select(move |s: &mut State, _| {
+            s.ws.space = crate::space::Space::Code;
             if s.repo != open {
                 s.select_repo(open.clone());
             }
@@ -183,30 +184,28 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder");
     let new_pr = SidebarRow::new("New pull request").icon(&PULL).height(32.0)
         .on_select(|s: &mut State, _| s.open_tab(Pane::New)).build(k).key("side-new-pr");
-    let (nav, chans, dms) = space_view::space_rows(s, k);
+    let (chans, dms) = space_view::space_rows(s, k);
     let mut section = SidebarSection::new("Folders").count(s.repos.len());
     for p in &s.repos {
         section = section.rows(folder_rows(s, p, k));
     }
-    let foot = row().w_full().px(10.0).py(6.0).gap(8.0).center_y()
-        .child(text("Ctrl+B folders · Ctrl+Shift+B pulls").font(k.ty.small).color(k.c.text_faint));
     let mut sb = Sidebar::new().label("Folders").inset(0.0).header_gap(2.0).header_padding(0.0, 14.0).row_gap(2.0)
         .header(add)
-        .footer(foot);
+        .footer(space_view::clock_card(s, k));
     if s.has_repo() {
         sb = sb.header(new_pr);
     }
-    sb = sb.section(SidebarSection::new("Spaces").rows(nav));
-    if !chans.is_empty() {
-        sb = sb.section(SidebarSection::new("Channels").count(chans.len()).rows(chans));
-    }
-    if !dms.is_empty() {
-        sb = sb.section(SidebarSection::new("Direct messages").count(dms.len()).rows(dms));
+    for r in space_view::top_rows(s, k) {
+        sb = sb.header(r);
     }
     if s.repos.is_empty() {
         sb = sb.child(empty("No folders yet", "Add a git folder to start.", k));
     } else {
         sb = sb.section(section);
+    }
+    sb = sb.section(SidebarSection::new("Channels").count(s.ws.board.channels.iter().filter(|c| !c.dm).count()).action(space_view::channel_add(k)).rows(chans));
+    if !dms.is_empty() {
+        sb = sb.section(SidebarSection::new("Direct messages").count(dms.len()).rows(dms));
     }
     sb.build(k)
 }
@@ -576,7 +575,9 @@ fn pr_new_view(s: &State, k: &Kit) -> El {
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.close_tab(Pane::New)).build(k).key("cancel-pr"))
             .child(Button::new("Create pull request").variant(ButtonVariant::Submit).disabled(!ready)
                 .on_press(|s: &mut State| s.create_pr()).build(k).key("create-pr")));
-    panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(card).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+    let talk = col().w_full().max_w(720.0).h(420.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak).clip_rounded(k.radius.lg)
+        .child(talk_panel(s, Pane::New, k));
+    panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).gap(16.0).items_center().child(card).child(talk).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
@@ -650,11 +651,13 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
     if s.pr_files.is_empty() {
         files = files.child(empty("No file changes", "The branches are the same.", k));
     }
-    let left = col().w(300.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
-        .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
-            .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(caption(&s.pr_files.len().to_string(), k)))
-        .child(files.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
+    let left = col().w(360.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(col().w_full().max_h(220.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+                .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(caption(&s.pr_files.len().to_string(), k)))
+            .child(files.scroll(ScrollSpec::default()).shrink().min_h(0.0)))
+        .child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0));
     let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
     let mut right = col().grow(1.0).min_w(0.0).min_h(0.0);
     if let Some(review) = s.reviews.get(&id) {
@@ -751,10 +754,12 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
     if loading {
         thread = thread.child(caption("Loading comments…", k));
     }
-    let composer = col().w_full().padding(12.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(field(&s.reply, "Leave a comment", |s| &mut s.reply).on_submit(move |s: &mut State, _| s.post_comment(me)).build(k).key("reply"))
-        .child(row().w_full().child(el().grow(1.0))
-            .child(Button::new("Comment").variant(ButtonVariant::Submit).on_press(move |s: &mut State| s.post_comment(me)).build(k).key("comment")));
+    for (key, h) in &s.ws.talking {
+        if *key == s.talk_key {
+            thread = thread.child(row().gap(8.0).center_y().child(dot(amber())).child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
+        }
+    }
+    let composer = talk_composer(s, me, k);
     let convo = col().h_full().min_h(0.0)
         .child(thread.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
         .child(composer);
@@ -786,6 +791,48 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
         row().grow(1.0).min_h(0.0).min_w(0.0).justify_center().child(convo.w_full().max_w(820.0))
     };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(head).child(body)
+}
+
+/// A Slack-style message box: a roomy input, a hint line and a send button inside one frame.
+fn composer_box(input: El, send: El, hint: &str, k: &Kit) -> El {
+    col().w_full().gap(0.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_base)
+        .child(row().w_full().px(6.0).pt(6.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().h(34.0).px(12.0).pb(4.0).gap(8.0).center_y()
+            .child(text(hint.to_string()).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate())
+            .child(el().grow(1.0))
+            .child(send))
+}
+
+fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
+    let input = TextInput::new(&s.talk_draft).placeholder("Comment, or tag an agent: @fix work on this")
+        .height(44.0).on_edit(|s: &mut State| &mut s.talk_draft)
+        .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
+    let send = IconButton::new(&glyphs::ARROW_RIGHT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label("Send").help("Send (Enter)").on_press(move |s: &mut State| s.send_talk(me)).build(k).key("talk-send");
+    let agents: Vec<String> = s.ws.board.members.iter().filter(|m| m.kind == "agent").map(|m| format!("@{}", m.handle)).collect();
+    let hint = if agents.is_empty() { "Enter to send".to_string() } else { format!("Enter to send · {}", agents.join(" ")) };
+    col().w_full().padding(10.0).child(composer_box(input, send, &hint, k))
+}
+
+/// A pull request's conversation: comments, agents at work, and the composer.
+fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
+    let mut thread = col().w_full().padding(12.0).gap(10.0);
+    if s.talk.is_empty() {
+        thread = thread.child(caption("No comments yet. Tag an agent with @name to put it to work here.", k).wrap());
+    }
+    for n in &s.talk {
+        thread = thread.child(bubble(&n.author, &n.body, k));
+    }
+    for (key, h) in &s.ws.talking {
+        if *key == s.talk_key {
+            thread = thread.child(row().gap(8.0).center_y().child(dot(amber())).child(text(format!("@{h} is working…")).font(k.ty.small).color(k.c.text_muted)));
+        }
+    }
+    col().w_full().h_full().min_h(0.0)
+        .child(row().w_full().h(32.0).px(12.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(text("Conversation").font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.talk.len().to_string(), k)))
+        .child(thread.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
+        .child(talk_composer(s, me, k))
 }
 
 fn welcome(k: &Kit) -> El {
