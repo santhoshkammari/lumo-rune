@@ -85,7 +85,7 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $tab) {
             Tab("Home", systemImage: "house", value: "home") { HomeView() }
-            Tab("Code", systemImage: "chevron.left.forwardslash.chevron.right", value: "code") { CodeView() }
+            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() } }
             Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
             Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView() }
             Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }

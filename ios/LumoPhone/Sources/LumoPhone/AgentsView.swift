@@ -24,9 +24,9 @@ enum SessionKind: String, CaseIterable {
 
     var color: Color {
         switch self {
-        case .needsInput: .orange
-        case .working: .blue
-        case .unread: Theme.accent
+        case .needsInput: Theme.accent
+        case .working: Color(uiColor: .systemGray)
+        case .unread: Theme.accent.opacity(0.7)
         case .idle: .gray
         }
     }
@@ -191,7 +191,7 @@ struct SessionRow: View {
                 HStack(spacing: 4) {
                     Text(repo)
                     if !session.model.isEmpty { Text("·"); Text(session.model) }
-                    if kind == .needsInput { Spacer(); Chip(text: "Needs you", color: .orange) }
+                    if kind == .needsInput { Spacer(); Chip(text: "Needs you", color: Theme.accent) }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

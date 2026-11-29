@@ -52,7 +52,7 @@ pub struct Catalog {
     pub efforts: std::collections::HashMap<String, Vec<String>>,
 }
 
-fn load_catalog(server: Server) -> Catalog {
+pub fn load_catalog(server: Server) -> Catalog {
     let list = |v: &serde_json::Value| v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
     let agents = server.read("/api/agent").map(|v| list(&v)).unwrap_or_default().iter()
         .filter(|a| a["mode"].as_str() != Some("subagent") && a["hidden"].as_bool() != Some(true))
@@ -156,6 +156,16 @@ impl Oc {
         self.made.set_waker(w.clone());
         self.sent.set_waker(w.clone());
         self.catalog_load.set_waker(w);
+    }
+
+    /// Loads the agent and model pickers' catalog if nothing has yet (e.g. from Settings → Agents).
+    pub fn ensure_catalog(&mut self) {
+        if self.catalog.agents.is_empty() && !self.catalog_load.is_pending() {
+            let server = self.server.clone();
+            self.catalog_load.request(server, |server| {
+                load_catalog(server.unwrap_or_else(|| opencode_kit::local_service::discover_local_server(&Server::new(&opencode_kit::client::default_server()))))
+            });
+        }
     }
 
     pub fn status(&self, s: &SessionInfo) -> Status {
@@ -458,7 +468,7 @@ impl ComposerHost for State {
     }
 }
 
-fn capital(s: &str) -> String {
+pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }

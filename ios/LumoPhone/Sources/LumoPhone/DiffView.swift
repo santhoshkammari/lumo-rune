@@ -117,7 +117,7 @@ struct DiffText: View {
     }
 
     private func foreground(_ line: String) -> Color {
-        if line.hasPrefix("@@") { return .blue }
+        if line.hasPrefix("@@") { return Theme.accent }
         if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("index ") { return .secondary }
         return .primary
     }
@@ -125,7 +125,7 @@ struct DiffText: View {
     private func background(_ line: String) -> Color {
         if line.hasPrefix("+") && !line.hasPrefix("+++") { return Theme.open.opacity(0.15) }
         if line.hasPrefix("-") && !line.hasPrefix("---") { return Theme.closed.opacity(0.15) }
-        if line.hasPrefix("@@") { return .blue.opacity(0.08) }
+        if line.hasPrefix("@@") { return Theme.accent.opacity(0.08) }
         return .clear
     }
 }

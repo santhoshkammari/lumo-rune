@@ -13,7 +13,7 @@ struct MoreView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Lumo").font(.title3.weight(.bold))
                             HStack(spacing: 6) {
-                                Circle().fill(model.reachable ? Theme.open : Color.orange).frame(width: 8, height: 8)
+                                Circle().fill(model.reachable ? Theme.open : Color.secondary).frame(width: 8, height: 8)
                                 Text(model.reachable ? "Connected to \(model.active?.name ?? "laptop")" : "Not reachable")
                             }
                             .font(.caption).foregroundStyle(.secondary)
@@ -22,14 +22,14 @@ struct MoreView: View {
                     .padding(.vertical, 4)
                 }
                 Section("Workspace") {
-                    NavigationLink { MembersView() } label: { TileLabel(title: "Agents", symbol: "person.2.fill", color: .blue) }
-                    NavigationLink { SkillsView() } label: { TileLabel(title: "Skills", symbol: "book.closed.fill", color: .purple) }
-                    NavigationLink { UsageView() } label: { TileLabel(title: "AI usage", symbol: "gauge.with.needle.fill", color: .green) }
-                    NavigationLink { FuelView() } label: { TileLabel(title: "Fuel", symbol: "flame.fill", color: .orange) }
+                    NavigationLink { MembersView() } label: { TileLabel(title: "Agents", symbol: "person.2.fill") }
+                    NavigationLink { SkillsView() } label: { TileLabel(title: "Skills", symbol: "book.closed.fill") }
+                    NavigationLink { UsageView() } label: { TileLabel(title: "AI usage", symbol: "gauge.with.needle.fill") }
+                    NavigationLink { FuelView() } label: { TileLabel(title: "Fuel", symbol: "flame.fill") }
                 }
                 Section("Connections") {
                     NavigationLink { ConnectionsView() } label: {
-                        TileLabel(title: "Connections", symbol: "laptopcomputer", color: .gray, value: model.active?.name ?? "")
+                        TileLabel(title: "Connections", symbol: "laptopcomputer", value: model.active?.name ?? "")
                     }
                 }
             }
@@ -52,7 +52,7 @@ struct ConnectionsView: View {
                         model.use(connection)
                     } label: {
                         HStack(spacing: 12) {
-                            IconTile(symbol: "laptopcomputer", color: connection.id == model.active?.id ? Theme.accent : .gray)
+                            IconTile(symbol: "laptopcomputer")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(connection.name).foregroundStyle(.primary)
                                 Text(connection.host).font(.caption).foregroundStyle(.secondary)
@@ -67,7 +67,7 @@ struct ConnectionsView: View {
                     .buttonStyle(.plain)
                     .swipeActions {
                         Button("Delete", systemImage: "trash", role: .destructive) { remove(connection) }
-                        Button("Edit", systemImage: "pencil") { editing = connection }.tint(.blue)
+                        Button("Edit", systemImage: "pencil") { editing = connection }.tint(Theme.accent)
                     }
                     .contextMenu {
                         Button("Edit", systemImage: "pencil") { editing = connection }
@@ -92,159 +92,6 @@ struct ConnectionsView: View {
             model.use(next)
         } else if model.connections.isEmpty {
             model.activeID = nil
-        }
-    }
-}
-
-/// Dash, Reminders-style: tap the circle to finish a task.
-struct DashView: View {
-    @Environment(AppModel.self) private var model
-    @State private var archive = false
-    @State private var adding = false
-    @State private var reload = 0
-    @State private var group = "all"
-    @State private var finishing: Set<Int> = []
-
-    private let kinds: [(String, String, Color)] = [("today", "Today", .blue), ("quick", "Quick", .orange), ("anytime", "Anytime", .gray)]
-
-    var body: some View {
-        Loader(key: "\(archive)-\(reload)") {
-            let list: [DashTask] = try await model.lumo.get("/api/tasks", ["archive": archive ? "1" : "0"])
-            return list
-        } content: { all, refresh in
-            let tasks = all.filter { group == "all" || $0.group == group }
-            List {
-                Section {
-                    Picker("Group", selection: $group) {
-                        Text("All").tag("all"); Text("Office").tag("office"); Text("Personal").tag("personal")
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
-                }
-                ForEach(kinds, id: \.0) { kind, title, color in
-                    let list = tasks.filter { $0.kind == kind }
-                    if !list.isEmpty {
-                        Section {
-                            ForEach(list) { task in row(task, color: color, refresh: refresh) }
-                        } header: {
-                            Text(title).font(.title3.weight(.bold)).foregroundStyle(color).textCase(nil)
-                        }
-                    }
-                }
-                let other = tasks.filter { task in !kinds.contains { $0.0 == task.kind } }
-                if !other.isEmpty {
-                    Section("Other") { ForEach(other) { row($0, color: .gray, refresh: refresh) } }
-                }
-                if tasks.isEmpty {
-                    ContentUnavailableView(archive ? "Archive is empty" : "All done", systemImage: archive ? "archivebox" : "checkmark.circle")
-                        .listRowBackground(Color.clear)
-                }
-            }
-        }
-        .navigationTitle(archive ? "Archive" : "Dash")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(archive ? "Tasks" : "Archive", systemImage: archive ? "checklist" : "archivebox") { archive.toggle() }
-            }
-            if !archive {
-                ToolbarItem(placement: .bottomBar) {
-                    Button { adding = true } label: {
-                        Label("New Task", systemImage: "plus.circle.fill").labelStyle(.titleAndIcon).font(.body.weight(.semibold))
-                    }
-                }
-                ToolbarSpacer(.flexible, placement: .bottomBar)
-            }
-        }
-        .sheet(isPresented: $adding) { AddTaskView { reload += 1 } }
-    }
-
-    private func row(_ task: DashTask, color: Color, refresh: @escaping @MainActor () async -> Void) -> some View {
-        let done = finishing.contains(task.id) != archive
-        return HStack(alignment: .top, spacing: 12) {
-            Button {
-                Task {
-                    withAnimation(.snappy) { _ = finishing.insert(task.id) }
-                    try? await model.lumo.run("/api/tasks/\(task.id)/\(archive ? "restore" : "archive")")
-                    try? await Task.sleep(for: .milliseconds(350))
-                    await refresh()
-                    finishing.remove(task.id)
-                }
-            } label: {
-                Image(systemName: done ? "largecircle.fill.circle" : "circle")
-                    .font(.title2)
-                    .foregroundStyle(done ? color : Color.secondary.opacity(0.6))
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.plain)
-            .sensoryFeedback(.success, trigger: finishing.contains(task.id))
-            TaskRow(task: task)
-        }
-    }
-}
-
-struct TaskRow: View {
-    let task: DashTask
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(task.title).font(.body)
-            if !task.body.isEmpty {
-                Text(task.body).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            HStack(spacing: 6) {
-                Chip(text: task.group, color: task.group == "office" ? .blue : .pink)
-                ForEach(task.tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }, id: \.self) {
-                    Chip(text: "#\($0)")
-                }
-                Spacer()
-                Text("\(task.id)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
-            }
-        }
-    }
-}
-
-struct AddTaskView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let added: () -> Void
-    @State private var title = ""
-    @State private var group = "office"
-    @State private var kind = "anytime"
-    @State private var error: String?
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Title", text: $title, axis: .vertical).focused($focused)
-                Section {
-                    Picker("Group", selection: $group) { Text("Office").tag("office"); Text("Personal").tag("personal") }
-                    Picker("When", selection: $kind) { Text("Quick").tag("quick"); Text("Today").tag("today"); Text("Anytime").tag("anytime") }
-                }
-                if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
-            }
-            .navigationTitle("New Task")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Add", systemImage: "checkmark") { Task { await add() } }
-                        .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .onAppear { focused = true }
-        }
-        .presentationDetents([.medium])
-    }
-
-    private func add() async {
-        do {
-            let _: Output = try await model.lumo.post("/api/tasks", ["title": title, "group": group, "kind": kind])
-            added()
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
         }
     }
 }
@@ -279,33 +126,205 @@ struct ChatView: View {
     }
 }
 
+/// Board agents: each one runs as its own OpenCode agent, model and reasoning effort.
 struct MembersView: View {
     @Environment(AppModel.self) private var model
+    @State private var editing: Member?
+    @State private var adding = false
 
     var body: some View {
-        Loader(key: "members") {
-            let list: [Member] = try await model.lumo.get("/api/members")
-            return list.filter { $0.kind == "agent" }
-        } content: { members, _ in
-            List(members) { m in
-                HStack(alignment: .top, spacing: 12) {
-                    Avatar(name: m.handle, size: 44)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(m.display).font(.body.weight(.semibold))
-                            Text("@\(m.handle)").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if !m.persona.isEmpty { Text(m.persona).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
-                        HStack(spacing: 6) {
-                            if !m.model.isEmpty { Chip(text: m.model, color: Theme.accent) }
-                            if !m.directory.isEmpty { Chip(text: (m.directory as NSString).lastPathComponent) }
-                        }
-                    }
+        List {
+            Section {
+                ForEach(model.agents) { m in
+                    Button { editing = m } label: { AgentRow(member: m) }
+                        .buttonStyle(.plain)
                 }
-                .padding(.vertical, 4)
+            } footer: {
+                Text("Tag @handle in any channel or DM it. Each agent keeps its own session per channel.")
             }
         }
         .navigationTitle("Agents")
+        .toolbar {
+            Button("New agent", systemImage: "plus") { adding = true }
+        }
+        .refreshable { await model.refresh() }
+        .sheet(item: $editing) { AgentEditor(member: $0) }
+        .sheet(isPresented: $adding) { AgentEditor(member: nil) }
+    }
+}
+
+struct AgentRow: View {
+    let member: Member
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Avatar(name: member.handle, size: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(member.display).font(.body.weight(.semibold))
+                    Text("@\(member.handle)").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(member.runsAs).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .contentShape(.rect)
+    }
+}
+
+extension Member {
+    /// "Plan · inkling-2-mini · High"
+    var runsAs: String {
+        [agent.isEmpty ? "Build" : agent.capitalized,
+         model.isEmpty ? "Default model" : String(model.split(separator: "/").last ?? ""),
+         effort.capitalized].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// Create or edit an agent: who it is, what it runs as, where, and its role.
+struct AgentEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let member: Member?
+    @State private var handle = ""
+    @State private var display = ""
+    @State private var agent = ""
+    @State private var modelID = "inkling-gpu4/inkling-2-mini"
+    @State private var effort = ""
+    @State private var directory = ""
+    @State private var persona = ""
+    @State private var catalog: Catalog?
+    @State private var error: String?
+    @State private var saving = false
+
+    private var efforts: [String] { catalog?.models.first { $0.id == modelID }?.efforts ?? [] }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 14) {
+                        Avatar(name: handle.isEmpty ? "?" : handle, size: 52)
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("handle", text: $handle)
+                                .font(.headline)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .disabled(member != nil)
+                            TextField("Display name", text: $display).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section {
+                    Picker("Agent", selection: $agent) {
+                        Text("Default").tag("")
+                        ForEach(catalog?.agents ?? [], id: \.id) { Text($0.name.capitalized).tag($0.id) }
+                    }
+                    NavigationLink {
+                        ModelPicker(catalog: catalog, selection: $modelID)
+                    } label: {
+                        LabeledContent("Model") {
+                            Text(catalog?.models.first { $0.id == modelID }?.name ?? (modelID.isEmpty ? "Default" : modelID))
+                                .lineLimit(1)
+                        }
+                    }
+                    if !efforts.isEmpty {
+                        Picker("Reasoning", selection: $effort) {
+                            Text("Default").tag("")
+                            ForEach(efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                        }
+                    }
+                } header: {
+                    Text("Runs as")
+                } footer: {
+                    Text("The OpenCode agent, provider/model and reasoning effort for every turn this agent takes.")
+                }
+                Section("Folder") {
+                    TextField("/home/ntlpt24/Master/Projects/workspace", text: $directory)
+                        .font(.callout.monospaced())
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                Section("Role") {
+                    TextField("What this agent owns and how it works", text: $persona, axis: .vertical)
+                        .lineLimit(4...12)
+                }
+                if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
+            }
+            .navigationTitle(member == nil ? "New Agent" : member!.display)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", systemImage: "checkmark") { Task { await save() } }
+                        .disabled(handle.count < 2 || saving)
+                }
+            }
+            .onChange(of: modelID) { if !efforts.contains(effort) { effort = "" } }
+            .task {
+                if let m = member {
+                    handle = m.handle; display = m.display; agent = m.agent; modelID = m.model
+                    effort = m.effort; directory = m.directory; persona = m.persona
+                }
+                do { catalog = try await model.lumo.get("/api/catalog") } catch { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        do {
+            let _: Done = try await model.lumo.post("/api/members", [
+                "handle": handle, "display": display, "agent": agent, "model": modelID,
+                "effort": effort, "directory": directory, "persona": persona,
+            ])
+            await model.refresh()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+/// Every model OpenCode offers, grouped by provider, searchable.
+struct ModelPicker: View {
+    let catalog: Catalog?
+    @Binding var selection: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        let models = (catalog?.models ?? []).filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || $0.name.localizedCaseInsensitiveContains(query) }
+        let providers = Array(Set(models.map(\.provider))).sorted()
+        List {
+            ForEach(providers, id: \.self) { provider in
+                Section(provider) {
+                    ForEach(models.filter { $0.provider == provider }) { m in
+                        Button {
+                            selection = m.id
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(m.name).foregroundStyle(.primary)
+                                    if !m.efforts.isEmpty {
+                                        Text("Reasoning: " + m.efforts.joined(separator: ", ")).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if m.id == selection { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Theme.accent) }
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .overlay { if catalog == nil { ProgressView() } }
+        .searchable(text: $query, prompt: "Search models")
+        .navigationTitle("Model")
     }
 }
 
@@ -326,7 +345,7 @@ struct SkillsView: View {
                         Section(workflow ? "Workflows" : "Skills") {
                             ForEach(list) { s in
                                 HStack(alignment: .top, spacing: 12) {
-                                    IconTile(symbol: workflow ? "arrow.triangle.branch" : "book.closed.fill", color: workflow ? .teal : .purple)
+                                    IconTile(symbol: workflow ? "arrow.triangle.branch" : "book.closed.fill")
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(s.name).font(.callout.weight(.semibold))
                                         Text(s.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
@@ -364,7 +383,7 @@ struct UsageView: View {
                                         Text("\(Int(w.used))").font(.system(.body, design: .rounded).weight(.bold))
                                     }
                                     .gaugeStyle(.accessoryCircularCapacity)
-                                    .tint(w.used > 80 ? .red : w.used > 50 ? Theme.accent : .green)
+                                    .tint(w.used > 80 ? Theme.closed : Theme.accent)
                                     Text(w.name).font(.caption.weight(.semibold))
                                     Text(ago(w.reset).isEmpty ? "" : "resets \(timeLabel(w.reset))").font(.caption2).foregroundStyle(.secondary)
                                 }

@@ -20,12 +20,13 @@ lumo-rune/
       LumoPhoneApp.swift  @main, AppModel (saved connections, repo, agents), tab bar, connection editor
       API.swift           Lumo client + every JSON model
       Components.swift    theme, avatars, tiles, composer, ConversationView, Loader
-      HomeView.swift      Home: Dash, Lumo chat, channels, a DM per agent
+      HomeView.swift      Home: Code, Lumo chat, channels, a DM per agent
+      DashView.swift      Dash tab: filter pills, swipe to finish, quick capture bar for tasks and ideas
       CodeView.swift      worktree changes, stage, diff, commit, pull/push
       PRsView.swift       local PRs, GitHub PRs and issues, GitHub-mobile-style detail
       DiffView.swift      patch splitting, files list, coloured diff text
       AgentsView.swift    OpenCode sessions with smart tiles, chat-style transcript
-      MoreView.swift      Dash, chat, agents, skills, usage, fuel, connections
+      MoreView.swift      chat, agent editor (OpenCode agent, model, effort), skills, usage, fuel, connections
 ```
 
 ## Run it
@@ -80,6 +81,6 @@ This is a personal sideloaded app, not an App Store build.
 ## Design
 
 - Liquid Glass for floating controls only (tab bar, composer, filter chips). Content sits on solid grouped cards.
-- Lumo indigo (`Theme.accent`, from the logo) is the brand colour. The logo is `assets/brand/mark.svg`; `LumoMark` draws it in SwiftUI and `Resources/AppIcon.png` is the app icon. GitHub green/purple/red are only for PR and issue state.
+- One accent: soft lavender (`Theme.accent`), the colour of the logo. Avatars and tiles use its light wash or grey; no other hues except green/red for PR state and diffs. The logo is the living loop rendered by `assets/brand/living_loop.py 5` (`mark.png`); `LumoMark` draws the same loop in SwiftUI and `Resources/AppIcon.png` is the app icon.
 - Channels feel like Slack (rounded-square avatars, grouped messages), PRs like GitHub mobile
   (state icons, branch chips, files changed card, comment cards), agents and chat like Messages (bubbles).

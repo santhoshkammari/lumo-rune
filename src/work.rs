@@ -64,6 +64,24 @@ pub struct Member {
     pub persona: String,
     pub model: String,
     pub directory: String,
+    /// OpenCode agent the turns run as (build, plan, ...); "" = OpenCode's default.
+    pub agent: String,
+    /// Reasoning effort (the model variant); "" = the model's default.
+    pub effort: String,
+}
+
+impl Member {
+    /// The `-m` value for `opencode run`: provider/model, plus #effort when one is set.
+    pub fn model_ref(&self) -> String {
+        if self.model.is_empty() || self.effort.is_empty() { self.model.clone() } else { format!("{}#{}", self.model, self.effort) }
+    }
+}
+
+const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
+
+fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
+    Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
+                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +113,11 @@ pub struct Board {
 fn open_at(db: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
+    if c.prepare("SELECT agent, effort FROM members LIMIT 0").is_err() {
+        let _ = c.execute("ALTER TABLE members ADD COLUMN agent TEXT DEFAULT ''", []);
+        let _ = c.execute("ALTER TABLE members ADD COLUMN effort TEXT DEFAULT ''", []);
+    }
     Ok(c)
 }
 
@@ -112,8 +135,8 @@ pub fn load_board(channel: Option<i64>) -> Board {
 
 fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
     let c = open()?;
-    let mut st = c.prepare("SELECT handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,'') FROM members WHERE hidden = 0 ORDER BY kind DESC, handle")?;
-    let members = st.query_map([], |r| Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?, directory: r.get(5)? }))?
+    let mut st = c.prepare(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE hidden = 0 ORDER BY kind DESC, handle"))?;
+    let members = st.query_map([], member_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut st = c.prepare(
         "SELECT c.id, c.name, COALESCE(c.topic,''), c.kind = 'dm',
@@ -181,9 +204,10 @@ pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64,
 pub fn save_agent(m: &Member) -> Result<(), String> {
     let c = open().map_err(|e| e.to_string())?;
     c.execute(
-        "INSERT INTO members (handle, kind, display, persona, model, directory, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory, hidden = 0",
-        params![m.handle, m.display, m.persona, m.model, m.directory, HUMAN, now()]).map_err(|e| e.to_string())?;
+        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory,
+           agent = excluded.agent, effort = excluded.effort, hidden = 0",
+        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, HUMAN, now()]).map_err(|e| e.to_string())?;
     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
     if let Some(g) = general {
         let _ = c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![g, m.handle]);
@@ -227,12 +251,7 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
 /// for this channel (created on first use), and the reply is posted back in the channel.
 pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, String> {
     let c = open_at(&deps.board_db).map_err(|e| e.to_string())?;
-    let m: Member = c.query_row(
-        "SELECT handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,'') FROM members WHERE handle = ?1",
-        [handle],
-        |r| Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?,
-                       model: r.get(4)?, directory: r.get(5)? }),
-    ).map_err(|_| format!("no agent @{handle}"))?;
+    let m: Member = c.query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = ?1"), [handle], member_row).map_err(|_| format!("no agent @{handle}"))?;
     let name: String = c.query_row("SELECT name FROM channels WHERE id = ?1", [channel], |r| r.get(0)).map_err(|e| e.to_string())?;
     let session: Option<String> = c.query_row("SELECT session_id FROM agent_sessions WHERE handle = ?1 AND channel_id = ?2", params![handle, channel], |r| r.get(0)).ok();
     // On the first turn, bind the session before the turn runs: the board-tools plugin
@@ -261,7 +280,7 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     let dir = if m.directory.is_empty() { workspace } else { m.directory.clone() };
     let title = session.is_none().then(|| format!("{}_{name}", m.display));
     let (reply, sid) = opencode_turn(
-        &dir, &m.model, session.as_deref().or(pre_session.as_deref()),
+        &dir, &m.model_ref(), &m.agent, session.as_deref().or(pre_session.as_deref()),
         title.as_deref(), &prompt, &deps.opencode,
     )?;
     if session.is_none() && !sid.is_empty() {
@@ -278,12 +297,15 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
 
 /// Runs `opencode run` in `dir` and returns the reply text and the session id.
 pub fn opencode_turn(
-    dir: &str, model: &str, session: Option<&str>, title: Option<&str>, prompt: &str, bin: &Path,
+    dir: &str, model: &str, agent: &str, session: Option<&str>, title: Option<&str>, prompt: &str, bin: &Path,
 ) -> Result<(String, String), String> {
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir).arg("run").arg("--format").arg("json");
     if !model.is_empty() {
         cmd.arg("-m").arg(model);
+    }
+    if !agent.is_empty() {
+        cmd.arg("--agent").arg(agent);
     }
     if let Some(s) = session {
         cmd.arg("--session").arg(s);
@@ -387,8 +409,12 @@ pub fn parse_tasks(json: &str) -> Vec<Task> {
     }).collect()).unwrap_or_default()
 }
 
-pub fn add_task(title: &str, group: &str, kind: &str) -> Result<String, String> {
-    dash(&["add", title, "-g", group, "-t", kind])
+pub fn add_task(title: &str, group: &str, kind: &str, tags: &str) -> Result<String, String> {
+    let mut args = vec!["add", title, "-g", group, "-t", kind];
+    if !tags.is_empty() {
+        args.extend(["-T", tags]);
+    }
+    dash(&args)
 }
 
 pub fn archive_task(id: u32) -> Result<String, String> {

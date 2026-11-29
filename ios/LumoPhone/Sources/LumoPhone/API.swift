@@ -77,8 +77,32 @@ struct Member: Decodable, Identifiable, Sendable {
     let persona: String
     let model: String
     let directory: String
+    var agent = ""
+    var effort = ""
 
     var id: String { handle }
+
+    enum CodingKeys: String, CodingKey { case handle, kind, display, persona, model, directory, agent, effort }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        handle = try c.decode(String.self, forKey: .handle)
+        kind = try c.decode(String.self, forKey: .kind)
+        display = try c.decode(String.self, forKey: .display)
+        persona = try c.decode(String.self, forKey: .persona)
+        model = try c.decode(String.self, forKey: .model)
+        directory = try c.decode(String.self, forKey: .directory)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? ""
+        effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? ""
+    }
+}
+
+/// What an agent can run as, from OpenCode.
+struct Catalog: Decodable, Sendable {
+    struct Agent: Decodable, Identifiable, Sendable { let id: String; let name: String }
+    struct Model: Decodable, Identifiable, Sendable { let id: String; let name: String; let provider: String; let efforts: [String] }
+    let agents: [Agent]
+    let models: [Model]
 }
 
 struct Note: Decodable, Sendable {
@@ -192,6 +216,8 @@ struct DashTask: Decodable, Identifiable, Sendable {
     let kind: String
     let tags: String
     let updated: String
+
+    var tagList: [String] { tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
 }
 
 struct Skill: Decodable, Identifiable, Sendable {

@@ -83,10 +83,10 @@ struct BranchChip: View {
     var body: some View {
         Text(name)
             .font(.caption.monospaced().weight(.medium))
-            .foregroundStyle(.blue)
+            .foregroundStyle(.secondary)
             .lineLimit(1)
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(.blue.opacity(0.12), in: .rect(cornerRadius: 6))
+            .background(Color(uiColor: .tertiarySystemFill), in: .rect(cornerRadius: 6))
     }
 }
 
@@ -370,7 +370,7 @@ struct PRDetailView: View {
         let removed = files?.reduce(0) { $0 + $1.removed } ?? 0
         return NavigationLink(value: PRFiles(title: "Files changed", files: files ?? [])) {
             HStack(spacing: 12) {
-                IconTile(symbol: "doc.on.doc.fill", color: .blue)
+                IconTile(symbol: "doc.on.doc.fill")
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Files changed").font(.body.weight(.medium)).foregroundStyle(.primary)
                     if let files {
