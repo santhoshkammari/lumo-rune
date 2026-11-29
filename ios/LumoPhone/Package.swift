@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "LumoPhone",
     platforms: [
-        .iOS(.v26),
+        .iOS("26.1"),
         .macOS(.v26),
     ],
     products: [
