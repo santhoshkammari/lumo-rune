@@ -236,3 +236,7 @@ struct Fuel: Decodable, Sendable {
     let models: [ModelUse]
     let perHour: [Int]
 }
+
+struct OpenedDM: Decodable, Sendable {
+    let id: Int
+}

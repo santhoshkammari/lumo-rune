@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/lumo-icon-512.png" width="128" alt="Lumo"></p>
+
 # lumo-rune
 
 A local GitHub on [Rune](https://github.com/anomalyco/rune): git worktrees, branches and local pull requests in a native GPU-rendered window. Everything runs through the `git` CLI; PRs are stored in `.git/lumo/prs.tsv` and never touch a remote.

@@ -218,6 +218,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("POST", ["api", "channels", c, "messages"]) => board::send(id(c)?, req)?,
         ("POST", ["api", "channels", c, "clear"]) => board::clear(id(c)?),
         ("GET", ["api", "members"]) => board::members(),
+        ("POST", ["api", "dms"]) => board::open_dm(req)?,
 
         // Code: repos, worktrees, changes, diffs, commits
         ("GET", ["api", "repos"]) => code::repos(),

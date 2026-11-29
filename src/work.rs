@@ -574,6 +574,20 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
 
 // ---------- channels: create, archive, delete ----------
 
+/// The DM channel with an agent, created on first use.
+pub fn open_dm(handle: &str) -> Result<i64, String> {
+    let c = open().map_err(|e| e.to_string())?;
+    let agent: bool = c.query_row("SELECT COUNT(*) FROM members WHERE handle = ?1 AND kind = 'agent'", [handle], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())? > 0;
+    if !agent {
+        return Err(format!("@{handle} is not an agent"));
+    }
+    let name = format!("dm-{handle}");
+    c.execute("INSERT OR IGNORE INTO channels (name, kind, created_by, created_at) VALUES (?1, 'dm', ?2, ?3)", params![name, HUMAN, now()])
+        .map_err(|e| e.to_string())?;
+    c.query_row("SELECT id FROM channels WHERE name = ?1", [name], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
 pub fn create_channel(name: &str) -> Result<i64, String> {
     let name = channel_slug(name);
     if name.is_empty() {

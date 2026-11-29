@@ -1,3 +1,4 @@
 version: 1
 bundleID: com.santhosh.LumoPhone
 infoPath: Info.plist
+iconPath: Resources/AppIcon.png

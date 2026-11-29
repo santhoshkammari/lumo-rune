@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#171C44"/>
+      <stop offset="1" stop-color="#05071A"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="512" cy="512" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5D6BFF" stop-opacity="0.45"/>
+      <stop offset="0.55" stop-color="#3B2FC0" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a" x1="512" y1="200" x2="512" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4FD8FF"/><stop offset="1" stop-color="#2A4BFF" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="b" x1="512" y1="200" x2="512" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8A5CFF"/><stop offset="1" stop-color="#2A7BFF" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="c" x1="512" y1="200" x2="512" y2="824" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF6FCB"/><stop offset="1" stop-color="#6A3DFF" stop-opacity="0.85"/>
+    </linearGradient>
+    <radialGradient id="core" cx="512" cy="512" r="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.35" stop-color="#F2F0FF" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <circle cx="512" cy="512" r="460" fill="url(#halo)"/>
+  <g style="isolation:isolate">
+    <path d="M512,200 C668,352 668,672 512,824 C356,672 356,352 512,200 Z" fill="url(#a)" style="mix-blend-mode:screen"/>
+    <path d="M512,200 C668,352 668,672 512,824 C356,672 356,352 512,200 Z" fill="url(#b)" transform="rotate(60 512 512)" style="mix-blend-mode:screen"/>
+    <path d="M512,200 C668,352 668,672 512,824 C356,672 356,352 512,200 Z" fill="url(#c)" transform="rotate(-60 512 512)" style="mix-blend-mode:screen"/>
+  </g>
+  <circle cx="512" cy="512" r="150" fill="url(#core)"/>
+</svg>

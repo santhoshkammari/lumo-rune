@@ -1,24 +1,53 @@
 import SwiftUI
 
-struct ChannelsView: View {
+/// Home: Dash and Lumo chat on top, then channels, then a DM with every agent.
+struct HomeView: View {
     @Environment(AppModel.self) private var model
     @State private var channels: [Channel] = []
     @State private var error: String?
     @State private var newChannel = false
     @State private var newName = ""
+    @State private var path = NavigationPath()
+
+    private var dms: [(handle: String, channel: Channel?)] {
+        let open = channels.filter(\.dm)
+        var rows = model.agents.map { agent in (handle: agent.handle, channel: open.first { $0.title == agent.handle }) }
+        for channel in open where !rows.contains(where: { $0.handle == channel.title }) {
+            rows.append((handle: channel.title, channel: channel))
+        }
+        return rows.sorted { ($0.channel?.unread ?? 0, $1.handle) > ($1.channel?.unread ?? 0, $0.handle) }
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
+                Section {
+                    NavigationLink { DashView() } label: { TileLabel(title: "Dash", symbol: "checklist", color: .red) }
+                    NavigationLink { ChatView() } label: {
+                        HStack(spacing: 12) {
+                            LumoMark(size: 30)
+                            Text("Chat with Lumo")
+                        }
+                    }
+                }
                 Section("Channels") {
                     ForEach(channels.filter { !$0.dm }) { channel in
                         NavigationLink(value: channel) { ChannelRow(channel: channel) }
                     }
                 }
                 Section("Direct messages") {
-                    ForEach(channels.filter(\.dm)) { channel in
-                        NavigationLink(value: channel) { ChannelRow(channel: channel) }
+                    ForEach(dms, id: \.handle) { dm in
+                        Button {
+                            Task { await openDM(dm.handle, dm.channel) }
+                        } label: {
+                            HStack {
+                                ChannelRow(channel: dm.channel ?? Channel(id: 0, name: "dm-\(dm.handle)", topic: "", dm: true, unread: 0))
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -42,6 +71,17 @@ struct ChannelsView: View {
                     try? await Task.sleep(for: .seconds(8))
                 }
             }
+        }
+    }
+
+    private func openDM(_ handle: String, _ channel: Channel?) async {
+        if let channel { path.append(channel); return }
+        do {
+            let opened: OpenedDM = try await model.lumo.post("/api/dms", ["handle": handle])
+            path.append(Channel(id: opened.id, name: "dm-\(handle)", topic: "", dm: true, unread: 0))
+            await load()
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -102,7 +142,8 @@ struct ChannelView: View {
     var body: some View {
         let lumo = model.lumo
         ConversationView(
-            placeholder: channel.dm ? "Message \(channel.title)" : "Message #\(channel.name)  ·  @ an agent",
+            placeholder: channel.dm ? "Message \(channel.title)" : "Message #\(channel.name)",
+            mentions: channel.dm ? [] : model.agents.map(\.handle),
             load: {
                 let list: [BoardMessage] = try await lumo.get("/api/channels/\(channel.id)/messages")
                 return list.map { ChatLine(id: "\($0.id)", author: $0.author, body: $0.body, at: $0.at, detail: $0.replies > 0 ? "\($0.replies) replies" : "") }
