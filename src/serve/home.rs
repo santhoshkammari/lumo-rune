@@ -23,7 +23,7 @@ pub fn add_task(req: &Request) -> Result<Response, Response> {
     if !matches!(group.as_str(), "office" | "personal") || !matches!(kind.as_str(), "quick" | "today" | "anytime") {
         return Err(Response::error(400, "group is office|personal, kind is quick|today|anytime"));
     }
-    Ok(Response::from_result(work::add_task(&title, &group, &kind).map(|out| json!({ "output": out.trim() }))))
+    Ok(Response::from_result(work::add_task(&title, &group, &kind, &req.param("tags").unwrap_or_default()).map(|out| json!({ "output": out.trim() }))))
 }
 
 pub fn archive_task(id: u32) -> Response {
@@ -52,7 +52,7 @@ pub fn send_chat(req: &Request) -> Result<Response, Response> {
         display: "Lumo".into(),
         directory: work::WORKSPACE.into(),
         persona: "You are the user's home assistant, running in their workspace folder.".into(),
-        model: String::new(),
+        ..work::Member::default()
     };
     std::thread::spawn(move || {
         if let Err(e) = convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo.") {

@@ -23,7 +23,7 @@ struct HomeView: View {
             List {
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
                 Section {
-                    NavigationLink { DashView() } label: { TileLabel(title: "Dash", symbol: "checklist", color: .red) }
+                    NavigationLink { CodeView() } label: { TileLabel(title: "Code", symbol: "chevron.left.forwardslash.chevron.right", value: model.repoName) }
                     NavigationLink { ChatView() } label: {
                         HStack(spacing: 12) {
                             LumoMark(size: 30)

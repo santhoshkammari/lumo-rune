@@ -448,12 +448,14 @@ fn agents_view(s: &State, k: &Kit) -> El {
         let mm = m.clone();
         let on = ws.agent.as_deref() == Some(m.handle.as_str());
         list = list.child(SidebarRow::new(format!("@{}", m.handle)).icon(&AT)
-            .subtitle(if m.model.is_empty() { "default model".to_string() } else { m.model.clone() })
+            .subtitle(format!("{}{}{}", if m.agent.is_empty() { String::new() } else { format!("{} · ", m.agent) },
+                if m.model.is_empty() { "default model".to_string() } else { m.model.rsplit('/').next().unwrap_or("").to_string() },
+                if m.effort.is_empty() { String::new() } else { format!(" · {}", m.effort) }))
             .height(44.0).selected(on)
-            .on_select(move |s: &mut State, _| s.ws.edit_agent(Some(mm.clone()))).build(k).key(format!("ag-{}", m.handle)));
+            .on_select(move |s: &mut State, _| { s.oc.ensure_catalog(); s.ws.edit_agent(Some(mm.clone())) }).build(k).key(format!("ag-{}", m.handle)));
     }
     let left = col().w(300.0).h_full().padding(12.0).gap(10.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
-        .child(Button::new("New agent").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.ws.edit_agent(None)).build(k).key("ag-new"))
+        .child(Button::new("New agent").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).on_press(|s: &mut State| { s.oc.ensure_catalog(); s.ws.edit_agent(None) }).build(k).key("ag-new"))
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     let form = if ws.agent.is_some() {
         let new = ws.agent.as_deref() == Some("");
@@ -466,7 +468,10 @@ fn agents_view(s: &State, k: &Kit) -> El {
             .child(caption("Agents are board members backed by an OpenCode session per channel. Tag @handle in any channel and it runs `opencode run` in its folder, then posts its reply.", k).wrap())
             .child(f("Handle", "fix", &ws.a_handle, "ag-handle", |s| &mut s.ws.a_handle))
             .child(f("Display name", "Fix", &ws.a_display, "ag-display", |s| &mut s.ws.a_display))
-            .child(f("Model", "provider/model", &ws.a_model, "ag-model", |s| &mut s.ws.a_model))
+            .child(agent_picker(s, k))
+            .child(f("Model", "provider/model — type to search", &ws.a_model, "ag-model", |s| &mut s.ws.a_model))
+            .child(model_picker(s, k))
+            .child(effort_picker(s, k))
             .child(f("Folder", "/home/ntlpt24/Master/Projects/workspace", &ws.a_dir, "ag-dir", |s| &mut s.ws.a_dir))
             .child(f("Role prompt", "What this agent owns and how it works", &ws.a_persona, "ag-persona", |s| &mut s.ws.a_persona))
             .child(row().w_full().gap(8.0).child(el().grow(1.0))
@@ -476,6 +481,62 @@ fn agents_view(s: &State, k: &Kit) -> El {
         col().w_full().h_full().center().child(empty("Taggable agents", "Pick an agent to edit it, or make a new one.", k))
     };
     row().grow(1.0).w_full().min_h(0.0).child(left).child(form.scroll(ScrollSpec::default()).grow(1.0).min_w(0.0))
+}
+
+fn picker_label(label: &str, k: &Kit) -> El {
+    text(label.to_string()).font(k.ty.small_medium).color(k.c.text_muted)
+}
+
+/// The OpenCode agent an agent's turns run as: build, plan, or any primary agent OpenCode has.
+fn agent_picker(s: &State, k: &Kit) -> El {
+    let mut chips = row().gap(6.0).child(chip("Default", "ag-type-default".into(), s.ws.a_agent.is_empty(), k, |s| s.ws.a_agent.clear()));
+    let mut ids: Vec<String> = s.oc.catalog.agents.iter().map(|(id, _)| id.clone()).collect();
+    if ids.is_empty() {
+        ids = vec!["build".into(), "plan".into()];
+    }
+    for id in ids {
+        let pick = id.clone();
+        chips = chips.child(chip(&crate::agents::capital(&id), format!("ag-type-{id}"), s.ws.a_agent == id, k, move |s| s.ws.a_agent = pick.clone()));
+    }
+    col().w_full().gap(6.0).child(picker_label("Agent", k)).child(chips)
+}
+
+/// Models OpenCode knows that match what is typed in the Model field; click one to use it.
+fn model_picker(s: &State, k: &Kit) -> El {
+    let q = s.ws.a_model.text.trim().to_lowercase();
+    let mut list = col().w_full().gap(2.0);
+    let mut shown = 0;
+    for (m, name) in &s.oc.catalog.models {
+        let full = format!("{}/{}", m.provider, m.id);
+        if full == q || !(q.is_empty() || full.to_lowercase().contains(&q) || name.to_lowercase().contains(&q)) {
+            continue;
+        }
+        if shown == 6 {
+            break;
+        }
+        shown += 1;
+        let pick = full.clone();
+        list = list.child(SidebarRow::new(name.clone()).subtitle(full.clone()).height(36.0)
+            .on_select(move |s: &mut State, _| { s.ws.a_model = TextEdit::new(&pick); s.ws.a_effort.clear(); }).build(k).key(format!("ag-m-{full}")));
+    }
+    if shown == 0 {
+        return el();
+    }
+    list
+}
+
+/// Reasoning efforts the chosen model offers.
+fn effort_picker(s: &State, k: &Kit) -> El {
+    let efforts = s.oc.catalog.efforts.get(s.ws.a_model.text.trim()).cloned().unwrap_or_default();
+    if efforts.is_empty() {
+        return el();
+    }
+    let mut chips = row().gap(6.0).child(chip("Default", "ag-ef-default".into(), s.ws.a_effort.is_empty(), k, |s| s.ws.a_effort.clear()));
+    for e in efforts {
+        let pick = e.clone();
+        chips = chips.child(chip(&crate::agents::capital(&e), format!("ag-ef-{e}"), s.ws.a_effort == e, k, move |s| s.ws.a_effort = pick.clone()));
+    }
+    col().w_full().gap(6.0).child(picker_label("Reasoning effort", k)).child(chips)
 }
 
 fn settings_view(s: &State, k: &Kit) -> El {

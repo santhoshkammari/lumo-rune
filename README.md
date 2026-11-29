@@ -6,7 +6,7 @@ A local GitHub on [Rune](https://github.com/anomalyco/rune): git worktrees, bran
 
 ```sh
 cargo run -- /path/to/repo           # open the window
-cargo run -- /path/to/repo --snap out.png   # render headless to a PNG
+cargo install --path .                # install; adds the Lumo launcher and icon
 cargo test
 cargo run -- serve                  # API for the iPhone app (port 7744)
 ```

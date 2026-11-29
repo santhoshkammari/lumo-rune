@@ -9,9 +9,11 @@ fn main() {
     let home = PathBuf::from(home);
     // A local build runs from target/<profile>; `cargo install` lands in ~/.cargo/bin.
     let out = PathBuf::from(out);
+    // The installed binary wins once it exists, so dev builds don't repoint the launcher.
+    let installed = home.join(".cargo/bin/lumo-rune");
     let exe = match out.ancestors().nth(3) {
-        Some(profile) if out.starts_with(&manifest) => profile.join("lumo-rune"),
-        _ => home.join(".cargo/bin/lumo-rune"),
+        Some(profile) if out.starts_with(&manifest) && !installed.exists() => profile.join("lumo-rune"),
+        _ => installed,
     };
     let icons = home.join(".local/share/icons/hicolor/256x256/apps");
     let apps = home.join(".local/share/applications");
@@ -24,7 +26,7 @@ fn main() {
         return;
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Lumo Rune\nExec={}\nIcon={}\nCategories=Development;\nTerminal=false\nStartupWMClass=lumo-rune\n",
+        "[Desktop Entry]\nType=Application\nName=Lumo\nComment=Channels, agents, code and PRs on your machine\nExec={}\nIcon={}\nCategories=Development;\nTerminal=false\nStartupWMClass=lumo-rune\n",
         exe.display(),
         icon.display()
     );

@@ -77,7 +77,22 @@ pub fn members() -> Response {
     let list: Vec<Value> = board
         .members
         .iter()
-        .map(|m| json!({ "handle": m.handle, "kind": m.kind, "display": m.display, "persona": m.persona, "model": m.model, "directory": m.directory }))
+        .map(|m| json!({ "handle": m.handle, "kind": m.kind, "display": m.display, "persona": m.persona, "model": m.model, "directory": m.directory, "agent": m.agent, "effort": m.effort }))
         .collect();
     Response::ok(json!(list))
+}
+
+/// Creates or updates an agent: its persona, folder, OpenCode agent, model and reasoning effort.
+pub fn save_agent(req: &Request) -> Result<Response, Response> {
+    let handle = req.required("handle")?.trim().to_lowercase();
+    if !work::valid_handle(&handle) {
+        return Err(Response::error(400, "handle: 2-32 chars, a-z 0-9 - _, starting with a letter"));
+    }
+    let field = |k: &str| req.param(k).unwrap_or_default().trim().to_string();
+    let display = Some(field("display")).filter(|d| !d.is_empty()).unwrap_or_else(|| handle.clone());
+    let m = work::Member {
+        handle, kind: "agent".into(), display, persona: field("persona"), model: field("model"),
+        directory: field("directory"), agent: field("agent"), effort: field("effort"),
+    };
+    Ok(Response::from_result(work::save_agent(&m).map(|()| json!({}))))
 }

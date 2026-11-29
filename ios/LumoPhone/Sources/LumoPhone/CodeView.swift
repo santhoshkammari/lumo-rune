@@ -15,7 +15,7 @@ struct CodeView: View {
     private var unstaged: [Change] { changes.filter(\.unstaged) }
 
     var body: some View {
-        NavigationStack {
+        Group {
             List {
                 Section { branchCard }
                     .listRowInsets(EdgeInsets())
@@ -83,7 +83,7 @@ struct CodeView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                IconTile(symbol: "arrow.triangle.branch", color: Theme.accent, size: 40)
+                IconTile(symbol: "arrow.triangle.branch")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(current?.label ?? "…").font(.headline).foregroundStyle(.primary)
                     Text(tree == model.repo ? "Main checkout" : (tree as NSString).lastPathComponent)
@@ -186,7 +186,7 @@ struct ChangeRow: View {
             code.contains("D") ? ("D", Theme.closed)
             : code.contains("?") ? ("U", Theme.open)
             : code.contains("A") ? ("A", Theme.open)
-            : code.contains("R") ? ("R", .blue)
+            : code.contains("R") ? ("R", Theme.accent)
             : ("M", Theme.accent)
         HStack(spacing: 12) {
             Text(letter)

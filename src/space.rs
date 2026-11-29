@@ -106,6 +106,9 @@ pub struct Ws {
     pub a_model: TextEdit,
     pub a_dir: TextEdit,
     pub a_persona: TextEdit,
+    /// OpenCode agent and reasoning effort for the agent being edited ("" = default).
+    pub a_agent: String,
+    pub a_effort: String,
     pub note: String,
 }
 
@@ -167,6 +170,8 @@ impl Default for Ws {
             a_model: TextEdit::new("inkling-gpu4/inkling-2-mini"),
             a_dir: TextEdit::new(""),
             a_persona: TextEdit::new(""),
+            a_agent: String::new(),
+            a_effort: String::new(),
             note: String::new(),
         }
     }
@@ -224,7 +229,7 @@ impl Ws {
             Err(e) => return self.note = e,
         }
         let me = Member { handle: "lumo".into(), kind: "agent".into(), display: "Lumo".into(), directory: work::WORKSPACE.into(),
-            persona: "You are the user's home assistant, running in their workspace folder.".into(), model: String::new() };
+            persona: "You are the user's home assistant, running in their workspace folder.".into(), ..Member::default() };
         self.spawn_talk(CHAT.into(), me.handle.clone(), move || convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo."));
     }
 
@@ -434,7 +439,7 @@ impl Ws {
         }
         self.task_title.clear();
         let (g, k) = (self.task_group, self.task_kind);
-        self.task_job.request(title, move |t| work::add_task(&t, g, k));
+        self.task_job.request(title, move |t| work::add_task(&t, g, k, ""));
     }
 
     pub fn toggle_task(&mut self, id: u32) {
@@ -455,6 +460,8 @@ impl Ws {
         self.a_model = TextEdit::new(&m.model);
         self.a_dir = TextEdit::new(&m.directory);
         self.a_persona = TextEdit::new(&m.persona);
+        self.a_agent = m.agent.clone();
+        self.a_effort = m.effort.clone();
     }
 
     pub fn save_agent(&mut self) {
@@ -474,6 +481,8 @@ impl Ws {
             persona: self.a_persona.text.trim().to_string(),
             model: self.a_model.text.trim().to_string(),
             directory: self.a_dir.text.trim().to_string(),
+            agent: self.a_agent.clone(),
+            effort: self.a_effort.clone(),
         };
         match work::save_agent(&m) {
             Ok(()) => {

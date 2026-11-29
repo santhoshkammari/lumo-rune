@@ -120,3 +120,17 @@ pub fn stop(session: &str) -> Response {
         Err(e) => err(e),
     }
 }
+
+/// What an agent can run as: OpenCode's primary agents, and its chat models with their reasoning efforts.
+pub fn catalog() -> Response {
+    let c = crate::agents::load_catalog(server());
+    if c.models.is_empty() {
+        forget();
+    }
+    let agents: Vec<Value> = c.agents.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
+    let models: Vec<Value> = c.models.iter().map(|(m, name)| {
+        let id = format!("{}/{}", m.provider, m.id);
+        json!({ "id": id, "name": name, "provider": m.provider, "efforts": c.efforts.get(&id).cloned().unwrap_or_default() })
+    }).collect();
+    Response::ok(json!({ "agents": agents, "models": models }))
+}

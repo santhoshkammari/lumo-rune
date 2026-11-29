@@ -1,67 +1,61 @@
 import SwiftUI
 
 enum Theme {
-    /// Lumo indigo, taken from the logo's bloom.
-    static let accent = Color(red: 0.36, green: 0.40, blue: 1.0)
+    /// Soft lavender, the colour of the Lumo loop. The only accent in the app.
+    static let accent = Color(red: 0.55, green: 0.46, blue: 0.91)
     static let human = "santhosh"
-    static let open = Color(red: 0.13, green: 0.68, blue: 0.33)
-    static let merged = Color(red: 0.55, green: 0.36, blue: 0.95)
-    static let closed = Color(red: 0.86, green: 0.24, blue: 0.24)
+    static let open = Color(red: 0.20, green: 0.66, blue: 0.42)
+    static let merged = accent
+    static let closed = Color(red: 0.86, green: 0.30, blue: 0.30)
     static let card = Color(uiColor: .secondarySystemGroupedBackground)
-
-    private static let palette: [Color] = [.blue, .indigo, .purple, .teal, .pink, .orange, .cyan, .mint, .green]
-
-    static func color(for name: String) -> Color {
-        let hash = name.unicodeScalars.reduce(5381) { ($0 &* 33) &+ Int($1.value) }
-        return palette[abs(hash) % palette.count]
-    }
+    static let wash = accent.opacity(0.14)
 
     static func isHuman(_ name: String) -> Bool { name == human || name == "user" || name == "you" }
 }
 
 // MARK: Brand
 
-/// One pointed petal of the Lumo bloom.
-struct Lens: Shape {
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: r.midX, y: r.minY))
-        p.addCurve(to: CGPoint(x: r.midX, y: r.maxY), control1: CGPoint(x: r.maxX, y: r.minY + r.height * 0.245), control2: CGPoint(x: r.maxX, y: r.minY + r.height * 0.755))
-        p.addCurve(to: CGPoint(x: r.midX, y: r.minY), control1: CGPoint(x: r.minX, y: r.minY + r.height * 0.755), control2: CGPoint(x: r.minX, y: r.minY + r.height * 0.245))
-        return p
+/// The Lumo loop: a ring of light whose radius and thickness breathe, like the app icon.
+struct LoopShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let p = [5.058, 5.0764, 3.2379, 1.7957], amp = [0.0654, 0.0983, 0.1008]
+        let steps = 240
+        func centre(_ t: Double) -> CGPoint {
+            let r = 0.27 * (1 + amp[0] * sin(2 * t + p[0]) + amp[1] * sin(3 * t + p[1]) + amp[2] * sin(5 * t + p[2]))
+            return CGPoint(x: 0.5 + r * cos(t), y: 0.5 + r * sin(t))
+        }
+        var outer: [CGPoint] = [], inner: [CGPoint] = []
+        for i in 0..<steps {
+            let t = Double(i) / Double(steps) * 2 * .pi
+            let c = centre(t), a = centre(t - 0.01), b = centre(t + 0.01)
+            let (dx, dy) = (b.x - a.x, b.y - a.y), len = max(hypot(dx, dy), 1e-6)
+            let w = 0.055 * (1 + 0.55 * sin(t + p[3])) + 0.012
+            let n = CGPoint(x: -dy / len * w, y: dx / len * w)
+            outer.append(CGPoint(x: c.x + n.x, y: c.y + n.y))
+            inner.append(CGPoint(x: c.x - n.x, y: c.y - n.y))
+        }
+        let scale = { (q: CGPoint) in CGPoint(x: rect.minX + q.x * rect.width, y: rect.minY + q.y * rect.height) }
+        var path = Path()
+        path.addLines(outer.map(scale)); path.closeSubpath()
+        path.addLines(inner.map(scale)); path.closeSubpath()
+        return path
     }
 }
 
-/// The Lumo logo, drawn live: three petals of light blended into a bloom.
+/// The Lumo logo, drawn live on its graphite plate.
 struct LumoMark: View {
     var size: CGFloat = 60
-    var plate = true
-
-    private let petals: [(Double, [Color])] = [
-        (0, [Color(red: 0.31, green: 0.85, blue: 1.0), Color(red: 0.16, green: 0.29, blue: 1.0)]),
-        (60, [Color(red: 0.54, green: 0.36, blue: 1.0), Color(red: 0.16, green: 0.48, blue: 1.0)]),
-        (-60, [Color(red: 1.0, green: 0.44, blue: 0.80), Color(red: 0.42, green: 0.24, blue: 1.0)]),
-    ]
 
     var body: some View {
         ZStack {
-            if plate {
-                RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(red: 0.09, green: 0.11, blue: 0.27), Color(red: 0.02, green: 0.03, blue: 0.10)], startPoint: .top, endPoint: .bottom))
-            }
-            ZStack {
-                ForEach(petals.indices, id: \.self) { i in
-                    Lens()
-                        .fill(LinearGradient(colors: petals[i].1, startPoint: .top, endPoint: .bottom))
-                        .frame(width: size * 0.305, height: size * 0.61)
-                        .rotationEffect(.degrees(petals[i].0))
-                        .blendMode(.screen)
-                }
-                Circle()
-                    .fill(RadialGradient(colors: [.white, .white.opacity(0.8), .white.opacity(0)], center: .center, startRadius: 0, endRadius: size * 0.15))
-                    .frame(width: size * 0.3, height: size * 0.3)
-            }
-            .compositingGroup()
+            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+                .fill(LinearGradient(colors: [Color(white: 0.23), Color(white: 0.105)], startPoint: .top, endPoint: .bottom))
+            LoopShape()
+                .fill(Theme.accent.opacity(0.7), style: FillStyle(eoFill: true))
+                .blur(radius: size * 0.05)
+            LoopShape()
+                .fill(LinearGradient(colors: [Color(red: 0.80, green: 0.72, blue: 1.0), Color(red: 0.58, green: 0.47, blue: 0.96), Color(red: 0.40, green: 0.29, blue: 0.82)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing), style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
     }
@@ -69,50 +63,38 @@ struct LumoMark: View {
 
 // MARK: Avatars and tiles
 
-/// Initials on a coloured gradient: rounded squares for the board, circles for people on GitHub.
+/// Initials on a soft tile: lavender wash for agents, grey for people.
 struct Avatar: View {
     let name: String
     var size: CGFloat = 36
     var circle = false
 
     var body: some View {
+        let agent = !Theme.isHuman(name) && !circle
         RoundedRectangle(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous)
-            .fill(Theme.color(for: name).gradient)
+            .fill(agent ? Theme.wash : Color(uiColor: .systemGray5))
             .frame(width: size, height: size)
             .overlay {
-                if Theme.isHuman(name) || circle {
-                    Text(String(name.prefix(1)).uppercased())
-                        .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                } else {
-                    Text(String(name.prefix(1)).uppercased())
-                        .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .overlay(alignment: .topTrailing) {
-                            Image(systemName: "sparkle")
-                                .font(.system(size: size * 0.22, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .offset(x: size * 0.18, y: -size * 0.06)
-                        }
-                }
+                Text(String(name.prefix(1)).uppercased())
+                    .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+                    .foregroundStyle(agent ? Theme.accent : .secondary)
             }
     }
 }
 
-/// A Settings-style rounded-square symbol tile.
+/// A Settings-style rounded-square symbol tile, in the one accent.
 struct IconTile: View {
     let symbol: String
-    let color: Color
     var size: CGFloat = 30
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-            .fill(color.gradient)
+            .fill(Theme.wash)
             .frame(width: size, height: size)
             .overlay {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
             }
     }
 }
@@ -121,12 +103,11 @@ struct IconTile: View {
 struct TileLabel: View {
     let title: String
     let symbol: String
-    let color: Color
     var value = ""
 
     var body: some View {
         HStack(spacing: 12) {
-            IconTile(symbol: symbol, color: color)
+            IconTile(symbol: symbol)
             Text(title)
             Spacer()
             if !value.isEmpty { Text(value).foregroundStyle(.secondary) }
@@ -430,7 +411,7 @@ struct BubbleRow: View {
                     .foregroundStyle(.white)
                     .tint(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(Theme.accent.gradient, in: .rect(cornerRadius: 20, style: .continuous))
+                    .background(Theme.accent, in: .rect(cornerRadius: 20, style: .continuous))
             }
             .padding(.horizontal)
             .padding(.top, compact ? 3 : 14)
@@ -472,7 +453,7 @@ struct ToolSummary: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: failed > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(failed > 0 ? .orange : Theme.open)
+                            .foregroundStyle(failed > 0 ? Theme.closed : Color.secondary)
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(running.map { "\($0.name) \($0.title)" } ?? "Used \(tools.count) tool\(tools.count == 1 ? "" : "s")")
