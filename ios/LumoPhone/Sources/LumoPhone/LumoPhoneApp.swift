@@ -2,157 +2,102 @@ import SwiftUI
 
 @main
 struct LumoPhoneApp: App {
+    @State private var model = AppModel()
+
     var body: some Scene {
         WindowGroup {
-            ChannelsView()
+            RootView()
+                .environment(model)
+                .tint(Theme.accent)
         }
     }
 }
 
-struct ChannelsView: View {
-    @AppStorage("server") private var server = "http://192.168.1.52:7744"
-    @AppStorage("token") private var token = ""
-    @State private var channels: [Channel] = []
-    @State private var error: String?
-    @State private var showSettings = false
+/// The connection to the laptop and the repo the Code and PR tabs show, kept across launches.
+@MainActor @Observable
+final class AppModel {
+    var server: String { didSet { UserDefaults.standard.set(server, forKey: "server") } }
+    var token: String { didSet { UserDefaults.standard.set(token, forKey: "token") } }
+    var repo: String { didSet { UserDefaults.standard.set(repo, forKey: "repo") } }
+    var repos: [Repo] = []
+
+    init() {
+        let d = UserDefaults.standard
+        server = d.string(forKey: "server") ?? "http://192.168.1.52:7744"
+        token = d.string(forKey: "token") ?? ""
+        repo = d.string(forKey: "repo") ?? ""
+    }
+
+    var lumo: Lumo { Lumo(server: server, token: token) }
+    var connected: Bool { !token.isEmpty }
+    var repoName: String { repos.first { $0.path == repo }?.name ?? "Pick a repo" }
+
+    func loadRepos() async {
+        guard connected, let list: [Repo] = try? await lumo.get("/api/repos") else { return }
+        repos = list
+        if !list.contains(where: { $0.path == repo }) {
+            repo = list.first?.path ?? ""
+        }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+    @State private var tab = "channels"
 
     var body: some View {
-        NavigationStack {
-            List {
-                if let error {
-                    Text(error).foregroundStyle(.red)
-                }
-                ForEach(channels) { channel in
-                    NavigationLink(value: channel) {
-                        HStack {
-                            Text(channel.dm ? "@" + channel.name.replacingOccurrences(of: "dm-", with: "") : "#" + channel.name)
-                            Spacer()
-                            if channel.unread > 0 {
-                                Text("\(channel.unread)").font(.caption).padding(4).background(.blue, in: Capsule()).foregroundStyle(.white)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Lumo")
-            .navigationDestination(for: Channel.self) { ChannelView(channel: $0, lumo: lumo) }
-            .toolbar {
-                Button("Settings", systemImage: "gear") { showSettings = true }
-            }
-            .refreshable { await load() }
-            .task { await load() }
-            .sheet(isPresented: $showSettings, onDismiss: { Task { await load() } }) {
-                SettingsView(server: $server, token: $token)
-            }
+        TabView(selection: $tab) {
+            Tab("Channels", systemImage: "number", value: "channels") { ChannelsView() }
+            Tab("Code", systemImage: "chevron.left.forwardslash.chevron.right", value: "code") { CodeView() }
+            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
+            Tab("Agents", systemImage: "sparkles", value: "agents") { AgentsView() }
+            Tab("More", systemImage: "square.grid.2x2", value: "more") { MoreView() }
         }
-    }
-
-    private var lumo: Lumo { Lumo(server: server, token: token) }
-
-    private func load() async {
-        if token.isEmpty {
-            showSettings = true
-            return
-        }
-        do {
-            channels = try await lumo.channels()
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .task { await model.loadRepos() }
+        .sheet(isPresented: .constant(!model.connected)) {
+            ConnectView().interactiveDismissDisabled()
         }
     }
 }
 
-struct SettingsView: View {
-    @Binding var server: String
-    @Binding var token: String
-    @Environment(\.dismiss) private var dismiss
+struct ConnectView: View {
+    @Environment(AppModel.self) private var model
+    @State private var server = ""
+    @State private var token = ""
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Laptop") {
+                Section {
                     TextField("http://192.168.1.52:7744", text: $server)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    TextField("Token from lumo serve", text: $token)
+                    TextField("Token", text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .fontDesign(.monospaced)
+                } header: {
+                    Text("Laptop")
+                } footer: {
+                    Text("Run `lumo-rune serve` on the laptop; the token is in ~/.config/lumo/serve.token.")
                 }
             }
-            .navigationTitle("Connect")
-            .toolbar { Button("Done") { dismiss() } }
-        }
-    }
-}
-
-struct ChannelView: View {
-    let channel: Channel
-    let lumo: Lumo
-    @State private var messages: [Message] = []
-    @State private var draft = ""
-    @State private var error: String?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(messages) { message in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(message.author).font(.caption.bold()).foregroundStyle(.secondary)
-                                Text(LocalizedStringKey(message.body)).textSelection(.enabled)
-                            }
-                            .id(message.id)
-                        }
-                    }
-                    .padding()
+            .navigationTitle("Connect to Lumo")
+            .toolbar {
+                Button("Connect") {
+                    model.server = server
+                    model.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await model.loadRepos() }
                 }
-                .onChange(of: messages.last?.id) { _, last in
-                    if let last { proxy.scrollTo(last, anchor: .bottom) }
-                }
+                .buttonStyle(.glassProminent)
+                .disabled(token.isEmpty)
             }
-            if let error {
-                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)
+            .onAppear {
+                server = model.server
+                token = model.token
             }
-            HStack {
-                TextField("Message #\(channel.name)", text: $draft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...5)
-                Button("Send") { Task { await send() } }
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding()
-        }
-        .navigationTitle(channel.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            while !Task.isCancelled {
-                await load()
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
-    }
-
-    private func load() async {
-        do {
-            messages = try await lumo.messages(channel.id)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    private func send() async {
-        let body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
-        do {
-            try await lumo.send(channel.id, body)
-            await load()
-        } catch {
-            draft = body
-            self.error = error.localizedDescription
         }
     }
 }

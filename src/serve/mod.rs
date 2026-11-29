@@ -1,0 +1,285 @@
+//! `lumo serve`: an HTTP API so the iPhone app can see and drive everything the desktop app
+//! does, over Wi-Fi. Every request needs `Authorization: Bearer <token>`; the token lives next
+//! to the app config and is printed at startup. Routes are listed in `route`.
+
+mod agents;
+mod board;
+mod code;
+mod home;
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use crate::projects;
+
+const DEFAULT_PORT: u16 = 7744;
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+pub struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    token: Option<String>,
+    body: Value,
+}
+
+impl Request {
+    /// A query parameter, else the same key in the JSON body.
+    pub fn param(&self, key: &str) -> Option<String> {
+        self.query.get(key).cloned().or_else(|| match &self.body[key] {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+    }
+
+    pub fn required(&self, key: &str) -> Result<String, Response> {
+        self.param(key).filter(|v| !v.trim().is_empty()).ok_or_else(|| Response::error(400, format!("missing {key}")))
+    }
+}
+
+pub struct Response {
+    status: u16,
+    body: Value,
+}
+
+impl Response {
+    pub fn ok(body: Value) -> Self {
+        Self { status: 200, body }
+    }
+
+    pub fn done() -> Self {
+        Self::ok(json!({ "ok": true }))
+    }
+
+    pub fn error(status: u16, message: impl Into<String>) -> Self {
+        Self { status, body: json!({ "error": message.into() }) }
+    }
+
+    pub fn from_result(r: Result<Value, String>) -> Self {
+        r.map(Self::ok).unwrap_or_else(|e| Self::error(500, e))
+    }
+}
+
+pub fn run() {
+    let port = std::env::var("LUMO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
+    let token = match load_or_create_token() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("lumo serve: token: {e}");
+            std::process::exit(1);
+        }
+    };
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("lumo serve: bind port {port}: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("lumo serve on port {port}");
+    println!("token in {}", token_path().display());
+    for stream in listener.incoming().flatten() {
+        let token = token.clone();
+        std::thread::spawn(move || handle(stream, &token));
+    }
+}
+
+fn token_path() -> PathBuf {
+    projects::config_path().with_file_name("serve.token")
+}
+
+fn load_or_create_token() -> Result<String, String> {
+    let path = token_path();
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return Ok(t);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &token).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+fn handle(stream: TcpStream, token: &str) {
+    let response = match read_request(&stream) {
+        Ok(req) if req.token.as_deref() != Some(token) => Response::error(401, "bad token"),
+        Ok(req) => route(&req).unwrap_or_else(|e| e),
+        Err(e) => Response::error(400, e),
+    };
+    let _ = write_response(stream, &response);
+}
+
+fn read_request(stream: &TcpStream) -> Result<Request, String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().ok_or("empty request")?.to_string();
+    let target = parts.next().ok_or("no path")?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    let mut token = None;
+    let mut length = 0usize;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).map_err(|e| e.to_string())?;
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let Some((name, value)) = header.split_once(':') else { continue };
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.parse().map_err(|_| "bad content-length")?,
+            "authorization" => token = value.strip_prefix("Bearer ").map(str::to_string),
+            _ => {}
+        }
+    }
+    if length > MAX_BODY_BYTES {
+        return Err("body too large".into());
+    }
+    let mut raw = vec![0; length];
+    reader.read_exact(&mut raw).map_err(|e| e.to_string())?;
+    let body = if raw.is_empty() { Value::Null } else { serde_json::from_slice(&raw).map_err(|e| format!("bad json: {e}"))? };
+    Ok(Request { method, path: percent_decode(path), query: parse_query(query), token, body })
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result<()> {
+    let body = response.body.to_string();
+    let reason = match response.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        response.status,
+        body.len()
+    )
+}
+
+fn route(req: &Request) -> Result<Response, Response> {
+    let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    let id = |s: &str| s.parse::<i64>().map_err(|_| Response::error(400, "bad id"));
+    Ok(match (req.method.as_str(), segments.as_slice()) {
+        // Board
+        ("GET", ["api", "channels"]) => board::channels(),
+        ("POST", ["api", "channels"]) => board::create_channel(req)?,
+        ("GET", ["api", "channels", c, "messages"]) => board::messages(id(c)?),
+        ("POST", ["api", "channels", c, "messages"]) => board::send(id(c)?, req)?,
+        ("POST", ["api", "channels", c, "clear"]) => board::clear(id(c)?),
+        ("GET", ["api", "members"]) => board::members(),
+
+        // Code: repos, worktrees, changes, diffs, commits
+        ("GET", ["api", "repos"]) => code::repos(),
+        ("GET", ["api", "worktrees"]) => code::worktrees(req)?,
+        ("GET", ["api", "branches"]) => code::branches(req)?,
+        ("GET", ["api", "changes"]) => code::changes(req)?,
+        ("GET", ["api", "diff"]) => code::file_diff(req)?,
+        ("POST", ["api", "stage"]) => code::stage(req, true)?,
+        ("POST", ["api", "unstage"]) => code::stage(req, false)?,
+        ("POST", ["api", "commit"]) => code::commit(req)?,
+        ("POST", ["api", "pull"]) => code::pull(req)?,
+        ("POST", ["api", "push"]) => code::push(req)?,
+
+        // Local PRs and their conversations
+        ("GET", ["api", "prs"]) => code::prs(req)?,
+        ("POST", ["api", "prs"]) => code::create_pr(req)?,
+        ("GET", ["api", "prs", n, "diff"]) => code::pr_diff(req, id(n)? as u32)?,
+        ("POST", ["api", "prs", n, "merge"]) => code::merge_pr(req, id(n)? as u32)?,
+        ("POST", ["api", "prs", n, "status"]) => code::pr_status(req, id(n)? as u32)?,
+        ("GET", ["api", "talk"]) => code::talk(req)?,
+        ("POST", ["api", "talk"]) => code::send_talk(req)?,
+
+        // GitHub
+        ("GET", ["api", "github"]) => code::github(req)?,
+        ("GET", ["api", "github", "pr", n, "diff"]) => code::github_diff(req, id(n)? as u32)?,
+        ("GET", ["api", "github", kind, n, "comments"]) => code::github_comments(req, kind, id(n)? as u32)?,
+        ("POST", ["api", "github", kind, n, "comments"]) => code::github_comment(req, kind, id(n)? as u32)?,
+
+        // OpenCode sessions
+        ("GET", ["api", "sessions"]) => agents::sessions(),
+        ("POST", ["api", "sessions"]) => agents::create(req)?,
+        ("GET", ["api", "sessions", s, "messages"]) => agents::messages(s),
+        ("POST", ["api", "sessions", s, "prompt"]) => agents::prompt(s, req)?,
+        ("POST", ["api", "sessions", s, "stop"]) => agents::stop(s),
+
+        // Dash, chat, settings
+        ("GET", ["api", "tasks"]) => home::tasks(req),
+        ("POST", ["api", "tasks"]) => home::add_task(req)?,
+        ("POST", ["api", "tasks", t, "archive"]) => home::archive_task(id(t)? as u32),
+        ("POST", ["api", "tasks", t, "restore"]) => home::restore_task(id(t)? as u32),
+        ("GET", ["api", "chat"]) => home::chat(),
+        ("POST", ["api", "chat"]) => home::send_chat(req)?,
+        ("POST", ["api", "chat", "new"]) => home::new_chat(),
+        ("GET", ["api", "skills"]) => home::skills(),
+        ("GET", ["api", "usage"]) => home::usage(),
+        ("GET", ["api", "fuel"]) => home::fuel(req),
+
+        _ => Response::error(404, "not found"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_queries() {
+        let q = parse_query("repo=%2Fhome%2Fme%2Fx&kind=a+b&flag");
+        assert_eq!(q["repo"], "/home/me/x");
+        assert_eq!(q["kind"], "a b");
+        assert_eq!(q["flag"], "");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+}

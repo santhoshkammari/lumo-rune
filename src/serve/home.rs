@@ -1,0 +1,110 @@
+//! Dash tasks, the assistant chat, and the Settings tabs (skills, AI usage, token fuel).
+
+use serde_json::{Value, json};
+
+use super::{Request, Response};
+use crate::space::{CHAT, chat_dir};
+use crate::{convo, work};
+
+pub fn tasks(req: &Request) -> Response {
+    let archive = req.param("archive").is_some_and(|a| a == "1" || a == "true");
+    Response::from_result(work::tasks(archive).map(|list| {
+        json!(list
+            .iter()
+            .map(|t| json!({ "id": t.id, "group": t.group, "title": t.title, "body": t.body, "kind": t.kind, "tags": t.tags, "updated": t.updated }))
+            .collect::<Vec<_>>())
+    }))
+}
+
+pub fn add_task(req: &Request) -> Result<Response, Response> {
+    let title = req.required("title")?;
+    let group = req.param("group").unwrap_or_else(|| "personal".into());
+    let kind = req.param("kind").unwrap_or_else(|| "anytime".into());
+    if !matches!(group.as_str(), "office" | "personal") || !matches!(kind.as_str(), "quick" | "today" | "anytime") {
+        return Err(Response::error(400, "group is office|personal, kind is quick|today|anytime"));
+    }
+    Ok(Response::from_result(work::add_task(&title, &group, &kind).map(|out| json!({ "output": out.trim() }))))
+}
+
+pub fn archive_task(id: u32) -> Response {
+    Response::from_result(work::archive_task(id).map(|_| json!({ "ok": true })))
+}
+
+pub fn restore_task(id: u32) -> Response {
+    Response::from_result(work::restore_task(id).map(|_| json!({ "ok": true })))
+}
+
+fn notes_json(notes: &[convo::Note]) -> Value {
+    json!(notes.iter().map(|n| json!({ "author": n.author, "body": n.body, "at": n.at })).collect::<Vec<_>>())
+}
+
+pub fn chat() -> Response {
+    Response::ok(notes_json(&convo::load(&chat_dir(), CHAT)))
+}
+
+/// Same as the desktop's chat: one OpenCode session in the workspace carries the whole chat.
+pub fn send_chat(req: &Request) -> Result<Response, Response> {
+    let body = req.required("body")?.trim().to_string();
+    let notes = convo::add(&chat_dir(), CHAT, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
+    let me = work::Member {
+        handle: "lumo".into(),
+        kind: "agent".into(),
+        display: "Lumo".into(),
+        directory: work::WORKSPACE.into(),
+        persona: "You are the user's home assistant, running in their workspace folder.".into(),
+        model: String::new(),
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo.") {
+            let _ = convo::add(&chat_dir(), CHAT, &me.handle, &format!("⚠️ my turn failed: {e}"));
+        }
+    });
+    Ok(Response::ok(notes_json(&notes)))
+}
+
+pub fn new_chat() -> Response {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    convo::rename(&chat_dir(), CHAT, &format!("chat-{stamp}"));
+    Response::done()
+}
+
+pub fn skills() -> Response {
+    let list: Vec<Value> = work::skills(())
+        .iter()
+        .map(|s| json!({ "name": s.name, "description": s.description, "workflow": s.workflow }))
+        .collect();
+    Response::ok(json!(list))
+}
+
+pub fn usage() -> Response {
+    Response::from_result(work::usage(()).map(|list| {
+        json!(list
+            .iter()
+            .map(|u| json!({
+                "provider": u.provider,
+                "plan": u.plan,
+                "error": u.error,
+                "windows": u.windows.iter().map(|(name, used, reset)| json!({ "name": name, "used": used, "reset": reset })).collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>())
+    }))
+}
+
+pub fn fuel(req: &Request) -> Response {
+    let hours = req.param("hours").and_then(|h| h.parse().ok()).filter(|h: &i64| (1..=24 * 30).contains(h)).unwrap_or(24);
+    let f = work::fuel(hours);
+    if let Some(e) = f.error {
+        return Response::error(500, e);
+    }
+    Response::ok(json!({
+        "hours": hours,
+        "tokens": f.tokens,
+        "output": f.output,
+        "calls": f.calls,
+        "cost": f.cost,
+        "sessions": f.sessions,
+        "prompts": f.prompts,
+        "models": f.models.iter().map(|(m, t, c)| json!({ "model": m, "tokens": t, "calls": c })).collect::<Vec<_>>(),
+        "perHour": f.hours,
+    }))
+}
