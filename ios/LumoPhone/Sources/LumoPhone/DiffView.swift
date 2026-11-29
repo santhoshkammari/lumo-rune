@@ -78,6 +78,7 @@ struct PatchFilesView: View {
                 Text("\(files.count) files  ·  +\(added)  −\(removed)")
             }
         }
+        .canvas()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -136,6 +137,7 @@ struct FilePatchView: View {
 
     var body: some View {
         DiffText(lines: file.lines)
+            .canvas()
             .navigationTitle(file.name)
             .navigationBarTitleDisplayMode(.inline)
     }

@@ -52,6 +52,7 @@ struct HomeView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .canvas()
             .navigationTitle("Lumo")
             .navigationDestination(for: Channel.self) { ChannelView(channel: $0) }
             .toolbar {
@@ -128,9 +129,8 @@ struct ChannelRow: View {
             if channel.unread > 0 {
                 Text("\(channel.unread)")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(accent, in: Capsule())
+                    .glassEffect(.regular, in: .capsule)
             }
         }
     }
@@ -159,6 +159,7 @@ struct ChannelView: View {
                     .padding(.horizontal).padding(.top, 8)
             }
         }
+        .canvas()
         .navigationTitle(channel.dm ? channel.title : "#\(channel.name)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

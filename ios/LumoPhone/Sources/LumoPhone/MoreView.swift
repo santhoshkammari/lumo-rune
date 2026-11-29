@@ -33,6 +33,7 @@ struct MoreView: View {
                     }
                 }
             }
+            .canvas()
             .navigationTitle("More")
         }
     }
@@ -82,6 +83,7 @@ struct ConnectionsView: View {
                 Button("Add Connection", systemImage: "plus.circle.fill") { adding = true }
             }
         }
+        .canvas()
         .navigationTitle("Connections")
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
@@ -114,6 +116,7 @@ struct ChatView: View {
             send: { text in let _: [Note] = try await lumo.post("/api/chat", ["body": text]) }
         )
         .id(generation)
+        .canvas()
         .navigationTitle("Lumo")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -144,6 +147,7 @@ struct MembersView: View {
                 Text("Tag @handle in any channel or DM it. Each agent keeps its own session per channel.")
             }
         }
+        .canvas()
         .navigationTitle("Agents")
         .toolbar {
             Button("New agent", systemImage: "plus") { adding = true }
@@ -252,6 +256,7 @@ struct AgentEditor: View {
                 }
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
             }
+            .canvas()
             .navigationTitle(member == nil ? "New Agent" : member!.display)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -326,6 +331,7 @@ struct ModelPicker: View {
         }
         .overlay { if catalog == nil { ProgressView() } }
         .searchable(text: $query, prompt: "Search models")
+        .canvas()
         .navigationTitle("Model")
     }
 }
@@ -360,6 +366,7 @@ struct SkillsView: View {
             }
             .searchable(text: $query)
         }
+        .canvas()
         .navigationTitle("Skills")
     }
 }
@@ -401,6 +408,7 @@ struct UsageView: View {
                 }
             }
         }
+        .canvas()
         .navigationTitle("AI usage")
     }
 }
@@ -416,6 +424,7 @@ struct FuelView: View {
         } content: { (f: Fuel, _) in
             FuelBody(f: f, hours: $hours)
         }
+        .canvas()
         .navigationTitle("Fuel")
     }
 }

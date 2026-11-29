@@ -72,6 +72,9 @@ struct DashView: View {
             }
         }
         .animation(.snappy, value: shown.map(\.id))
+        .scrollDismissesKeyboard(.immediately)
+        .simultaneousGesture(TapGesture().onEnded { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) })
+        .canvas()
         .navigationTitle(archive ? "Archive" : "Dash")
         .navigationSubtitle(archive ? "" : "\(tasks.count) open")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search tasks")
@@ -163,9 +166,9 @@ struct FilterPill: View {
                 Text(title).font(.subheadline.weight(.medium))
                 if let count, count > 0 { Text("\(count)").font(.caption.weight(.semibold)).opacity(0.7) }
             }
-            .foregroundStyle(on ? Color.white : Color.primary)
+            .foregroundStyle(on ? Color.primary : Color.secondary)
             .padding(.horizontal, 13).padding(.vertical, 7)
-            .background(on ? AnyShapeStyle(accent) : AnyShapeStyle(Theme.card), in: .capsule)
+            .glassEffect(on ? .regular.tint(.primary.opacity(0.18)).interactive() : .regular.interactive(), in: .capsule)
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: on)
@@ -202,6 +205,8 @@ struct QuickCapture: View {
                     Button { idea.toggle() } label: { option("Idea", idea ? "lightbulb.fill" : "lightbulb", idea) }
                         .buttonStyle(.plain)
                     Spacer()
+                    Button { focused = false } label: { option("Close", "keyboard.chevron.compact.down", false) }
+                        .buttonStyle(.plain)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -235,7 +240,10 @@ struct QuickCapture: View {
     }
 
     private func submit(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else {
+            focused = false
+            return
+        }
         title = ""
         let (g, k, i) = (group, kind, idea)
         Task { await add(text, g, k, i) }

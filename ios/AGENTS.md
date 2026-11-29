@@ -81,6 +81,6 @@ This is a personal sideloaded app, not an App Store build.
 ## Design
 
 - Liquid Glass for floating controls only (tab bar, composer, filter chips). Content sits on solid grouped cards.
-- Each tab has one soft accent from the logo (`Theme.lavender` Home, `rose` Dash, `mint` PRs, `orchid` Agents, `mauve` More), set with `.accent(_:)` and read via `@Environment(\.accent)`; never hard-code a colour in a view. Green/red only for PR state and diffs. The logo is the living loop from `assets/brand/living_loop.py 5` (`mark.png`, violet→rose→mint on near-black); `LumoMark` draws it in SwiftUI and `Resources/AppIcon.png` is the app icon.
+- No hues in the UI: primary/secondary text on liquid glass (`glassEffect`), slate page background via `.canvas()` (`Theme.canvas`/`card`, never pure black). Green/red only for PR state and diffs. The logo is the living loop from `assets/brand/living_loop.py 5` (`mark.png`): one light lavender loop on near-black; `LumoMark` draws it in SwiftUI and `Resources/AppIcon.png` is the app icon.
 - Channels feel like Slack (rounded-square avatars, grouped messages), PRs like GitHub mobile
   (state icons, branch chips, files changed card, comment cards), agents and chat like Messages (bubbles).
