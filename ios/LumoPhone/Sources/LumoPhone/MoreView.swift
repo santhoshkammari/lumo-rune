@@ -9,24 +9,17 @@ struct MoreView: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        Circle()
-                            .fill(Theme.accent.gradient)
-                            .frame(width: 56, height: 56)
-                            .overlay { Image(systemName: "sparkles").font(.title2.weight(.semibold)).foregroundStyle(.white) }
+                        LumoMark(size: 56)
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Lumo").font(.title3.weight(.bold))
                             HStack(spacing: 6) {
-                                Circle().fill(model.repos.isEmpty ? Color.orange : Theme.open).frame(width: 8, height: 8)
-                                Text(model.repos.isEmpty ? "Not reachable" : "Connected to your laptop")
+                                Circle().fill(model.reachable ? Theme.open : Color.orange).frame(width: 8, height: 8)
+                                Text(model.reachable ? "Connected to \(model.active?.name ?? "laptop")" : "Not reachable")
                             }
                             .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
-                }
-                Section {
-                    NavigationLink { DashView() } label: { TileLabel(title: "Dash", symbol: "checklist", color: .red) }
-                    NavigationLink { ChatView() } label: { TileLabel(title: "Chat with Lumo", symbol: "bubble.left.and.text.bubble.right.fill", color: Theme.accent) }
                 }
                 Section("Workspace") {
                     NavigationLink { MembersView() } label: { TileLabel(title: "Agents", symbol: "person.2.fill", color: .blue) }
@@ -34,12 +27,71 @@ struct MoreView: View {
                     NavigationLink { UsageView() } label: { TileLabel(title: "AI usage", symbol: "gauge.with.needle.fill", color: .green) }
                     NavigationLink { FuelView() } label: { TileLabel(title: "Fuel", symbol: "flame.fill", color: .orange) }
                 }
-                Section("Connection") {
-                    TileLabel(title: "Laptop", symbol: "laptopcomputer", color: .gray, value: model.server.replacingOccurrences(of: "http://", with: ""))
-                    Button("Disconnect", role: .destructive) { model.token = "" }
+                Section("Connections") {
+                    NavigationLink { ConnectionsView() } label: {
+                        TileLabel(title: "Connections", symbol: "laptopcomputer", color: .gray, value: model.active?.name ?? "")
+                    }
                 }
             }
             .navigationTitle("More")
+        }
+    }
+}
+
+/// Saved laptops: tap to switch, swipe to edit or delete.
+struct ConnectionsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var editing: Connection?
+    @State private var adding = false
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(model.connections) { connection in
+                    Button {
+                        model.use(connection)
+                    } label: {
+                        HStack(spacing: 12) {
+                            IconTile(symbol: "laptopcomputer", color: connection.id == model.active?.id ? Theme.accent : .gray)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(connection.name).foregroundStyle(.primary)
+                                Text(connection.host).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if connection.id == model.active?.id {
+                                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions {
+                        Button("Delete", systemImage: "trash", role: .destructive) { remove(connection) }
+                        Button("Edit", systemImage: "pencil") { editing = connection }.tint(.blue)
+                    }
+                    .contextMenu {
+                        Button("Edit", systemImage: "pencil") { editing = connection }
+                        Button("Delete", systemImage: "trash", role: .destructive) { remove(connection) }
+                    }
+                }
+            } footer: {
+                Text("Each connection is a laptop running `lumo-rune serve`. Tap one to switch.")
+            }
+            Section {
+                Button("Add Connection", systemImage: "plus.circle.fill") { adding = true }
+            }
+        }
+        .navigationTitle("Connections")
+        .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
+        .sheet(item: $editing) { ConnectionEditor(connection: $0) }
+    }
+
+    private func remove(_ connection: Connection) {
+        model.connections.removeAll { $0.id == connection.id }
+        if model.activeID == connection.id, let next = model.connections.first {
+            model.use(next)
+        } else if model.connections.isEmpty {
+            model.activeID = nil
         }
     }
 }

@@ -23,6 +23,11 @@ pub fn create_channel(req: &Request) -> Result<Response, Response> {
     Ok(Response::from_result(work::create_channel(&name).map(|id| json!({ "id": id }))))
 }
 
+pub fn open_dm(req: &Request) -> Result<Response, Response> {
+    let handle = req.required("handle")?;
+    Ok(Response::from_result(work::open_dm(&handle).map(|id| json!({ "id": id }))))
+}
+
 pub fn messages(channel: i64) -> Response {
     let board = work::load_board(Some(channel));
     if let Some(e) = board.error {

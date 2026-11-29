@@ -51,30 +51,51 @@ struct AgentsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                Section {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                        ForEach(SessionKind.allCases, id: \.self) { kind in
-                            SmartTile(kind: kind, count: kind == .idle ? sessions.count : sessions.count { $0.status == kind.rawValue },
-                                      selected: filter == kind) {
-                                withAnimation(.snappy) { filter = kind }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+                        ForEach([[SessionKind.needsInput, .working], [.unread, .idle]], id: \.self) { pair in
+                            GridRow {
+                                ForEach(pair, id: \.self) { kind in
+                                    SmartTile(kind: kind, count: kind == .idle ? sessions.count : sessions.count { $0.status == kind.rawValue },
+                                              selected: filter == kind) {
+                                        withAnimation(.snappy) { filter = kind }
+                                    }
+                                }
                             }
                         }
                     }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                }
-                if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
-                Section(filter == .idle ? "Recent" : filter.label) {
-                    if shown.isEmpty {
-                        Text(filter == .needsInput ? "Nothing is waiting on you." : "No sessions.")
-                            .foregroundStyle(.secondary)
+                    if let error { ErrorPill(text: error) }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(filter == .idle ? "Recent" : filter.label)
+                            .font(.title3.weight(.bold))
+                            .padding(.leading, 4)
+                        VStack(spacing: 0) {
+                            if shown.isEmpty {
+                                Text(filter == .needsInput ? "Nothing is waiting on you." : "No sessions.")
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 28)
+                            }
+                            ForEach(Array(shown.enumerated()), id: \.element.id) { i, s in
+                                NavigationLink(value: s) {
+                                    HStack {
+                                        SessionRow(session: s)
+                                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 14).padding(.vertical, 10)
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                if i < shown.count - 1 { Divider().padding(.leading, 66) }
+                            }
+                        }
+                        .background(Theme.card, in: .rect(cornerRadius: 22, style: .continuous))
                     }
-                    ForEach(shown) { s in
-                        NavigationLink(value: s) { SessionRow(session: s) }
-                    }
                 }
+                .padding(.horizontal)
+                .padding(.bottom, 20)
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Agents")
             .searchable(text: $query, prompt: "Sessions")
             .navigationDestination(for: Session.self) { SessionView(session: $0) }
@@ -119,7 +140,7 @@ struct SmartTile: View {
     var body: some View {
         Button(action: tap) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(alignment: .top) {
                     Circle()
                         .fill(kind.color.gradient)
                         .frame(width: 32, height: 32)
@@ -129,7 +150,9 @@ struct SmartTile: View {
                 }
                 Text(kind.label).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
+            .contentShape(.rect(cornerRadius: 16))
             .background(Theme.card, in: .rect(cornerRadius: 16, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)

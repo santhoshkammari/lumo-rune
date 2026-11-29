@@ -17,15 +17,15 @@ lumo-rune/
     xtool.yml       bundle id, extra Info.plist
     Info.plist      local-network + plain-HTTP permission
     Sources/LumoPhone/
-      LumoPhoneApp.swift  @main, AppModel (server, token, repo), tab bar, connect sheet
+      LumoPhoneApp.swift  @main, AppModel (saved connections, repo, agents), tab bar, connection editor
       API.swift           Lumo client + every JSON model
       Components.swift    theme, avatars, tiles, composer, ConversationView, Loader
-      ChannelsView.swift  Slack-style channels and DMs
+      HomeView.swift      Home: Dash, Lumo chat, channels, a DM per agent
       CodeView.swift      worktree changes, stage, diff, commit, pull/push
       PRsView.swift       local PRs, GitHub PRs and issues, GitHub-mobile-style detail
       DiffView.swift      patch splitting, files list, coloured diff text
       AgentsView.swift    OpenCode sessions with smart tiles, chat-style transcript
-      MoreView.swift      Dash, chat, agents, skills, usage, fuel, connection
+      MoreView.swift      Dash, chat, agents, skills, usage, fuel, connections
 ```
 
 ## Run it
@@ -80,6 +80,6 @@ This is a personal sideloaded app, not an App Store build.
 ## Design
 
 - Liquid Glass for floating controls only (tab bar, composer, filter chips). Content sits on solid grouped cards.
-- Lumo amber (`Theme.accent`) is the brand colour. GitHub green/purple/red are only for PR and issue state.
+- Lumo indigo (`Theme.accent`, from the logo) is the brand colour. The logo is `assets/brand/mark.svg`; `LumoMark` draws it in SwiftUI and `Resources/AppIcon.png` is the app icon. GitHub green/purple/red are only for PR and issue state.
 - Channels feel like Slack (rounded-square avatars, grouped messages), PRs like GitHub mobile
   (state icons, branch chips, files changed card, comment cards), agents and chat like Messages (bubbles).
