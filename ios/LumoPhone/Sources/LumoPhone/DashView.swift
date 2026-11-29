@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Dash: capture a task or an idea from the bar at your thumb, filter with chips, swipe to finish.
 struct DashView: View {
+    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
     @State private var tasks: [DashTask] = []
     @State private var loaded = false
@@ -95,7 +96,7 @@ struct DashView: View {
             Button { Task { await finish(task) } } label: {
                 Image(systemName: done != archive ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
-                    .foregroundStyle(done != archive ? Theme.accent : Color.secondary.opacity(0.5))
+                    .foregroundStyle(done != archive ? accent : Color.secondary.opacity(0.5))
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
@@ -105,7 +106,7 @@ struct DashView: View {
         .opacity(done ? 0.4 : 1)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button(archive ? "Restore" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(task) } }
-                .tint(Theme.accent)
+                .tint(accent)
         }
         .contextMenu {
             Button(archive ? "Restore" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(task) } }
@@ -148,6 +149,7 @@ struct DashView: View {
 
 /// A filter capsule: lavender when on, quiet grey when off.
 struct FilterPill: View {
+    @Environment(\.accent) private var accent
     let title: String
     let symbol: String?
     let count: Int?
@@ -163,7 +165,7 @@ struct FilterPill: View {
             }
             .foregroundStyle(on ? Color.white : Color.primary)
             .padding(.horizontal, 13).padding(.vertical, 7)
-            .background(on ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.card), in: .capsule)
+            .background(on ? AnyShapeStyle(accent) : AnyShapeStyle(Theme.card), in: .capsule)
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: on)
@@ -173,6 +175,7 @@ struct FilterPill: View {
 /// The capture bar at the bottom: type, pick office/personal and when, mark as an idea, return to add.
 /// The keyboard stays up so ideas can go in one after another.
 struct QuickCapture: View {
+    @Environment(\.accent) private var accent
     let add: @MainActor (String, String, String, Bool) async -> Void
     @AppStorage("dashGroup") private var group = "personal"
     @AppStorage("dashKind") private var kind = "anytime"
@@ -226,7 +229,7 @@ struct QuickCapture: View {
     private func option(_ title: String, _ symbol: String, _ on: Bool) -> some View {
         Label(title, systemImage: symbol)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(on ? Theme.accent : .secondary)
+            .foregroundStyle(on ? accent : .secondary)
             .padding(.horizontal, 11).padding(.vertical, 6)
             .glassEffect(.regular, in: .capsule)
     }
@@ -241,6 +244,7 @@ struct QuickCapture: View {
 }
 
 struct TaskRow: View {
+    @Environment(\.accent) private var accent
     let task: DashTask
 
     var body: some View {
@@ -253,7 +257,7 @@ struct TaskRow: View {
                 Image(systemName: task.group == "office" ? "briefcase" : "person")
                 Text(task.group.capitalized)
                 ForEach(task.tagList, id: \.self) { t in
-                    if t == "idea" { Label("Idea", systemImage: "lightbulb").foregroundStyle(Theme.accent) } else { Text("#\(t)") }
+                    if t == "idea" { Label("Idea", systemImage: "lightbulb").foregroundStyle(accent) } else { Text("#\(t)") }
                 }
             }
             .font(.caption)

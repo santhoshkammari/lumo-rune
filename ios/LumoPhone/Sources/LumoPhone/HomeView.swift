@@ -109,6 +109,7 @@ struct HomeView: View {
 }
 
 struct ChannelRow: View {
+    @Environment(\.accent) private var accent
     let channel: Channel
 
     var body: some View {
@@ -129,7 +130,7 @@ struct ChannelRow: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Theme.accent, in: Capsule())
+                    .background(accent, in: Capsule())
             }
         }
     }

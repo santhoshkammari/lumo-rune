@@ -201,6 +201,7 @@ struct PRsView: View {
 }
 
 struct FilterChip: View {
+    @Environment(\.accent) private var accent
     let text: String
     let active: Bool
     var symbol = ""
@@ -212,9 +213,9 @@ struct FilterChip: View {
             Image(systemName: "chevron.down").font(.caption2.weight(.bold))
         }
         .font(.subheadline.weight(.medium))
-        .foregroundStyle(active ? Theme.accent : .primary)
+        .foregroundStyle(active ? accent : .primary)
         .padding(.horizontal, 12).padding(.vertical, 7)
-        .glassEffect(.regular.tint(active ? Theme.accent.opacity(0.18) : .clear).interactive(), in: .capsule)
+        .glassEffect(.regular.tint(active ? accent.opacity(0.18) : .clear).interactive(), in: .capsule)
     }
 }
 

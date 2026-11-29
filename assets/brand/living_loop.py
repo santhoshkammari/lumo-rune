@@ -23,12 +23,16 @@ n=np.sqrt(nx_**2+ny_**2+nz**2); nx_/=n; ny_/=n; nz/=n
 L=np.array([-0.5,-0.6,0.62]); L/=np.linalg.norm(L)
 ndl=np.clip(nx_*L[0]+ny_*L[1]+nz*L[2],0,1)
 spec=ndl**60
-hue=(np.sin(tt+p[3])+1)/2                         # a gentle drift along the loop, one family of hue
-deep=np.array([0.38,0.27,0.80]); mid=np.array([0.66,0.55,1.0]); warm=np.array([0.86,0.62,0.98])
-base=deep*(1-ndl[...,None])+(mid*(1-hue[...,None]*0.5)+warm*hue[...,None]*0.5)*ndl[...,None]
-col=np.clip(base+spec[...,None]*0.85,0,1)
-bg=np.array([0.22,0.22,0.24])*(1-y[...,None])+np.array([0.10,0.10,0.11])*y[...,None]
-g=np.asarray(Image.fromarray((inside*255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(50))).astype(np.float32)[...,None]/255
-bg=bg+np.array([0.6,0.48,1.0])*g*0.4
+# colour drifts around the loop: violet, rose, mint, back to violet
+stops=np.array([[0.60,0.48,1.00],[1.00,0.48,0.76],[0.42,0.92,0.82],[0.60,0.48,1.00]])
+u=((tt+p[3])%(2*np.pi))/(2*np.pi)*3
+i0=np.floor(u).astype(int)%3; fr=(u-np.floor(u))[...,None]
+fr=fr*fr*(3-2*fr)
+hue=stops[i0]*(1-fr)+stops[i0+1]*fr
+base=hue*(0.35+0.65*ndl[...,None])
+col=np.clip(base+spec[...,None]*0.8,0,1)
+bg=np.array([0.035,0.035,0.04])*(1-y[...,None])+np.array([0.0,0.0,0.0])*y[...,None]
+glow=np.stack([np.asarray(Image.fromarray((np.clip(hue[...,c]*inside,0,1)*255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(45))).astype(np.float32)/255 for c in range(3)],-1)
+bg=bg+glow*0.55
 out=bg*(1-inside[...,None])+col*inside[...,None]
 Image.fromarray((np.clip(out,0,1)*255).astype(np.uint8)).save(sys.argv[2] if len(sys.argv) > 2 else f'ring{seed}.png')

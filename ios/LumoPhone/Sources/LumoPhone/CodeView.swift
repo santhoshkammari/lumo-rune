@@ -2,6 +2,7 @@ import SwiftUI
 
 /// A worktree's changes: stage, read the diff, commit, pull and push.
 struct CodeView: View {
+    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
     @State private var trees: [Worktree] = []
     @State private var tree = ""
@@ -90,7 +91,7 @@ struct CodeView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !changes.isEmpty { Chip(text: "\(changes.count) changed", color: Theme.accent) }
+                if !changes.isEmpty { Chip(text: "\(changes.count) changed", color: accent) }
                 Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
             .padding(14)
@@ -178,6 +179,7 @@ struct CodeView: View {
 
 /// A file with a GitHub-style status square: M modified, A added, D deleted, U untracked.
 struct ChangeRow: View {
+    @Environment(\.accent) private var accent
     let change: Change
 
     var body: some View {
@@ -186,8 +188,8 @@ struct ChangeRow: View {
             code.contains("D") ? ("D", Theme.closed)
             : code.contains("?") ? ("U", Theme.open)
             : code.contains("A") ? ("A", Theme.open)
-            : code.contains("R") ? ("R", Theme.accent)
-            : ("M", Theme.accent)
+            : code.contains("R") ? ("R", accent)
+            : ("M", accent)
         HStack(spacing: 12) {
             Text(letter)
                 .font(.caption.monospaced().weight(.heavy))
