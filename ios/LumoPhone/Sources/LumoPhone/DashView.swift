@@ -255,7 +255,8 @@ struct QuickCapture: View {
                 Button { submit(text) } label: {
                     Image(systemName: "arrow.up").font(.body.weight(.bold)).frame(width: 30, height: 30)
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.glass)
+                .foregroundStyle(.primary)
                 .buttonBorderShape(.circle)
                 .disabled(text.isEmpty)
                 .opacity(text.isEmpty ? 0.45 : 1)
