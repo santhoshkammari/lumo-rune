@@ -23,7 +23,7 @@ struct HomeView: View {
             List {
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
                 Section {
-                    NavigationLink { CodeView() } label: { TileLabel(title: "Code", symbol: "chevron.left.forwardslash.chevron.right", value: model.repoName) }
+                    NavigationLink { CodeView() } label: { TileLabel(title: "Code", symbol: "chevron.left.forwardslash.chevron.right", color: Theme.green, value: model.repoName) }
                     NavigationLink { ChatView() } label: {
                         HStack(spacing: 12) {
                             LumoMark(size: 30)
@@ -52,7 +52,6 @@ struct HomeView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .canvas()
             .navigationTitle("Lumo")
             .navigationDestination(for: Channel.self) { ChannelView(channel: $0) }
             .toolbar {
@@ -159,7 +158,6 @@ struct ChannelView: View {
                     .padding(.horizontal).padding(.top, 8)
             }
         }
-        .canvas()
         .navigationTitle(channel.dm ? channel.title : "#\(channel.name)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

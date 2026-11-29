@@ -24,10 +24,10 @@ enum SessionKind: String, CaseIterable {
 
     var color: Color {
         switch self {
-        case .needsInput: .primary
-        case .working: Color(uiColor: .systemGray)
-        case .unread: .secondary
-        case .idle: .gray
+        case .needsInput: Theme.purple
+        case .working: Theme.green
+        case .unread: Theme.yellow
+        case .idle: Theme.slate
         }
     }
 }
@@ -96,7 +96,6 @@ struct AgentsView: View {
                 .padding(.bottom, 20)
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .canvas()
             .navigationTitle("Agents")
             .searchable(text: $query, prompt: "Sessions")
             .navigationDestination(for: Session.self) { SessionView(session: $0) }
@@ -142,9 +141,9 @@ struct SmartTile: View {
         Button(action: tap) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top) {
-                    Image(systemName: kind.symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(.primary)
+                    Image(systemName: kind.symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                         .frame(width: 32, height: 32)
-                        .glassEffect(.regular, in: .circle)
+                        .background(kind.color.gradient, in: .circle)
                     Spacer()
                     Text("\(count)").font(.system(.title, design: .rounded).weight(.bold)).contentTransition(.numericText())
                 }
@@ -225,7 +224,6 @@ struct SessionView: View {
             send: { text in try await lumo.run("/api/sessions/\(session.id)/prompt", ["text": text]) },
             busy: working
         )
-        .canvas()
         .navigationTitle(session.title.isEmpty ? "Session" : session.title)
         .navigationSubtitle("\((session.directory as NSString).lastPathComponent) · \(agent)")
         .navigationBarTitleDisplayMode(.inline)
@@ -269,7 +267,6 @@ struct NewSessionView: View {
                 }
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
             }
-            .canvas()
             .navigationTitle("New session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

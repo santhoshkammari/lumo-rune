@@ -3,14 +3,19 @@ import SwiftUI
 enum Theme {
     /// No hues in the app: text in primary/secondary on liquid glass. Light lavender lives only in the logo.
     static let accent = Color.primary
-    static let lavender = Color(red: 0.80, green: 0.75, blue: 1.0)
+    static let lavender = Color(red: 0.71, green: 0.60, blue: 1.0)
     static let human = "santhosh"
     static let open = Color(red: 0.20, green: 0.66, blue: 0.42)
-    static let merged = Color.secondary
+    static let merged = Color(red: 0.58, green: 0.42, blue: 0.94)
     static let closed = Color(red: 0.86, green: 0.30, blue: 0.30)
-    /// Soft slate instead of pure black in dark mode, so white text is easy on the eyes.
-    static let canvas = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1) : .systemGroupedBackground })
-    static let card = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.17, green: 0.18, blue: 0.21, alpha: 1) : .secondarySystemGroupedBackground })
+    static let card = Color(uiColor: .secondarySystemGroupedBackground)
+    /// Tile colours, GitHub-style: small filled squares, never blue or orange.
+    static let green = Color(red: 0.20, green: 0.66, blue: 0.36)
+    static let purple = Color(red: 0.58, green: 0.42, blue: 0.94)
+    static let teal = Color(red: 0.16, green: 0.62, blue: 0.62)
+    static let yellow = Color(red: 0.90, green: 0.72, blue: 0.20)
+    static let pink = Color(red: 0.88, green: 0.36, blue: 0.56)
+    static let slate = Color(red: 0.42, green: 0.45, blue: 0.50)
 
     static func isHuman(_ name: String) -> Bool { name == human || name == "user" || name == "you" }
 }
@@ -21,9 +26,6 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Slate page background behind lists, forms and chats.
-    func canvas() -> some View { scrollContentBackground(.hidden).background(Theme.canvas.ignoresSafeArea()) }
-
     /// Sets the tab accent for everything inside, including system controls.
     func accent(_ color: Color) -> some View { environment(\.accent, color).tint(color) }
 }
@@ -62,10 +64,10 @@ struct LumoMark: View {
     var size: CGFloat = 60
 
     var body: some View {
-        let colors = LinearGradient(colors: [Color(red: 0.90, green: 0.87, blue: 1.0), Theme.lavender, Color(red: 0.62, green: 0.56, blue: 0.86)], startPoint: .topLeading, endPoint: .bottomTrailing)
+        let colors = LinearGradient(colors: [Color(red: 0.84, green: 0.78, blue: 1.0), Theme.lavender, Color(red: 0.52, green: 0.42, blue: 0.86)], startPoint: .topLeading, endPoint: .bottomTrailing)
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.07), .black], startPoint: .top, endPoint: .bottom))
+                .fill(LinearGradient(colors: [Color(white: 0.13), Color(white: 0.085)], startPoint: .top, endPoint: .bottom))
             LoopShape()
                 .fill(colors, style: FillStyle(eoFill: true))
                 .blur(radius: size * 0.07)
@@ -95,22 +97,22 @@ struct Avatar: View {
             .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
             .foregroundStyle(agent ? .primary : .secondary)
             .frame(width: size, height: size)
-            .glassEffect(.regular, in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
+            .background(Color(uiColor: agent ? .systemGray4 : .systemGray5), in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
     }
 }
 
-/// A Settings-style rounded-square symbol tile on glass.
+/// A GitHub-style rounded-square symbol tile: white glyph on a filled colour.
 struct IconTile: View {
-    @Environment(\.accent) private var accent
     let symbol: String
+    var color: Color = Theme.slate
     var size: CGFloat = 30
 
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: size * 0.48, weight: .semibold))
-            .foregroundStyle(.primary)
+            .foregroundStyle(.white)
             .frame(width: size, height: size)
-            .glassEffect(.regular, in: .rect(cornerRadius: size * 0.26, style: .continuous))
+            .background(color.gradient, in: .rect(cornerRadius: size * 0.26, style: .continuous))
     }
 }
 
@@ -118,11 +120,12 @@ struct IconTile: View {
 struct TileLabel: View {
     let title: String
     let symbol: String
+    var color: Color = Theme.slate
     var value = ""
 
     var body: some View {
         HStack(spacing: 12) {
-            IconTile(symbol: symbol)
+            IconTile(symbol: symbol, color: color)
             Text(title)
             Spacer()
             if !value.isEmpty { Text(value).foregroundStyle(.secondary) }
@@ -506,6 +509,7 @@ struct Composer: View {
     let placeholder: String
     var symbol = "arrow.up"
     var mentions: [String] = []
+    var back: (() -> Void)?
     let send: (String) -> Void
     @State private var draft = ""
 
@@ -543,6 +547,13 @@ struct Composer: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             HStack(alignment: .bottom, spacing: 10) {
+                if let back {
+                    Button(action: back) {
+                        Image(systemName: "chevron.left").font(.body.weight(.semibold)).frame(width: 30, height: 30)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                }
                 TextField(placeholder, text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .padding(.horizontal, 16).padding(.vertical, 12)
@@ -573,6 +584,7 @@ struct ConversationView<Header: View>: View {
     let send: @MainActor (String) async throws -> Void
     var busy = false
     @ViewBuilder var header: () -> Header
+    @Environment(\.dismiss) private var dismiss
     @State private var lines: [ChatLine] = []
     @State private var loaded = false
     @State private var error: String?
@@ -607,12 +619,12 @@ struct ConversationView<Header: View>: View {
             }
         }
         .defaultScrollAnchor(.bottom)
-        .canvas()
         .scrollDismissesKeyboard(.interactively)
+        .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {
                 if let error { ErrorPill(text: error) }
-                Composer(placeholder: placeholder, mentions: mentions) { text in
+                Composer(placeholder: placeholder, mentions: mentions, back: { dismiss() }) { text in
                     Task {
                         do {
                             try await send(text)

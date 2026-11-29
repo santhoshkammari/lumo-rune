@@ -32,6 +32,9 @@ final class AppModel {
     var repos: [Repo] = []
     var agents: [Member] = []
     var reachable = false
+    /// Dash capture bar open (keyboard up); `captureIdea` starts it as an idea.
+    var capturing = false
+    var captureIdea = false
 
     init() {
         let d = UserDefaults.standard
@@ -91,6 +94,7 @@ struct RootView: View {
             Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory(isEnabled: tab == "dash" && !model.capturing) { DashAccessory() }
         .scrollDismissesKeyboard(.interactively)
         .id(model.activeID)
         .task(id: model.activeID) { await model.refresh() }
@@ -136,7 +140,6 @@ struct ConnectionEditor: View {
                     Text("Run `lumo-rune serve` on the laptop. The token is in ~/.config/lumo/serve.token.")
                 }
             }
-            .canvas()
             .navigationTitle(first ? "" : connection == nil ? "New Connection" : "Edit Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

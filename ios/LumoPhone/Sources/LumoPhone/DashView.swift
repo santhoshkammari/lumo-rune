@@ -74,7 +74,6 @@ struct DashView: View {
         .animation(.snappy, value: shown.map(\.id))
         .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(TapGesture().onEnded { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) })
-        .canvas()
         .navigationTitle(archive ? "Archive" : "Dash")
         .navigationSubtitle(archive ? "" : "\(tasks.count) open")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search tasks")
@@ -87,8 +86,10 @@ struct DashView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if !archive { QuickCapture { title, group, kind, idea in await add(title, group, kind, idea) } }
+            if model.capturing && !archive { QuickCapture { title, group, kind, idea in await add(title, group, kind, idea) } }
         }
+        .toolbar(model.capturing ? .hidden : .visible, for: .tabBar)
+        .animation(.snappy, value: model.capturing)
         .refreshable { await load() }
         .task { await load() }
     }
@@ -168,7 +169,8 @@ struct FilterPill: View {
             }
             .foregroundStyle(on ? Color.primary : Color.secondary)
             .padding(.horizontal, 13).padding(.vertical, 7)
-            .glassEffect(on ? .regular.tint(.primary.opacity(0.18)).interactive() : .regular.interactive(), in: .capsule)
+            .background(Color(uiColor: on ? .systemGray3 : .tertiarySystemFill), in: .capsule)
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(on ? 0.25 : 0.06)))
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: on)
@@ -177,8 +179,40 @@ struct FilterPill: View {
 
 /// The capture bar at the bottom: type, pick office/personal and when, mark as an idea, return to add.
 /// The keyboard stays up so ideas can go in one after another.
+/// Sits in the tab bar's accessory slot, so it shares one line with the collapsed tab button.
+struct DashAccessory: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button { open(idea: false) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "plus").fontWeight(.semibold)
+                    Text("New task").foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.leading, 16)
+                .frame(maxHeight: .infinity)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            Button { open(idea: true) } label: {
+                Image(systemName: "lightbulb").fontWeight(.semibold).frame(width: 44, height: 36).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 6)
+        }
+    }
+
+    private func open(idea: Bool) {
+        model.captureIdea = idea
+        model.capturing = true
+    }
+}
+
 struct QuickCapture: View {
     @Environment(\.accent) private var accent
+    @Environment(AppModel.self) private var model
     let add: @MainActor (String, String, String, Bool) async -> Void
     @AppStorage("dashGroup") private var group = "personal"
     @AppStorage("dashKind") private var kind = "anytime"
@@ -229,6 +263,11 @@ struct QuickCapture: View {
         }
         .animation(.snappy(duration: 0.2), value: focused)
         .padding(.horizontal).padding(.bottom, 8)
+        .onAppear {
+            idea = model.captureIdea
+            focused = true
+        }
+        .onChange(of: focused) { if !focused { model.capturing = false } }
     }
 
     private func option(_ title: String, _ symbol: String, _ on: Bool) -> some View {

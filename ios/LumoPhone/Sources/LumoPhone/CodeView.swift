@@ -41,7 +41,6 @@ struct CodeView: View {
                     }
                 }
             }
-            .canvas()
             .navigationTitle("Code")
             .navigationSubtitle(model.repoName)
             .navigationDestination(for: Change.self) { ChangeDiffView(change: $0, tree: tree) }
@@ -220,7 +219,6 @@ struct ChangeDiffView: View {
         } content: { patch, _ in
             DiffText(lines: patch.components(separatedBy: "\n"))
         }
-        .canvas()
         .navigationTitle((change.path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
     }
