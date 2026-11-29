@@ -24,11 +24,11 @@ L=np.array([-0.5,-0.6,0.62]); L/=np.linalg.norm(L)
 ndl=np.clip(nx_*L[0]+ny_*L[1]+nz*L[2],0,1)
 spec=ndl**60
 # one light lavender, as before
-hue=np.broadcast_to(np.array([0.71,0.60,1.0]),tt.shape+(3,))
+hue=np.broadcast_to(np.array([0.62,0.49,0.98]),tt.shape+(3,))
 base=hue*(0.35+0.65*ndl[...,None])
-col=np.clip(base+spec[...,None]*0.8,0,1)
+col=np.clip(base+spec[...,None]*0.12*hue,0,1)
 bg=np.array([0.13,0.13,0.145])*(1-y[...,None])+np.array([0.085,0.085,0.095])*y[...,None]
 glow=np.stack([np.asarray(Image.fromarray((np.clip(hue[...,c]*inside,0,1)*255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(45))).astype(np.float32)/255 for c in range(3)],-1)
-bg=bg+glow*0.55
+bg=bg+glow*np.array([0.30,0.22,0.55])
 out=bg*(1-inside[...,None])+col*inside[...,None]
 Image.fromarray((np.clip(out,0,1)*255).astype(np.uint8)).save(sys.argv[2] if len(sys.argv) > 2 else f'ring{seed}.png')
