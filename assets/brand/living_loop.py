@@ -23,12 +23,8 @@ n=np.sqrt(nx_**2+ny_**2+nz**2); nx_/=n; ny_/=n; nz/=n
 L=np.array([-0.5,-0.6,0.62]); L/=np.linalg.norm(L)
 ndl=np.clip(nx_*L[0]+ny_*L[1]+nz*L[2],0,1)
 spec=ndl**60
-# colour drifts around the loop: violet, rose, mint, back to violet
-stops=np.array([[0.60,0.48,1.00],[1.00,0.48,0.76],[0.42,0.92,0.82],[0.60,0.48,1.00]])
-u=((tt+p[3])%(2*np.pi))/(2*np.pi)*3
-i0=np.floor(u).astype(int)%3; fr=(u-np.floor(u))[...,None]
-fr=fr*fr*(3-2*fr)
-hue=stops[i0]*(1-fr)+stops[i0+1]*fr
+# one light lavender, as before
+hue=np.broadcast_to(np.array([0.80,0.75,1.0]),tt.shape+(3,))
 base=hue*(0.35+0.65*ndl[...,None])
 col=np.clip(base+spec[...,None]*0.8,0,1)
 bg=np.array([0.035,0.035,0.04])*(1-y[...,None])+np.array([0.0,0.0,0.0])*y[...,None]

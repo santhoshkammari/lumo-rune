@@ -8,7 +8,7 @@ struct LumoPhoneApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
-                .tint(Theme.accent)
+                .tint(.primary)
         }
     }
 }
@@ -79,21 +79,19 @@ final class AppModel {
 }
 
 struct RootView: View {
-    static let colors = ["home": Theme.lavender, "dash": Theme.rose, "prs": Theme.mint, "agents": Theme.orchid, "more": Theme.mauve]
     @Environment(AppModel.self) private var model
     @State private var tab = "home"
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("Home", systemImage: "house", value: "home") { HomeView().accent(Theme.lavender) }
-            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() }.accent(Theme.rose) }
-            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView().accent(Theme.mint) }
-            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView().accent(Theme.orchid) }
-            Tab("More", systemImage: "ellipsis", value: "more") { MoreView().accent(Theme.mauve) }
+            Tab("Home", systemImage: "house", value: "home") { HomeView() }
+            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() } }
+            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
+            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView() }
+            Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
         }
-        .tint(Self.colors[tab] ?? Theme.lavender)
-        .animation(.easeInOut(duration: 0.25), value: tab)
         .tabBarMinimizeBehavior(.onScrollDown)
+        .scrollDismissesKeyboard(.interactively)
         .id(model.activeID)
         .task(id: model.activeID) { await model.refresh() }
         .sheet(isPresented: .constant(!model.connected)) {
@@ -138,6 +136,7 @@ struct ConnectionEditor: View {
                     Text("Run `lumo-rune serve` on the laptop. The token is in ~/.config/lumo/serve.token.")
                 }
             }
+            .canvas()
             .navigationTitle(first ? "" : connection == nil ? "New Connection" : "Edit Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

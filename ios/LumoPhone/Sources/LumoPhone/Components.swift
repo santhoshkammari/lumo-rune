@@ -1,37 +1,29 @@
 import SwiftUI
 
 enum Theme {
-    /// The loop's colours. Each tab takes one as its accent so the app stays calm but not flat.
-    static let lavender = Color(red: 0.56, green: 0.47, blue: 0.93)
-    static let rose = Color(red: 0.91, green: 0.42, blue: 0.62)
-    static let mint = Color(red: 0.22, green: 0.70, blue: 0.62)
-    static let orchid = Color(red: 0.76, green: 0.42, blue: 0.86)
-    static let mauve = Color(red: 0.60, green: 0.50, blue: 0.72)
-    static let accent = lavender
-    static let loop: [Color] = [Color(red: 0.62, green: 0.50, blue: 1.0), Color(red: 1.0, green: 0.50, blue: 0.77),
-                                Color(red: 0.44, green: 0.92, blue: 0.82), Color(red: 0.62, green: 0.50, blue: 1.0)]
+    /// No hues in the app: text in primary/secondary on liquid glass. Light lavender lives only in the logo.
+    static let accent = Color.primary
+    static let lavender = Color(red: 0.80, green: 0.75, blue: 1.0)
     static let human = "santhosh"
     static let open = Color(red: 0.20, green: 0.66, blue: 0.42)
-    static let merged = Color(red: 0.56, green: 0.47, blue: 0.93)
+    static let merged = Color.secondary
     static let closed = Color(red: 0.86, green: 0.30, blue: 0.30)
-    static let card = Color(uiColor: .secondarySystemGroupedBackground)
-
-    /// A stable colour per author, from the loop palette; people read in the primary colour.
-    static func color(for name: String) -> Color {
-        if isHuman(name) { return .primary }
-        let palette = [lavender, rose, mint, orchid, mauve]
-        return palette[name.unicodeScalars.reduce(0) { $0 + Int($1.value) } % palette.count]
-    }
+    /// Soft slate instead of pure black in dark mode, so white text is easy on the eyes.
+    static let canvas = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1) : .systemGroupedBackground })
+    static let card = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.17, green: 0.18, blue: 0.21, alpha: 1) : .secondarySystemGroupedBackground })
 
     static func isHuman(_ name: String) -> Bool { name == human || name == "user" || name == "you" }
 }
 
 extension EnvironmentValues {
     /// The current tab's accent.
-    @Entry var accent: Color = Theme.lavender
+    @Entry var accent: Color = Theme.accent
 }
 
 extension View {
+    /// Slate page background behind lists, forms and chats.
+    func canvas() -> some View { scrollContentBackground(.hidden).background(Theme.canvas.ignoresSafeArea()) }
+
     /// Sets the tab accent for everything inside, including system controls.
     func accent(_ color: Color) -> some View { environment(\.accent, color).tint(color) }
 }
@@ -70,7 +62,7 @@ struct LumoMark: View {
     var size: CGFloat = 60
 
     var body: some View {
-        let colors = AngularGradient(colors: Theme.loop, center: .center, angle: .degrees(-70))
+        let colors = LinearGradient(colors: [Color(red: 0.90, green: 0.87, blue: 1.0), Theme.lavender, Color(red: 0.62, green: 0.56, blue: 0.86)], startPoint: .topLeading, endPoint: .bottomTrailing)
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
                 .fill(LinearGradient(colors: [Color(white: 0.07), .black], startPoint: .top, endPoint: .bottom))
@@ -99,32 +91,26 @@ struct Avatar: View {
 
     var body: some View {
         let agent = !Theme.isHuman(name) && !circle
-        RoundedRectangle(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous)
-            .fill(agent ? accent.opacity(0.14) : Color(uiColor: .systemGray5))
+        Text(String(name.prefix(1)).uppercased())
+            .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+            .foregroundStyle(agent ? .primary : .secondary)
             .frame(width: size, height: size)
-            .overlay {
-                Text(String(name.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                    .foregroundStyle(agent ? accent : .secondary)
-            }
+            .glassEffect(.regular, in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
     }
 }
 
-/// A Settings-style rounded-square symbol tile, in the one accent.
+/// A Settings-style rounded-square symbol tile on glass.
 struct IconTile: View {
     @Environment(\.accent) private var accent
     let symbol: String
     var size: CGFloat = 30
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-            .fill(accent.opacity(0.14))
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(.primary)
             .frame(width: size, height: size)
-            .overlay {
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.48, weight: .semibold))
-                    .foregroundStyle(accent)
-            }
+            .glassEffect(.regular, in: .rect(cornerRadius: size * 0.26, style: .continuous))
     }
 }
 
@@ -398,7 +384,7 @@ struct AuthorLine: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(name).font(.subheadline.weight(.bold)).foregroundStyle(Theme.color(for: name))
+            Text(name).font(.subheadline.weight(.bold)).foregroundStyle(.primary)
             Text(time).font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -430,7 +416,7 @@ struct BubbleRow: View {
         let human = Theme.isHuman(line.author)
         VStack(alignment: .leading, spacing: 8) {
             if !compact && !human {
-                Text(line.author).font(.caption.weight(.bold)).foregroundStyle(Theme.color(for: line.author))
+                Text(line.author).font(.caption.weight(.bold)).foregroundStyle(.secondary)
             }
             if !line.tools.isEmpty { ToolSummary(tools: line.tools) }
             if !line.body.isEmpty {
@@ -439,7 +425,7 @@ struct BubbleRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(human ? 12 : 0)
-        .background(human ? accent.opacity(0.13) : .clear, in: .rect(cornerRadius: 16, style: .continuous))
+        .glassEffect(human ? .regular : .identity, in: .rect(cornerRadius: 16, style: .continuous))
         .padding(.horizontal)
         .padding(.top, compact ? 6 : 14)
     }
@@ -621,6 +607,7 @@ struct ConversationView<Header: View>: View {
             }
         }
         .defaultScrollAnchor(.bottom)
+        .canvas()
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {

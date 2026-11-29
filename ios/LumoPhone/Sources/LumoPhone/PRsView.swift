@@ -71,9 +71,9 @@ struct StateBadge: View {
         let icon = StateIcon(state: state, isPR: isPR)
         Label(state.capitalized, systemImage: icon.symbol)
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(.primary)
             .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(icon.color.gradient, in: .capsule)
+            .glassEffect(.regular, in: .capsule)
     }
 }
 
@@ -130,6 +130,7 @@ struct PRsView: View {
                                            description: Text(state == "open" ? "Nothing open in \(model.repoName)." : model.repoName))
                 }
             }
+            .canvas()
             .navigationTitle(source == "issues" ? "Issues" : "Pull Requests")
             .navigationSubtitle(model.repoName)
             .safeAreaInset(edge: .top, spacing: 0) { filters }
@@ -290,6 +291,7 @@ struct PRDetailView: View {
         ) {
             header
         }
+        .canvas()
         .navigationTitle("#\(info.number)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -433,6 +435,7 @@ struct NewPRView: View {
                 }
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
             }
+            .canvas()
             .navigationTitle("New pull request")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
