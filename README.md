@@ -6,6 +6,9 @@ A local GitHub on [Rune](https://github.com/anomalyco/rune): git worktrees, bran
 cargo run -- /path/to/repo           # open the window
 cargo run -- /path/to/repo --snap out.png   # render headless to a PNG
 cargo test
+cargo run -- serve                  # API for the iPhone app (port 7744)
 ```
+
+The iPhone companion lives in `ios/`; see `ios/AGENTS.md` to build, install and release it.
 
 Ported from the ideas in Lumo (a fork of theBGuy/GitDesktop). Next: diff view, commit/stage, AI review.

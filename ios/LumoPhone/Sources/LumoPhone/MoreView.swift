@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 struct MoreView: View {
@@ -7,17 +8,34 @@ struct MoreView: View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { DashView() } label: { Label("Dash", systemImage: "checklist") }
-                    NavigationLink { ChatView() } label: { Label("Chat with Lumo", systemImage: "bubble.left.and.text.bubble.right") }
+                    HStack(spacing: 14) {
+                        Circle()
+                            .fill(Theme.accent.gradient)
+                            .frame(width: 56, height: 56)
+                            .overlay { Image(systemName: "sparkles").font(.title2.weight(.semibold)).foregroundStyle(.white) }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Lumo").font(.title3.weight(.bold))
+                            HStack(spacing: 6) {
+                                Circle().fill(model.repos.isEmpty ? Color.orange : Theme.open).frame(width: 8, height: 8)
+                                Text(model.repos.isEmpty ? "Not reachable" : "Connected to your laptop")
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
-                Section("Settings") {
-                    NavigationLink { MembersView() } label: { Label("Agents", systemImage: "person.2") }
-                    NavigationLink { SkillsView() } label: { Label("Skills", systemImage: "book.closed") }
-                    NavigationLink { UsageView() } label: { Label("AI usage", systemImage: "gauge.with.dots.needle.67percent") }
-                    NavigationLink { FuelView() } label: { Label("Fuel", systemImage: "flame") }
+                Section {
+                    NavigationLink { DashView() } label: { TileLabel(title: "Dash", symbol: "checklist", color: .red) }
+                    NavigationLink { ChatView() } label: { TileLabel(title: "Chat with Lumo", symbol: "bubble.left.and.text.bubble.right.fill", color: Theme.accent) }
+                }
+                Section("Workspace") {
+                    NavigationLink { MembersView() } label: { TileLabel(title: "Agents", symbol: "person.2.fill", color: .blue) }
+                    NavigationLink { SkillsView() } label: { TileLabel(title: "Skills", symbol: "book.closed.fill", color: .purple) }
+                    NavigationLink { UsageView() } label: { TileLabel(title: "AI usage", symbol: "gauge.with.needle.fill", color: .green) }
+                    NavigationLink { FuelView() } label: { TileLabel(title: "Fuel", symbol: "flame.fill", color: .orange) }
                 }
                 Section("Connection") {
-                    LabeledContent("Laptop", value: model.server)
+                    TileLabel(title: "Laptop", symbol: "laptopcomputer", color: .gray, value: model.server.replacingOccurrences(of: "http://", with: ""))
                     Button("Disconnect", role: .destructive) { model.token = "" }
                 }
             }
@@ -26,51 +44,90 @@ struct MoreView: View {
     }
 }
 
+/// Dash, Reminders-style: tap the circle to finish a task.
 struct DashView: View {
     @Environment(AppModel.self) private var model
     @State private var archive = false
     @State private var adding = false
     @State private var reload = 0
+    @State private var group = "all"
+    @State private var finishing: Set<Int> = []
+
+    private let kinds: [(String, String, Color)] = [("today", "Today", .blue), ("quick", "Quick", .orange), ("anytime", "Anytime", .gray)]
 
     var body: some View {
         Loader(key: "\(archive)-\(reload)") {
             let list: [DashTask] = try await model.lumo.get("/api/tasks", ["archive": archive ? "1" : "0"])
             return list
-        } content: { tasks, refresh in
+        } content: { all, refresh in
+            let tasks = all.filter { group == "all" || $0.group == group }
             List {
-                ForEach(["today", "quick", "anytime"], id: \.self) { kind in
-                    let group = tasks.filter { $0.kind == kind }
-                    if !group.isEmpty {
-                        Section(kind.capitalized) {
-                            ForEach(group) { task in
-                                TaskRow(task: task)
-                                    .swipeActions {
-                                        Button(archive ? "Restore" : "Done") {
-                                            Task {
-                                                try? await model.lumo.run("/api/tasks/\(task.id)/\(archive ? "restore" : "archive")")
-                                                await refresh()
-                                            }
-                                        }
-                                        .tint(archive ? .blue : .green)
-                                    }
-                            }
+                Section {
+                    Picker("Group", selection: $group) {
+                        Text("All").tag("all"); Text("Office").tag("office"); Text("Personal").tag("personal")
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+                ForEach(kinds, id: \.0) { kind, title, color in
+                    let list = tasks.filter { $0.kind == kind }
+                    if !list.isEmpty {
+                        Section {
+                            ForEach(list) { task in row(task, color: color, refresh: refresh) }
+                        } header: {
+                            Text(title).font(.title3.weight(.bold)).foregroundStyle(color).textCase(nil)
                         }
                     }
                 }
-                let other = tasks.filter { !["today", "quick", "anytime"].contains($0.kind) }
+                let other = tasks.filter { task in !kinds.contains { $0.0 == task.kind } }
                 if !other.isEmpty {
-                    Section("Other") { ForEach(other) { TaskRow(task: $0) } }
+                    Section("Other") { ForEach(other) { row($0, color: .gray, refresh: refresh) } }
+                }
+                if tasks.isEmpty {
+                    ContentUnavailableView(archive ? "Archive is empty" : "All done", systemImage: archive ? "archivebox" : "checkmark.circle")
+                        .listRowBackground(Color.clear)
                 }
             }
         }
         .navigationTitle(archive ? "Archive" : "Dash")
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button(archive ? "Tasks" : "Archive", systemImage: archive ? "tray" : "archivebox") { archive.toggle() }
-                Button("Add", systemImage: "plus") { adding = true }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(archive ? "Tasks" : "Archive", systemImage: archive ? "checklist" : "archivebox") { archive.toggle() }
+            }
+            if !archive {
+                ToolbarItem(placement: .bottomBar) {
+                    Button { adding = true } label: {
+                        Label("New Task", systemImage: "plus.circle.fill").labelStyle(.titleAndIcon).font(.body.weight(.semibold))
+                    }
+                }
+                ToolbarSpacer(.flexible, placement: .bottomBar)
             }
         }
         .sheet(isPresented: $adding) { AddTaskView { reload += 1 } }
+    }
+
+    private func row(_ task: DashTask, color: Color, refresh: @escaping @MainActor () async -> Void) -> some View {
+        let done = finishing.contains(task.id) != archive
+        return HStack(alignment: .top, spacing: 12) {
+            Button {
+                Task {
+                    withAnimation(.snappy) { _ = finishing.insert(task.id) }
+                    try? await model.lumo.run("/api/tasks/\(task.id)/\(archive ? "restore" : "archive")")
+                    try? await Task.sleep(for: .milliseconds(350))
+                    await refresh()
+                    finishing.remove(task.id)
+                }
+            } label: {
+                Image(systemName: done ? "largecircle.fill.circle" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(done ? color : Color.secondary.opacity(0.6))
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.plain)
+            .sensoryFeedback(.success, trigger: finishing.contains(task.id))
+            TaskRow(task: task)
+        }
     }
 }
 
@@ -78,15 +135,18 @@ struct TaskRow: View {
     let task: DashTask
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(task.title).font(.callout)
+        VStack(alignment: .leading, spacing: 5) {
+            Text(task.title).font(.body)
+            if !task.body.isEmpty {
+                Text(task.body).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
             HStack(spacing: 6) {
-                StatusChip(text: task.group)
+                Chip(text: task.group, color: task.group == "office" ? .blue : .pink)
                 ForEach(task.tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }, id: \.self) {
-                    Text($0).font(.caption2).foregroundStyle(.secondary)
+                    Chip(text: "#\($0)")
                 }
                 Spacer()
-                Text("#\(task.id)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                Text("\(task.id)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
             }
         }
     }
@@ -100,26 +160,28 @@ struct AddTaskView: View {
     @State private var group = "office"
     @State private var kind = "anytime"
     @State private var error: String?
+    @FocusState private var focused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("What needs doing", text: $title, axis: .vertical)
-                Picker("Group", selection: $group) { Text("Office").tag("office"); Text("Personal").tag("personal") }
-                    .pickerStyle(.segmented)
-                Picker("Type", selection: $kind) { Text("Quick").tag("quick"); Text("Today").tag("today"); Text("Anytime").tag("anytime") }
-                    .pickerStyle(.segmented)
-                if let error { ErrorPill(text: error) }
+                TextField("Title", text: $title, axis: .vertical).focused($focused)
+                Section {
+                    Picker("Group", selection: $group) { Text("Office").tag("office"); Text("Personal").tag("personal") }
+                    Picker("When", selection: $kind) { Text("Quick").tag("quick"); Text("Today").tag("today"); Text("Anytime").tag("anytime") }
+                }
+                if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
             }
-            .navigationTitle("New task")
+            .navigationTitle("New Task")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") { Task { await add() } }
-                        .buttonStyle(.glassProminent)
+                    Button("Add", systemImage: "checkmark") { Task { await add() } }
                         .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
+            .onAppear { focused = true }
         }
         .presentationDetents([.medium])
     }
@@ -141,8 +203,10 @@ struct ChatView: View {
 
     var body: some View {
         let lumo = model.lumo
+        let generation = generation
         ConversationView(
             placeholder: "Ask Lumo anything",
+            style: .bubbles,
             load: {
                 let notes: [Note] = try await lumo.get("/api/chat")
                 return notes.enumerated().map { ChatLine(id: "\(generation)-\($0.offset)", author: $0.element.author, body: $0.element.body, at: $0.element.at ?? 0) }
@@ -150,13 +214,13 @@ struct ChatView: View {
             send: { text in let _: [Note] = try await lumo.post("/api/chat", ["body": text]) }
         )
         .id(generation)
-        .navigationTitle("Chat")
+        .navigationTitle("Lumo")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button("New chat", systemImage: "square.and.pencil") {
                 Task {
                     try? await lumo.run("/api/chat/new")
-                    generation += 1
+                    self.generation += 1
                 }
             }
         }
@@ -173,13 +237,20 @@ struct MembersView: View {
         } content: { members, _ in
             List(members) { m in
                 HStack(alignment: .top, spacing: 12) {
-                    Avatar(name: m.handle)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack { Text(m.display).font(.callout.weight(.semibold)); Text("@\(m.handle)").font(.caption).foregroundStyle(.secondary) }
+                    Avatar(name: m.handle, size: 44)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(m.display).font(.body.weight(.semibold))
+                            Text("@\(m.handle)").font(.caption).foregroundStyle(.secondary)
+                        }
                         if !m.persona.isEmpty { Text(m.persona).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
-                        if !m.model.isEmpty { Text(m.model).font(.caption2.monospaced()).foregroundStyle(.tertiary) }
+                        HStack(spacing: 6) {
+                            if !m.model.isEmpty { Chip(text: m.model, color: Theme.accent) }
+                            if !m.directory.isEmpty { Chip(text: (m.directory as NSString).lastPathComponent) }
+                        }
                     }
                 }
+                .padding(.vertical, 4)
             }
         }
         .navigationTitle("Agents")
@@ -188,24 +259,33 @@ struct MembersView: View {
 
 struct SkillsView: View {
     @Environment(AppModel.self) private var model
+    @State private var query = ""
 
     var body: some View {
         Loader(key: "skills") {
             let list: [Skill] = try await model.lumo.get("/api/skills")
             return list
         } content: { skills, _ in
+            let shown = skills.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.description.localizedCaseInsensitiveContains(query) }
             List {
                 ForEach([false, true], id: \.self) { workflow in
-                    Section(workflow ? "Workflows" : "Skills") {
-                        ForEach(skills.filter { $0.workflow == workflow }) { s in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(s.name).font(.callout.monospaced().weight(.semibold))
-                                Text(s.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                    let list = shown.filter { $0.workflow == workflow }
+                    if !list.isEmpty {
+                        Section(workflow ? "Workflows" : "Skills") {
+                            ForEach(list) { s in
+                                HStack(alignment: .top, spacing: 12) {
+                                    IconTile(symbol: workflow ? "arrow.triangle.branch" : "book.closed.fill", color: workflow ? .teal : .purple)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(s.name).font(.callout.weight(.semibold))
+                                        Text(s.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            .searchable(text: $query)
         }
         .navigationTitle("Skills")
     }
@@ -220,22 +300,31 @@ struct UsageView: View {
             return list
         } content: { usage, _ in
             List(usage) { u in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack { Text(u.provider).font(.headline); Spacer(); Text(u.plan).font(.caption).foregroundStyle(.secondary) }
+                Section {
                     if !u.error.isEmpty { Text(u.error).font(.caption).foregroundStyle(.red) }
-                    ForEach(u.windows, id: \.name) { w in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(w.name).font(.caption)
-                                Spacer()
-                                Text("\(Int(w.used))% · resets \(timeLabel(w.reset))").font(.caption2).foregroundStyle(.secondary)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 18) {
+                            ForEach(u.windows, id: \.name) { w in
+                                VStack(spacing: 6) {
+                                    Gauge(value: min(w.used, 100), in: 0...100) {
+                                        EmptyView()
+                                    } currentValueLabel: {
+                                        Text("\(Int(w.used))").font(.system(.body, design: .rounded).weight(.bold))
+                                    }
+                                    .gaugeStyle(.accessoryCircularCapacity)
+                                    .tint(w.used > 80 ? .red : w.used > 50 ? Theme.accent : .green)
+                                    Text(w.name).font(.caption.weight(.semibold))
+                                    Text(ago(w.reset).isEmpty ? "" : "resets \(timeLabel(w.reset))").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                .frame(minWidth: 84)
                             }
-                            ProgressView(value: min(w.used, 100), total: 100)
-                                .tint(w.used > 80 ? .red : w.used > 50 ? Theme.accent : .green)
                         }
+                        .padding(.vertical, 4)
                     }
+                    .scrollIndicators(.hidden)
+                } header: {
+                    HStack { Text(u.provider); Spacer(); Text(u.plan) }
                 }
-                .padding(.vertical, 4)
             }
         }
         .navigationTitle("AI usage")
@@ -250,58 +339,77 @@ struct FuelView: View {
         Loader(key: "\(hours)") {
             let f: Fuel = try await model.lumo.get("/api/fuel", ["hours": "\(hours)"])
             return f
-        } content: { f, _ in
-            List {
-                Section {
-                    Picker("Range", selection: $hours) { Text("24h").tag(24); Text("7d").tag(168); Text("30d").tag(720) }
-                        .pickerStyle(.segmented)
-                }
-                Section {
-                    LabeledContent("Tokens", value: compact(f.tokens))
-                    LabeledContent("Output", value: compact(f.output))
-                    LabeledContent("Calls", value: "\(f.calls)")
-                    LabeledContent("Sessions", value: "\(f.sessions)")
-                    LabeledContent("Prompts", value: "\(f.prompts)")
-                    if f.cost > 0 { LabeledContent("Cost", value: String(format: "$%.2f", f.cost)) }
-                }
-                Section("Per hour") { Sparkbars(values: f.perHour).frame(height: 60) }
-                Section("Models") {
-                    ForEach(f.models) { m in
-                        LabeledContent(m.model, value: "\(compact(m.tokens)) · \(m.calls) calls").font(.callout)
-                    }
-                }
-            }
+        } content: { (f: Fuel, _) in
+            FuelBody(f: f, hours: $hours)
         }
         .navigationTitle("Fuel")
     }
 }
 
-func compact(_ n: Int) -> String {
-    switch n {
-    case 1_000_000_000...: String(format: "%.1fB", Double(n) / 1e9)
-    case 1_000_000...: String(format: "%.1fM", Double(n) / 1e6)
-    case 1_000...: String(format: "%.1fK", Double(n) / 1e3)
-    default: "\(n)"
-    }
-}
-
-struct Sparkbars: View {
-    let values: [Int]
+struct FuelBody: View {
+    let f: Fuel
+    @Binding var hours: Int
 
     var body: some View {
-        let top = Double(values.max() ?? 1).nonZero
-        GeometryReader { geo in
-            HStack(alignment: .bottom, spacing: 1) {
-                ForEach(Array(values.enumerated()), id: \.offset) { _, v in
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Theme.accent.gradient)
-                        .frame(height: max(1, geo.size.height * Double(v) / top))
+        List {
+            Section {
+                Picker("Range", selection: $hours) { Text("24 hours").tag(24); Text("7 days").tag(168); Text("30 days").tag(720) }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+            }
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tokens").font(.caption).foregroundStyle(.secondary)
+                    Text(compact(f.tokens)).font(.system(.largeTitle, design: .rounded).weight(.bold))
+                    chart.frame(height: 140)
+                }
+                .padding(.vertical, 6)
+            }
+            Section {
+                LabeledContent("Output tokens", value: compact(f.output))
+                LabeledContent("Calls", value: "\(f.calls)")
+                LabeledContent("Sessions", value: "\(f.sessions)")
+                LabeledContent("Prompts", value: "\(f.prompts)")
+                if f.cost > 0 { LabeledContent("Cost", value: f.cost.formatted(.currency(code: "USD"))) }
+            }
+            if !f.models.isEmpty {
+                Section("Models") {
+                    ForEach(f.models) { m in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(m.model).font(.callout.weight(.medium)).lineLimit(1)
+                                Spacer()
+                                Text(compact(m.tokens)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: Double(m.tokens), total: Double(max(f.tokens, 1))).tint(Theme.accent)
+                            Text("\(m.calls) calls").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var chart: some View {
+        let bars = Array(f.perHour.enumerated())
+        return Chart(bars, id: \.offset) { (bar: EnumeratedSequence<[Int]>.Element) in
+            BarMark(x: .value("Hour", bar.offset), y: .value("Tokens", bar.element))
+                .foregroundStyle(Theme.accent.gradient)
+                .cornerRadius(2)
+        }
+        .chartXAxis(.hidden)
+        .chartYAxis {
+            AxisMarks { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let n = value.as(Int.self) { Text(compact(n)) }
                 }
             }
         }
     }
 }
 
-extension Double {
-    var nonZero: Double { self == 0 ? 1 : self }
+func compact(_ n: Int) -> String {
+    n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
 }

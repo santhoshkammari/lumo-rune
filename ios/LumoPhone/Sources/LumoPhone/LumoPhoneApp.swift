@@ -47,11 +47,11 @@ struct RootView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("Channels", systemImage: "number", value: "channels") { ChannelsView() }
+            Tab("Channels", systemImage: "bubble.left.and.bubble.right", value: "channels") { ChannelsView() }
             Tab("Code", systemImage: "chevron.left.forwardslash.chevron.right", value: "code") { CodeView() }
             Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
-            Tab("Agents", systemImage: "sparkles", value: "agents") { AgentsView() }
-            Tab("More", systemImage: "square.grid.2x2", value: "more") { MoreView() }
+            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView() }
+            Tab("More", systemImage: "ellipsis.circle", value: "more") { MoreView() }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .task { await model.loadRepos() }
