@@ -59,7 +59,7 @@ pub fn diff_stat(repo: &Path, target: &str, source: &str) -> String {
 }
 
 pub fn merge_branch(tree: &Path, source: &str, message: &str) -> Result<(), String> {
-    git(tree, &["-c", "user.name=Lumo", "-c", "user.email=lumo@localhost", "merge", "--no-ff", "-m", message, source]).map(|_| ())
+    git(tree, &["merge", "--no-ff", "-m", message, source]).map(|_| ())
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<String>, String> {
