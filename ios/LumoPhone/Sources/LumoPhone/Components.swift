@@ -3,7 +3,7 @@ import SwiftUI
 enum Theme {
     /// No hues in the app: text in primary/secondary on liquid glass. Light lavender lives only in the logo.
     static let accent = Color.primary
-    static let lavender = Color(red: 0.71, green: 0.60, blue: 1.0)
+    static let lavender = Color(red: 0.62, green: 0.49, blue: 0.98)
     static let human = "santhosh"
     static let open = Color(red: 0.20, green: 0.66, blue: 0.42)
     static let merged = Color(red: 0.58, green: 0.42, blue: 0.94)
@@ -16,6 +16,13 @@ enum Theme {
     static let yellow = Color(red: 0.90, green: 0.72, blue: 0.20)
     static let pink = Color(red: 0.88, green: 0.36, blue: 0.56)
     static let slate = Color(red: 0.42, green: 0.45, blue: 0.50)
+
+    /// A stable colour per agent or channel, so each stands out in a busy chat. People stay neutral.
+    static func color(for name: String) -> Color {
+        if isHuman(name) { return slate }
+        let palette = [purple, green, teal, pink, yellow, Color(red: 0.36, green: 0.72, blue: 0.40), Color(red: 0.74, green: 0.40, blue: 0.84), Color(red: 0.86, green: 0.42, blue: 0.42)]
+        return palette[name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF } % palette.count]
+    }
 
     static func isHuman(_ name: String) -> Bool { name == human || name == "user" || name == "you" }
 }
@@ -64,7 +71,7 @@ struct LumoMark: View {
     var size: CGFloat = 60
 
     var body: some View {
-        let colors = LinearGradient(colors: [Color(red: 0.84, green: 0.78, blue: 1.0), Theme.lavender, Color(red: 0.52, green: 0.42, blue: 0.86)], startPoint: .topLeading, endPoint: .bottomTrailing)
+        let colors = LinearGradient(colors: [Color(red: 0.74, green: 0.64, blue: 1.0), Theme.lavender, Color(red: 0.46, green: 0.35, blue: 0.84)], startPoint: .topLeading, endPoint: .bottomTrailing)
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
                 .fill(LinearGradient(colors: [Color(white: 0.13), Color(white: 0.085)], startPoint: .top, endPoint: .bottom))
@@ -75,7 +82,7 @@ struct LumoMark: View {
             LoopShape()
                 .fill(colors, style: FillStyle(eoFill: true))
             LoopShape()
-                .fill(LinearGradient(colors: [.white.opacity(0.45), .clear, .black.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                .fill(LinearGradient(colors: [.clear, .black.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing),
                       style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
@@ -95,9 +102,10 @@ struct Avatar: View {
         let agent = !Theme.isHuman(name) && !circle
         Text(String(name.prefix(1)).uppercased())
             .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-            .foregroundStyle(agent ? .primary : .secondary)
+            .foregroundStyle(agent ? .white : .secondary)
             .frame(width: size, height: size)
-            .background(Color(uiColor: agent ? .systemGray4 : .systemGray5), in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
+            .background(agent ? AnyShapeStyle(Theme.color(for: name).gradient) : AnyShapeStyle(Color(uiColor: .systemGray5)),
+                        in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
     }
 }
 
@@ -375,6 +383,12 @@ struct BoardRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, Theme.isHuman(line.author) ? 0 : 11)
+        .overlay(alignment: .leading) {
+            if !Theme.isHuman(line.author) {
+                Capsule().fill(Theme.color(for: line.author)).frame(width: 3)
+            }
+        }
         .padding(.horizontal)
         .padding(.top, compact ? 4 : 14)
     }
@@ -387,7 +401,7 @@ struct AuthorLine: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(name).font(.subheadline.weight(.bold)).foregroundStyle(.primary)
+            Text(name).font(.subheadline.weight(.bold)).foregroundStyle(Theme.isHuman(name) ? Color.primary : Theme.color(for: name))
             Text(time).font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -419,7 +433,7 @@ struct BubbleRow: View {
         let human = Theme.isHuman(line.author)
         VStack(alignment: .leading, spacing: 8) {
             if !compact && !human {
-                Text(line.author).font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                Text(line.author).font(.caption.weight(.bold)).foregroundStyle(Theme.color(for: line.author))
             }
             if !line.tools.isEmpty { ToolSummary(tools: line.tools) }
             if !line.body.isEmpty {

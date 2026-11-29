@@ -117,10 +117,7 @@ struct ChannelRow: View {
             if channel.dm {
                 Avatar(name: channel.title, size: 26)
             } else {
-                Image(systemName: "number")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26)
+                IconTile(symbol: "number", color: Theme.color(for: channel.title), size: 26)
             }
             Text(channel.title)
                 .fontWeight(channel.unread > 0 ? .bold : .regular)
