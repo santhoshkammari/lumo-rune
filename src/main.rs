@@ -9,6 +9,7 @@ mod git;
 mod projects;
 mod prs;
 mod remote;
+mod serve;
 mod session;
 mod space;
 mod view;
@@ -774,6 +775,10 @@ fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        serve::run();
+        return;
+    }
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),
         setup: Some(setup),
