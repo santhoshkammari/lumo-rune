@@ -1,16 +1,39 @@
 import SwiftUI
 
 enum Theme {
-    /// Soft lavender, the colour of the Lumo loop. The only accent in the app.
-    static let accent = Color(red: 0.55, green: 0.46, blue: 0.91)
+    /// The loop's colours. Each tab takes one as its accent so the app stays calm but not flat.
+    static let lavender = Color(red: 0.56, green: 0.47, blue: 0.93)
+    static let rose = Color(red: 0.91, green: 0.42, blue: 0.62)
+    static let mint = Color(red: 0.22, green: 0.70, blue: 0.62)
+    static let orchid = Color(red: 0.76, green: 0.42, blue: 0.86)
+    static let mauve = Color(red: 0.60, green: 0.50, blue: 0.72)
+    static let accent = lavender
+    static let loop: [Color] = [Color(red: 0.62, green: 0.50, blue: 1.0), Color(red: 1.0, green: 0.50, blue: 0.77),
+                                Color(red: 0.44, green: 0.92, blue: 0.82), Color(red: 0.62, green: 0.50, blue: 1.0)]
     static let human = "santhosh"
     static let open = Color(red: 0.20, green: 0.66, blue: 0.42)
-    static let merged = accent
+    static let merged = Color(red: 0.56, green: 0.47, blue: 0.93)
     static let closed = Color(red: 0.86, green: 0.30, blue: 0.30)
     static let card = Color(uiColor: .secondarySystemGroupedBackground)
-    static let wash = accent.opacity(0.14)
+
+    /// A stable colour per author, from the loop palette; people read in the primary colour.
+    static func color(for name: String) -> Color {
+        if isHuman(name) { return .primary }
+        let palette = [lavender, rose, mint, orchid, mauve]
+        return palette[name.unicodeScalars.reduce(0) { $0 + Int($1.value) } % palette.count]
+    }
 
     static func isHuman(_ name: String) -> Bool { name == human || name == "user" || name == "you" }
+}
+
+extension EnvironmentValues {
+    /// The current tab's accent.
+    @Entry var accent: Color = Theme.lavender
+}
+
+extension View {
+    /// Sets the tab accent for everything inside, including system controls.
+    func accent(_ color: Color) -> some View { environment(\.accent, color).tint(color) }
 }
 
 // MARK: Brand
@@ -47,15 +70,19 @@ struct LumoMark: View {
     var size: CGFloat = 60
 
     var body: some View {
+        let colors = AngularGradient(colors: Theme.loop, center: .center, angle: .degrees(-70))
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.23), Color(white: 0.105)], startPoint: .top, endPoint: .bottom))
+                .fill(LinearGradient(colors: [Color(white: 0.07), .black], startPoint: .top, endPoint: .bottom))
             LoopShape()
-                .fill(Theme.accent.opacity(0.7), style: FillStyle(eoFill: true))
-                .blur(radius: size * 0.05)
+                .fill(colors, style: FillStyle(eoFill: true))
+                .blur(radius: size * 0.07)
+                .opacity(0.75)
             LoopShape()
-                .fill(LinearGradient(colors: [Color(red: 0.80, green: 0.72, blue: 1.0), Color(red: 0.58, green: 0.47, blue: 0.96), Color(red: 0.40, green: 0.29, blue: 0.82)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing), style: FillStyle(eoFill: true))
+                .fill(colors, style: FillStyle(eoFill: true))
+            LoopShape()
+                .fill(LinearGradient(colors: [.white.opacity(0.45), .clear, .black.opacity(0.25)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                      style: FillStyle(eoFill: true))
         }
         .frame(width: size, height: size)
     }
@@ -65,6 +92,7 @@ struct LumoMark: View {
 
 /// Initials on a soft tile: lavender wash for agents, grey for people.
 struct Avatar: View {
+    @Environment(\.accent) private var accent
     let name: String
     var size: CGFloat = 36
     var circle = false
@@ -72,29 +100,30 @@ struct Avatar: View {
     var body: some View {
         let agent = !Theme.isHuman(name) && !circle
         RoundedRectangle(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous)
-            .fill(agent ? Theme.wash : Color(uiColor: .systemGray5))
+            .fill(agent ? accent.opacity(0.14) : Color(uiColor: .systemGray5))
             .frame(width: size, height: size)
             .overlay {
                 Text(String(name.prefix(1)).uppercased())
                     .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                    .foregroundStyle(agent ? Theme.accent : .secondary)
+                    .foregroundStyle(agent ? accent : .secondary)
             }
     }
 }
 
 /// A Settings-style rounded-square symbol tile, in the one accent.
 struct IconTile: View {
+    @Environment(\.accent) private var accent
     let symbol: String
     var size: CGFloat = 30
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-            .fill(Theme.wash)
+            .fill(accent.opacity(0.14))
             .frame(width: size, height: size)
             .overlay {
                 Image(systemName: symbol)
                     .font(.system(size: size * 0.48, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(accent)
             }
     }
 }
@@ -340,40 +369,38 @@ enum LineStyle {
     case bubbles
 }
 
+/// A channel message: author in their colour, text across the full width.
 struct BoardRow: View {
+    @Environment(\.accent) private var accent
     let line: ChatLine
     let compact: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            if compact {
-                Color.clear.frame(width: 38, height: 1)
-            } else {
-                Avatar(name: line.author, size: 38)
+        VStack(alignment: .leading, spacing: 3) {
+            if !compact { AuthorLine(name: line.author, time: timeLabel(line.at)) }
+            FoldingMarkdown(text: line.body).font(.callout)
+            if !line.detail.isEmpty {
+                Label(line.detail, systemImage: "arrowshape.turn.up.left.2")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                if !compact {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(line.author).font(.subheadline.weight(.bold))
-                        if !Theme.isHuman(line.author) {
-                            Text("AGENT").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
-                                .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(.quaternary, in: .rect(cornerRadius: 3))
-                        }
-                        Text(timeLabel(line.at)).font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                FoldingMarkdown(text: line.body).font(.callout)
-                if !line.detail.isEmpty {
-                    Label(line.detail, systemImage: "arrowshape.turn.up.left.2")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
-                }
-            }
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal)
         .padding(.top, compact ? 4 : 14)
+    }
+}
+
+/// "pr-agent · 10:42", the name tinted with the author's colour.
+struct AuthorLine: View {
+    let name: String
+    let time: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(name).font(.subheadline.weight(.bold)).foregroundStyle(Theme.color(for: name))
+            Text(time).font(.caption2).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -382,12 +409,7 @@ struct TimelineRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Avatar(name: line.author, size: 26, circle: true)
-                Text(line.author).font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(ago(line.at)).font(.caption).foregroundStyle(.secondary)
-            }
+            AuthorLine(name: line.author, time: ago(line.at))
             FoldingMarkdown(text: line.body, lines: 10).font(.callout)
         }
         .padding(14)
@@ -398,40 +420,28 @@ struct TimelineRow: View {
     }
 }
 
+/// A 1:1 chat: your messages on a soft tinted card, the agent's as plain text, both full width.
 struct BubbleRow: View {
+    @Environment(\.accent) private var accent
     let line: ChatLine
     let compact: Bool
 
     var body: some View {
-        if Theme.isHuman(line.author) {
-            HStack {
-                Spacer(minLength: 60)
-                FoldingMarkdown(text: line.body)
-                    .font(.callout)
-                    .foregroundStyle(.white)
-                    .tint(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(Theme.accent, in: .rect(cornerRadius: 20, style: .continuous))
+        let human = Theme.isHuman(line.author)
+        VStack(alignment: .leading, spacing: 8) {
+            if !compact && !human {
+                Text(line.author).font(.caption.weight(.bold)).foregroundStyle(Theme.color(for: line.author))
             }
-            .padding(.horizontal)
-            .padding(.top, compact ? 3 : 14)
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                if !compact {
-                    HStack(spacing: 6) {
-                        Avatar(name: line.author, size: 22)
-                        Text(line.author).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    }
-                }
-                if !line.tools.isEmpty { ToolSummary(tools: line.tools) }
-                if !line.body.isEmpty {
-                    FoldingMarkdown(text: line.body, lines: 12).font(.callout)
-                }
+            if !line.tools.isEmpty { ToolSummary(tools: line.tools) }
+            if !line.body.isEmpty {
+                FoldingMarkdown(text: line.body, lines: human ? 8 : 12).font(.callout)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
-            .padding(.top, compact ? 6 : 14)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(human ? 12 : 0)
+        .background(human ? accent.opacity(0.13) : .clear, in: .rect(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal)
+        .padding(.top, compact ? 6 : 14)
     }
 }
 

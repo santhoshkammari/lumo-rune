@@ -40,6 +40,7 @@ struct MoreView: View {
 
 /// Saved laptops: tap to switch, swipe to edit or delete.
 struct ConnectionsView: View {
+    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
     @State private var editing: Connection?
     @State private var adding = false
@@ -59,7 +60,7 @@ struct ConnectionsView: View {
                             }
                             Spacer()
                             if connection.id == model.active?.id {
-                                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Theme.accent)
+                                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(accent)
                             }
                         }
                         .contentShape(.rect)
@@ -67,7 +68,7 @@ struct ConnectionsView: View {
                     .buttonStyle(.plain)
                     .swipeActions {
                         Button("Delete", systemImage: "trash", role: .destructive) { remove(connection) }
-                        Button("Edit", systemImage: "pencil") { editing = connection }.tint(Theme.accent)
+                        Button("Edit", systemImage: "pencil") { editing = connection }.tint(accent)
                     }
                     .contextMenu {
                         Button("Edit", systemImage: "pencil") { editing = connection }
@@ -289,6 +290,7 @@ struct AgentEditor: View {
 
 /// Every model OpenCode offers, grouped by provider, searchable.
 struct ModelPicker: View {
+    @Environment(\.accent) private var accent
     let catalog: Catalog?
     @Binding var selection: String
     @Environment(\.dismiss) private var dismiss
@@ -313,7 +315,7 @@ struct ModelPicker: View {
                                     }
                                 }
                                 Spacer()
-                                if m.id == selection { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Theme.accent) }
+                                if m.id == selection { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(accent) }
                             }
                             .contentShape(.rect)
                         }
@@ -363,6 +365,7 @@ struct SkillsView: View {
 }
 
 struct UsageView: View {
+    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -383,7 +386,7 @@ struct UsageView: View {
                                         Text("\(Int(w.used))").font(.system(.body, design: .rounded).weight(.bold))
                                     }
                                     .gaugeStyle(.accessoryCircularCapacity)
-                                    .tint(w.used > 80 ? Theme.closed : Theme.accent)
+                                    .tint(w.used > 80 ? Theme.closed : accent)
                                     Text(w.name).font(.caption.weight(.semibold))
                                     Text(ago(w.reset).isEmpty ? "" : "resets \(timeLabel(w.reset))").font(.caption2).foregroundStyle(.secondary)
                                 }
@@ -418,6 +421,7 @@ struct FuelView: View {
 }
 
 struct FuelBody: View {
+    @Environment(\.accent) private var accent
     let f: Fuel
     @Binding var hours: Int
 
@@ -453,7 +457,7 @@ struct FuelBody: View {
                                 Spacer()
                                 Text(compact(m.tokens)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             }
-                            ProgressView(value: Double(m.tokens), total: Double(max(f.tokens, 1))).tint(Theme.accent)
+                            ProgressView(value: Double(m.tokens), total: Double(max(f.tokens, 1))).tint(accent)
                             Text("\(m.calls) calls").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -466,7 +470,7 @@ struct FuelBody: View {
         let bars = Array(f.perHour.enumerated())
         return Chart(bars, id: \.offset) { (bar: EnumeratedSequence<[Int]>.Element) in
             BarMark(x: .value("Hour", bar.offset), y: .value("Tokens", bar.element))
-                .foregroundStyle(Theme.accent.gradient)
+                .foregroundStyle(accent.gradient)
                 .cornerRadius(2)
         }
         .chartXAxis(.hidden)

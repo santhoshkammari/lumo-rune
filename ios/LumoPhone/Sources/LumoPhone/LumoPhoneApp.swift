@@ -79,17 +79,20 @@ final class AppModel {
 }
 
 struct RootView: View {
+    static let colors = ["home": Theme.lavender, "dash": Theme.rose, "prs": Theme.mint, "agents": Theme.orchid, "more": Theme.mauve]
     @Environment(AppModel.self) private var model
     @State private var tab = "home"
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("Home", systemImage: "house", value: "home") { HomeView() }
-            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() } }
-            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
-            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView() }
-            Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
+            Tab("Home", systemImage: "house", value: "home") { HomeView().accent(Theme.lavender) }
+            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() }.accent(Theme.rose) }
+            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView().accent(Theme.mint) }
+            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView().accent(Theme.orchid) }
+            Tab("More", systemImage: "ellipsis", value: "more") { MoreView().accent(Theme.mauve) }
         }
+        .tint(Self.colors[tab] ?? Theme.lavender)
+        .animation(.easeInOut(duration: 0.25), value: tab)
         .tabBarMinimizeBehavior(.onScrollDown)
         .id(model.activeID)
         .task(id: model.activeID) { await model.refresh() }

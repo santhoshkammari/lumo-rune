@@ -24,9 +24,9 @@ enum SessionKind: String, CaseIterable {
 
     var color: Color {
         switch self {
-        case .needsInput: Theme.accent
+        case .needsInput: Theme.orchid
         case .working: Color(uiColor: .systemGray)
-        case .unread: Theme.accent.opacity(0.7)
+        case .unread: Theme.orchid.opacity(0.7)
         case .idle: .gray
         }
     }
@@ -165,6 +165,7 @@ struct SmartTile: View {
 }
 
 struct SessionRow: View {
+    @Environment(\.accent) private var accent
     let session: Session
 
     var body: some View {
@@ -191,7 +192,7 @@ struct SessionRow: View {
                 HStack(spacing: 4) {
                     Text(repo)
                     if !session.model.isEmpty { Text("·"); Text(session.model) }
-                    if kind == .needsInput { Spacer(); Chip(text: "Needs you", color: Theme.accent) }
+                    if kind == .needsInput { Spacer(); Chip(text: "Needs you", color: accent) }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
