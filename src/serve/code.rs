@@ -1,0 +1,274 @@
+//! The Code side: repos from the desktop's list, their worktrees, changes, diffs and commits,
+//! local PRs with their conversations, and the GitHub remote's PRs and issues.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Request, Response};
+use crate::{convo, git, prs, projects, remote};
+
+fn known_repos() -> Vec<PathBuf> {
+    projects::load(&projects::config_path())
+}
+
+/// The `repo` parameter, only when it is one of the desktop app's repos.
+fn repo(req: &Request) -> Result<PathBuf, Response> {
+    let wanted = PathBuf::from(req.required("repo")?);
+    known_repos().into_iter().find(|r| *r == wanted).ok_or_else(|| Response::error(404, "not one of Lumo's repos"))
+}
+
+/// The `tree` parameter, only when it is `repo` or one of its worktrees.
+fn tree(req: &Request) -> Result<PathBuf, Response> {
+    let repo = repo(req)?;
+    let Some(wanted) = req.param("tree").filter(|t| !t.is_empty()).map(PathBuf::from) else { return Ok(repo) };
+    if wanted == repo {
+        return Ok(repo);
+    }
+    let trees = git::worktrees(&repo).map_err(|e| Response::error(500, e))?;
+    trees.into_iter().map(|w| w.path).find(|p| *p == wanted).ok_or_else(|| Response::error(404, "not a worktree of that repo"))
+}
+
+fn fail(e: String) -> Response {
+    Response::error(500, e)
+}
+
+pub fn repos() -> Response {
+    let list: Vec<Value> = known_repos().iter().map(|r| json!({ "path": r.display().to_string(), "name": projects::name(r) })).collect();
+    Response::ok(json!(list))
+}
+
+pub fn worktrees(req: &Request) -> Result<Response, Response> {
+    let trees = git::worktrees(&repo(req)?).map_err(fail)?;
+    let list: Vec<Value> = trees
+        .iter()
+        .filter(|w| !w.bare)
+        .map(|w| json!({ "path": w.path.display().to_string(), "branch": w.branch, "head": w.head, "dirty": w.dirty }))
+        .collect();
+    Ok(Response::ok(json!(list)))
+}
+
+pub fn branches(req: &Request) -> Result<Response, Response> {
+    Ok(Response::ok(json!(git::branches(&repo(req)?).map_err(fail)?)))
+}
+
+pub fn changes(req: &Request) -> Result<Response, Response> {
+    let list: Vec<Value> = git::changes(&tree(req)?)
+        .map_err(fail)?
+        .iter()
+        .map(|c| json!({ "path": c.path, "staged": c.staged, "unstaged": c.unstaged, "code": c.code }))
+        .collect();
+    Ok(Response::ok(json!(list)))
+}
+
+pub fn file_diff(req: &Request) -> Result<Response, Response> {
+    let tree = tree(req)?;
+    let path = req.required("path")?;
+    let change = git::changes(&tree).map_err(fail)?.into_iter().find(|c| c.path == path).ok_or_else(|| Response::error(404, "no change at that path"))?;
+    Ok(Response::ok(json!({ "patch": git::file_patch(&tree, &change) })))
+}
+
+pub fn stage(req: &Request, on: bool) -> Result<Response, Response> {
+    let tree = tree(req)?;
+    let path = req.required("path")?;
+    let r = if on { git::stage(&tree, &path) } else { git::unstage(&tree, &path) };
+    r.map_err(fail)?;
+    Ok(Response::done())
+}
+
+pub fn commit(req: &Request) -> Result<Response, Response> {
+    git::commit(&tree(req)?, &req.required("message")?).map_err(fail)?;
+    Ok(Response::done())
+}
+
+pub fn pull(req: &Request) -> Result<Response, Response> {
+    Ok(Response::ok(json!({ "output": remote::pull(&tree(req)?).map_err(fail)? })))
+}
+
+pub fn push(req: &Request) -> Result<Response, Response> {
+    Ok(Response::ok(json!({ "output": remote::push(&tree(req)?).map_err(fail)? })))
+}
+
+fn pr_json(p: &prs::LocalPr) -> Value {
+    json!({ "id": p.id, "status": p.status.label(), "source": p.source, "target": p.target, "title": p.title })
+}
+
+pub fn prs(req: &Request) -> Result<Response, Response> {
+    let list: Vec<Value> = prs::load(&repo(req)?).iter().rev().map(pr_json).collect();
+    Ok(Response::ok(json!(list)))
+}
+
+pub fn create_pr(req: &Request) -> Result<Response, Response> {
+    let repo = repo(req)?;
+    let source = req.required("source")?;
+    let title = req.param("title").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| source.clone());
+    let pr = prs::create(&repo, &source, &req.required("target")?, &title).map_err(fail)?;
+    Ok(Response::ok(pr_json(&pr)))
+}
+
+fn find_pr(repo: &Path, id: u32) -> Result<prs::LocalPr, Response> {
+    prs::load(repo).into_iter().find(|p| p.id == id).ok_or_else(|| Response::error(404, "no such PR"))
+}
+
+pub fn pr_diff(req: &Request, id: u32) -> Result<Response, Response> {
+    let repo = repo(req)?;
+    let pr = find_pr(&repo, id)?;
+    Ok(Response::ok(json!({
+        "patch": git::range_patch(&repo, &pr.target, &pr.source),
+        "stat": git::diff_stat(&repo, &pr.target, &pr.source),
+    })))
+}
+
+pub fn merge_pr(req: &Request, id: u32) -> Result<Response, Response> {
+    prs::merge(&repo(req)?, id).map_err(fail)?;
+    Ok(Response::done())
+}
+
+pub fn pr_status(req: &Request, id: u32) -> Result<Response, Response> {
+    let status = match req.required("status")?.as_str() {
+        "open" => prs::Status::Open,
+        "closed" => prs::Status::Closed,
+        _ => return Err(Response::error(400, "status is open or closed; merge with /merge")),
+    };
+    prs::set_status(&repo(req)?, id, status).map_err(fail)?;
+    Ok(Response::done())
+}
+
+fn notes_json(notes: &[convo::Note]) -> Value {
+    json!(notes.iter().map(|n| json!({ "author": n.author, "body": n.body, "at": n.at })).collect::<Vec<_>>())
+}
+
+/// The `key` parameter: `pr-<n>`, `gh-<n>` or `issue-<n>`.
+fn talk_key(req: &Request) -> Result<(String, String, u32), Response> {
+    let key = req.required("key")?;
+    let (kind, n) = key.split_once('-').ok_or_else(|| Response::error(400, "bad key"))?;
+    let n: u32 = n.parse().map_err(|_| Response::error(400, "bad key"))?;
+    if !matches!(kind, "pr" | "gh" | "issue") {
+        return Err(Response::error(400, "bad key"));
+    }
+    Ok((key.clone(), kind.to_string(), n))
+}
+
+pub fn talk(req: &Request) -> Result<Response, Response> {
+    let repo = repo(req)?;
+    let (key, _, _) = talk_key(req)?;
+    Ok(Response::ok(notes_json(&convo::load(&convo::repo_dir(&repo), &key))))
+}
+
+/// Folder of `branch`'s worktree, else the repo.
+fn tree_of(repo: &Path, branch: &str) -> PathBuf {
+    git::worktrees(repo)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|w| w.branch.as_deref() == Some(branch))
+        .map(|w| w.path)
+        .unwrap_or_else(|| repo.to_path_buf())
+}
+
+/// What a tagged agent is told, as the desktop's `talk_context`. GitHub items carry their
+/// title, branches, URL and body in the request, since the phone already has them.
+fn talk_context(req: &Request, repo: &Path, kind: &str, n: u32) -> (String, PathBuf) {
+    let folder = repo.display().to_string();
+    let pr = |title: &str, src: &str, dst: &str, extra: &str| {
+        let tree = tree_of(repo, src);
+        let stat = git::diff_stat(repo, dst, src);
+        (
+            format!(
+                "Context:\n- Repository folder: {folder}\n- Pull request: {title}\n- Changes from branch `{src}` into `{dst}`\n- Your working folder (the `{src}` checkout): {}\n{extra}- Diff stat:\n{stat}",
+                tree.display()
+            ),
+            tree,
+        )
+    };
+    let field = |k: &str| req.param(k).unwrap_or_default();
+    match kind {
+        "pr" => match prs::load(repo).into_iter().find(|p| p.id == n) {
+            Some(p) => pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, ""),
+            None => (format!("Repository folder: {folder}"), repo.to_path_buf()),
+        },
+        "gh" => pr(
+            &format!("GitHub #{n} {} {}", field("title"), field("url")),
+            &field("head"),
+            &field("base"),
+            &format!("- Description: {}\n", field("description")),
+        ),
+        _ => (
+            format!("Context:\n- Repository folder: {folder}\n- GitHub issue #{n}: {}\n- {}\n- Body: {}", field("title"), field("url"), field("description")),
+            repo.to_path_buf(),
+        ),
+    }
+}
+
+/// Posts in a PR's or issue's conversation and starts every agent it tags. On GitHub items the
+/// message and the agents' replies are also posted as GitHub comments, as on the desktop.
+pub fn send_talk(req: &Request) -> Result<Response, Response> {
+    let repo = repo(req)?;
+    let (key, kind, n) = talk_key(req)?;
+    let body = req.required("body")?.trim().to_string();
+    let github = match kind.as_str() {
+        "gh" => remote::github_of(&repo).map(|g| (g, "pr", n)),
+        "issue" => remote::github_of(&repo).map(|g| (g, "issue", n)),
+        _ => None,
+    };
+    if let Some((slug, gh_kind, n)) = &github {
+        remote::comment(slug, gh_kind, *n, &body).map_err(fail)?;
+    }
+    let store = convo::repo_dir(&repo);
+    let notes = convo::add(&store, &key, crate::work::HUMAN, &body).map_err(fail)?;
+    let (context, dir) = talk_context(req, &repo, &kind, n);
+    for agent in convo::tagged(&body) {
+        let (store, key, context, dir, github) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
+        std::thread::spawn(move || {
+            let reply = convo::ask(&store, &key, &agent, &dir, &context);
+            let text = match reply {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = convo::add(&store, &key, &agent.handle, &format!("⚠️ my turn failed: {e}"));
+                    return;
+                }
+            };
+            if let Some((slug, gh_kind, n)) = github {
+                let _ = remote::comment(&slug, gh_kind, n, &format!("**@{}** (agent):\n\n{text}", agent.handle));
+            }
+        });
+    }
+    Ok(Response::ok(notes_json(&notes)))
+}
+
+fn items_json(items: &[remote::Remote]) -> Value {
+    json!(items
+        .iter()
+        .map(|r| json!({ "number": r.number, "title": r.title, "state": r.state, "author": r.author, "body": r.body, "url": r.url, "head": r.head, "base": r.base }))
+        .collect::<Vec<_>>())
+}
+
+pub fn github(req: &Request) -> Result<Response, Response> {
+    let sync = remote::sync(&repo(req)?);
+    Ok(Response::ok(json!({ "github": sync.github, "prs": items_json(&sync.prs), "issues": items_json(&sync.issues), "error": sync.error })))
+}
+
+fn slug(req: &Request) -> Result<String, Response> {
+    remote::github_of(&repo(req)?).ok_or_else(|| Response::error(404, "repo has no GitHub remote"))
+}
+
+pub fn github_diff(req: &Request, n: u32) -> Result<Response, Response> {
+    Ok(Response::ok(json!({ "patch": remote::pr_diff(&slug(req)?, n) })))
+}
+
+fn gh_kind(kind: &str) -> Result<&'static str, Response> {
+    match kind {
+        "pr" => Ok("pr"),
+        "issue" => Ok("issue"),
+        _ => Err(Response::error(400, "kind is pr or issue")),
+    }
+}
+
+pub fn github_comments(req: &Request, kind: &str, n: u32) -> Result<Response, Response> {
+    let list: Vec<Value> = remote::comments(&slug(req)?, gh_kind(kind)?, n).into_iter().map(|(author, body)| json!({ "author": author, "body": body })).collect();
+    Ok(Response::ok(json!(list)))
+}
+
+pub fn github_comment(req: &Request, kind: &str, n: u32) -> Result<Response, Response> {
+    remote::comment(&slug(req)?, gh_kind(kind)?, n, &req.required("body")?).map_err(fail)?;
+    Ok(Response::done())
+}
