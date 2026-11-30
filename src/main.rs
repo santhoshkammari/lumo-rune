@@ -10,6 +10,7 @@ mod projects;
 mod prs;
 mod remote;
 mod ctx;
+mod palette;
 mod rich;
 mod serve;
 mod session;
@@ -79,6 +80,8 @@ pub struct State {
     peeked: Option<rich::Peek>,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
+    /// The Ctrl+K search, while open.
+    palette: Option<palette::Palette>,
 }
 
 /// What the right panel lists.
@@ -221,6 +224,7 @@ impl State {
             talk_draft: TextEdit::new(""),
             peeked: None,
             ctx: None,
+            palette: None,
         }
     }
 
@@ -789,7 +793,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
+fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if e.mods.ctrl && e.is_command('k') {
+        if s.palette.is_some() { s.palette = None } else { palette::open(s, tx) }
+        return true;
+    }
+    if palette::on_key(s, e) {
+        return true;
+    }
     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
         return true;
     }
