@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod agents;
 mod ai;
 mod convo;
@@ -9,9 +10,15 @@ mod git;
 mod projects;
 mod prs;
 mod remote;
+mod ctx;
+mod palette;
+mod theme;
+mod providers;
+mod rich;
 mod serve;
 mod session;
 mod space;
+mod tools;
 mod view;
 mod work;
 
@@ -55,6 +62,9 @@ pub struct State {
     pr_files: Vec<FileDiff>,
     pr_file: usize,
     reviews: HashMap<u32, String>,
+    review_job: Latest<(u32, String)>,
+    /// The open PR shows its thread instead of the diff.
+    pr_thread: bool,
     side: Side,
     remote: remote::Sync,
     syncing: Latest<remote::Sync>,
@@ -70,6 +80,12 @@ pub struct State {
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
+    peeked: Option<rich::Peek>,
+    /// The open right-click menu.
+    ctx: Option<ctx::Ctx>,
+    /// The Ctrl+K search, while open.
+    palette: Option<palette::Palette>,
+    theme: theme::Theme,
 }
 
 /// What the right panel lists.
@@ -153,6 +169,12 @@ pub struct Item {
 }
 
 impl State {
+    /// Shows a file in the right panel (from a path link or image in a message).
+    fn peek(&mut self, path: PathBuf) {
+        self.peeked = Some(rich::Peek::open(path));
+        self.right.set_open(true);
+    }
+
     fn blank(config: PathBuf) -> State {
         State {
             config,
@@ -187,6 +209,8 @@ impl State {
             pr_files: vec![],
             pr_file: 0,
             reviews: HashMap::new(),
+            review_job: Latest::default(),
+            pr_thread: false,
             side: Side::Pulls,
             remote: remote::Sync::default(),
             syncing: Latest::default(),
@@ -202,6 +226,10 @@ impl State {
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
+            peeked: None,
+            ctx: None,
+            palette: None,
+            theme: theme::Theme::default(),
         }
     }
 
@@ -218,6 +246,8 @@ impl State {
         let last = saved.repo.filter(|p| repos.contains(p));
         let repo = arg.or(last).or_else(|| repos.first().cloned()).unwrap_or_default();
         let mut s = State { repos, active: repo.clone(), repo, ..State::blank(config) };
+        s.theme = theme::Theme::load();
+        s.ws.providers = providers::Prefs::load();
         if !saved.left {
             s.left.toggle();
         }
@@ -581,7 +611,10 @@ impl State {
         };
         match pane {
             Pane::Pr(n) => match self.prs.iter().find(|p| p.id == n) {
-                Some(p) => pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, ""),
+                Some(p) => {
+                    let review = self.reviews.get(&n).map(|r| format!("- AI review of this PR:\n{r}\n")).unwrap_or_default();
+                    pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, &review)
+                }
                 None => (format!("Repository folder: {repo}"), self.repo.clone()),
             },
             Pane::New => match (&self.base, &self.head) {
@@ -609,6 +642,13 @@ impl State {
         self.talk_draft.clear();
         let store = self.talk_store();
         let key = self.talk_key.clone();
+        if body == "/clear" {
+            // Set the conversation and its agent sessions aside; the next tag starts fresh ones.
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            convo::rename(&store, &key, &format!("{key}-cleared-{stamp}"));
+            self.talk.clear();
+            return;
+        }
         let github = match pane {
             Pane::Gh(n) => self.remote.github.clone().map(|g| (g, "pr", n)),
             Pane::Issue(n) => self.remote.github.clone().map(|g| (g, "issue", n)),
@@ -626,8 +666,9 @@ impl State {
         for agent in convo::tagged(&body) {
             let (store, key2, context, dir, gh) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
             let a = agent.clone();
+            let thread = matches!(pane, Pane::Pr(_));
             self.ws.spawn_talk(key.clone(), agent.handle.clone(), move || {
-                let reply = convo::ask(&store, &key2, &a, &dir, &context)?;
+                let reply = if thread { convo::ask_fresh(&store, &key2, &a, &dir, &context)? } else { convo::ask(&store, &key2, &a, &dir, &context)? };
                 if let Some((slug, kind, n)) = gh {
                     remote::comment(&slug, kind, n, &format!("**@{}** (agent):\n\n{reply}", a.handle))?;
                 }
@@ -644,8 +685,8 @@ impl State {
     fn review_pr(&mut self, id: u32) {
         let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
         let patch = git::range_patch(&self.repo, &p.target, &p.source);
-        let text = ai::review(&patch).unwrap_or_else(|e| format!("Review failed: {e}"));
-        self.reviews.insert(id, text);
+        self.reviews.remove(&id);
+        self.review_job.request((id, patch), |(id, patch)| (id, ai::review(&patch).unwrap_or_else(|e| format!("Review failed: {e}"))));
     }
 
     fn create_pr(&mut self) {
@@ -692,8 +733,10 @@ fn setup(s: &mut State, waker: Waker) {
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
     s.detail.set_waker(waker.clone());
+    s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
     s.ov.setup(waker.clone(), false);
+    rich::setup(waker.clone());
     s.ws.set_waker(waker);
     s.sync();
 }
@@ -734,6 +777,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.refresh();
         changed = true;
     }
+    if let Some((id, text)) = s.review_job.take() {
+        s.reviews.insert(id, text);
+        changed = true;
+    }
     if let Some(d) = s.detail.take() {
         if d.pane.is_some() && d.pane == s.shown.as_ref().and_then(|x| x.pane) {
             if !d.diff.is_empty() {
@@ -753,7 +800,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
+fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if e.mods.ctrl && e.is_command('k') {
+        if s.palette.is_some() { s.palette = None } else { palette::open(s, tx) }
+        return true;
+    }
+    if palette::on_key(s, e) {
+        return true;
+    }
     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
         return true;
     }
@@ -774,10 +828,34 @@ fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
+/// Prints a CLI result and exits: the text on stdout, or the error on stderr with status 1.
+fn finish(result: Result<String, String>) -> ! {
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("serve") {
-        serve::run();
-        return;
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("serve") => {
+            serve::run();
+            return;
+        }
+        Some("tool") => {
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            finish(tools::run_cli(args.get(2).map(String::as_str).unwrap_or(""), &input));
+        }
+        Some("turn") => finish(tools::run_turn_cli(&args[2..])),
+        _ => {}
     }
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),

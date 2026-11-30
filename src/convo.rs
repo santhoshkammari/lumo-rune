@@ -71,24 +71,37 @@ pub fn tagged(body: &str) -> Vec<work::Member> {
 /// One agent turn in a conversation: the agent gets the context and the conversation, works in
 /// `dir` (its own folder when `dir` is empty), and its reply is appended to the conversation.
 pub fn ask(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str) -> Result<String, String> {
+    turn(store, key, agent, dir, context, false)
+}
+
+/// [`ask`] in a brand-new session every time, given the whole thread: a thread reply that
+/// starts from the full context rather than an earlier session's memory.
+pub fn ask_fresh(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str) -> Result<String, String> {
+    turn(store, key, agent, dir, context, true)
+}
+
+fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str, fresh: bool) -> Result<String, String> {
     let notes = load(store, key);
     let mut all = sessions(store);
     let skey = format!("{key}|{}", agent.handle);
-    let session = all[&skey].as_str().map(String::from);
-    let since = notes.iter().rposition(|n| n.author == agent.handle).map(|i| i + 1).unwrap_or(0);
+    let session = if fresh { None } else { all[&skey].as_str().map(String::from) };
+    let since = if fresh { 0 } else { notes.iter().rposition(|n| n.author == agent.handle).map(|i| i + 1).unwrap_or(0) };
     let talk: Vec<String> = notes[since..].iter().map(|n| format!("@{}: {}", n.author, n.body)).collect();
+    let place = if fresh { "thread" } else { "conversation" };
     let mut prompt = String::new();
     if session.is_none() {
-        prompt.push_str(&format!("You are @{} ({}). {}\n\n{context}\n\nYou were tagged in this conversation. Do the work asked, then reply in plain text; your whole reply is posted back into the conversation.\n\n", agent.handle, agent.display, agent.persona));
+        prompt.push_str(&format!("You are @{} ({}). {}\n\n{context}\n\nYou were tagged in this {place}. Do the work asked, then reply in plain text; your whole reply is posted back into the {place}.{}\n\n", agent.handle, agent.display, agent.persona,
+            if fresh { " This is a new session: the whole thread so far follows." } else { "" }));
     } else {
         prompt.push_str(&format!("{context}\n\n"));
     }
     prompt.push_str(&talk.join("\n"));
     let work_dir = if dir.as_os_str().is_empty() { agent.directory.clone() } else { dir.display().to_string() };
     let work_dir = if work_dir.is_empty() { std::env::var("HOME").unwrap_or_default() } else { work_dir };
-    let title = session.is_none().then(|| format!("{}_{key}", agent.display));
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let title = session.is_none().then(|| if fresh { format!("{}_{key}_{stamp}", agent.display) } else { format!("{}_{key}", agent.display) });
     let (reply, sid) = work::opencode_turn(&work_dir, &agent.model_ref(), &agent.agent, session.as_deref(), title.as_deref(), &prompt, &work::opencode_bin())?;
-    if session.is_none() && !sid.is_empty() {
+    if !fresh && session.is_none() && !sid.is_empty() {
         all[&skey] = json!(sid);
         let _ = std::fs::create_dir_all(store);
         let _ = std::fs::write(store.join("sessions.json"), all.to_string());
