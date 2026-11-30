@@ -24,7 +24,7 @@ static FLAME: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 14C5.5 14 3.8 12.2 3.8 9.9C3.8 7.2 6.3 5.9 6.6 2.5C8.8 3.7 9.6 5.8 9.4 7.4C10 6.9 10.4 6.2 10.5 5.5C11.6 6.5 12.2 8 12.2 9.6C12.2 12.2 10.4 14 8 14Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
 };
-static GEAR: Icon = Icon {
+pub(crate) static GEAR: Icon = Icon {
     name: "lumo-gear",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2V3.6M8 12.4V14M2 8H3.6M12.4 8H14M3.8 3.8L4.9 4.9M11.1 11.1L12.2 12.2M3.8 12.2L4.9 11.1M11.1 4.9L12.2 3.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
@@ -104,7 +104,8 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
                 .build(k).key(format!("ch-dots-{id}")));
         }
         r = if c.dm { r.avatar(avatar(&label, 18.0, k)) } else { r.icon(&HASH) };
-        let el = r.build(k).key(format!("ch-{id}"));
+        let target = if c.dm { crate::ctx::Target::Agent(label.clone()) } else { crate::ctx::Target::Channel(id) };
+        let el = crate::ctx::on_right(r.build(k).key(format!("ch-{id}")), target);
         if c.dm {
             dms.push(el);
             continue;
@@ -182,7 +183,7 @@ fn header(title: String, sub: String, k: &Kit) -> El {
 
 // ---------- channels ----------
 
-fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
+fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, k: &Kit) -> El {
     let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
     let body = crate::rich::markdown(&m.body, k);
     let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
@@ -202,8 +203,9 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
         row().size(28.0, 28.0).center().radius(8.0).fill(author_color(&m.author).alpha(0.22))
             .child(text(initial).font(k.ty.small_medium).color(author_color(&m.author)))
     };
-    row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().hover_group()
-        .child(avatar).child(c).child(crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k))
+    let line = row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().hover_group()
+        .child(avatar).child(c).child(crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k));
+    crate::ctx::on_right(line, crate::ctx::Target::Message { channel, body: m.body.clone() })
 }
 
 fn when(at: f64) -> String {
@@ -231,7 +233,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
     }
     let mut prev = None;
     for m in &ws.board.messages {
-        list = list.child(message_el(m, prev, k));
+        list = list.child(message_el(m, prev, ws.channel.unwrap_or_default(), k));
         prev = Some(m);
     }
     for (h, c) in &ws.running {
@@ -394,7 +396,7 @@ fn task_row(s: &State, t: &work::Task, k: &Kit) -> El {
                 s.ws.task_edit = None;
             }
         });
-    let mut out = col().w_full().key(format!("t-{id}")).child(line);
+    let mut out = col().w_full().key(format!("t-{id}")).child(crate::ctx::on_right(line, crate::ctx::Target::Task(id)));
     if ws.assign_for == Some(id) {
         let mut pick = row().w_full().pl(60.0).pb(6.0).gap(4.0).wrap().child(caption("Send to", k));
         for m in ws.board.members.iter().filter(|m| m.kind == "agent") {
@@ -557,12 +559,12 @@ fn agents_view(s: &State, k: &Kit) -> El {
     for m in ws.board.members.iter().filter(|m| m.kind == "agent") {
         let mm = m.clone();
         let on = ws.agent.as_deref() == Some(m.handle.as_str());
-        list = list.child(SidebarRow::new(format!("@{}", m.handle)).icon(&AT)
+        list = list.child(crate::ctx::on_right(SidebarRow::new(format!("@{}", m.handle)).icon(&AT)
             .subtitle(format!("{}{}{}", if m.agent.is_empty() { String::new() } else { format!("{} · ", m.agent) },
                 if m.model.is_empty() { "default model".to_string() } else { m.model.rsplit('/').next().unwrap_or("").to_string() },
                 if m.effort.is_empty() { String::new() } else { format!(" · {}", m.effort) }))
             .height(44.0).selected(on)
-            .on_select(move |s: &mut State, _| { s.oc.ensure_catalog(); s.ws.edit_agent(Some(mm.clone())) }).build(k).key(format!("ag-{}", m.handle)));
+            .on_select(move |s: &mut State, _| { s.oc.ensure_catalog(); s.ws.edit_agent(Some(mm.clone())) }).build(k).key(format!("ag-{}", m.handle)), crate::ctx::Target::Agent(m.handle.clone())));
     }
     let left = col().w(300.0).h_full().padding(12.0).gap(10.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(Button::new("New agent").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).on_press(|s: &mut State| { s.oc.ensure_catalog(); s.ws.edit_agent(None) }).build(k).key("ag-new"))
