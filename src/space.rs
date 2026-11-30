@@ -631,6 +631,33 @@ impl Ws {
         self.a_effort = m.effort.clone();
     }
 
+    /// Changes one agent's settings in place (from its right-click menu).
+    pub fn patch_agent(&mut self, handle: &str, f: impl FnOnce(&mut Member)) {
+        let Some(mut m) = self.board.members.iter().find(|m| m.handle == handle).cloned() else { return };
+        f(&mut m);
+        match work::save_agent(&m) {
+            Ok(()) => {
+                self.note = format!("Saved @{handle}");
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Hides the agent and archives its DM; saving an agent with the same handle brings both back.
+    pub fn delete_agent(&mut self, handle: &str) {
+        match work::delete_agent(handle) {
+            Ok(()) => {
+                self.note = format!("Deleted @{handle}");
+                if self.agent.as_deref() == Some(handle) {
+                    self.agent = None;
+                }
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
     pub fn save_agent(&mut self) {
         let handle = self.a_handle.text.trim().to_lowercase();
         if !work::valid_handle(&handle) {

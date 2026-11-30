@@ -214,6 +214,18 @@ pub fn save_agent(m: &Member) -> Result<(), String> {
     }
     let dm = format!("dm-{}", m.handle);
     let _ = c.execute("INSERT OR IGNORE INTO channels (name, kind, created_by, created_at) VALUES (?1, 'dm', ?2, ?3)", params![dm, HUMAN, now()]);
+    let _ = c.execute("UPDATE channels SET archived_at = NULL WHERE name = ?1", [&dm]);
+    Ok(())
+}
+
+/// Hides an agent and archives its DM channel; messages stay, and [`save_agent`] restores both.
+pub fn delete_agent(handle: &str) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    let n = c.execute("UPDATE members SET hidden = 1 WHERE handle = ?1 AND kind = 'agent'", [handle]).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("no agent @{handle}"));
+    }
+    c.execute("UPDATE channels SET archived_at = ?2 WHERE name = ?1", params![format!("dm-{handle}"), now()]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
