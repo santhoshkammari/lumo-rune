@@ -12,7 +12,7 @@ mod agents_view;
 pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextInput, glyphs};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
 use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
 
@@ -802,14 +802,15 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
 /// Enter sends; there is no send button (as in opencode-rune's composer).
 fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
     col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
-        .child(row().w_full().px(14.0).pt(12.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().px(6.0).pt(4.0).child(input.grow(1.0).min_w(0.0)))
         .child(row().w_full().px(8.0).pb(8.0).gap(2.0).center_y().children(tools).child(el().grow(1.0))
             .child(text("Enter to send · Shift+Enter new line").font(k.ty.small).color(k.c.text_faint)).child(el().w(6.0)))
 }
 
-/// The chat box's text field: plain (the box is its frame), roomy, and taller as lines are added.
-fn chat_input(edit: &TextEdit, placeholder: String) -> TextInput {
-    TextInput::new(edit).placeholder(placeholder).plain().height(52.0)
+/// The chat box's text field: plain (the box is its frame), wrapping onto new lines and
+/// growing with them up to 10 rows, then scrolling inside.
+fn chat_input(edit: &TextEdit, placeholder: String) -> TextArea {
+    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(1, 10).width(None)
 }
 
 /// A small toolbar button in the chat box, like Slack's @ and /.
@@ -883,19 +884,11 @@ fn center(s: &State, k: &Kit) -> El {
         Some(me @ (Pane::Gh(_) | Pane::Issue(_))) => remote_view(s, me, k),
         None => nothing_open(k),
     };
-    let mut c = col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
+    col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
         .child(row().w_full().h(40.0).px(4.0).center_y().min_w(0.0).child(tab_strip(s, k).grow(1.0).min_w(0.0)))
-        .child(col().grow(1.0).min_h(0.0).min_w(0.0).px(8.0).pb(8.0).child(body));
-    if !s.status.is_empty() {
-        c = c.child(row().w_full().h(26.0).px(14.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-            .child(dot(red()))
-            .child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).shrink().min_w(0.0).truncate())
-            .child(el().grow(1.0))
-            .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-                .label("Dismiss").on_press(|s: &mut State| s.status.clear()).build(k).key("status-x")));
-    }
-    c
+        .child(col().grow(1.0).min_h(0.0).min_w(0.0).px(8.0).pb(8.0).child(body))
 }
+
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.persist();

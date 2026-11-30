@@ -610,6 +610,13 @@ impl State {
         self.talk_draft.clear();
         let store = self.talk_store();
         let key = self.talk_key.clone();
+        if body == "/clear" {
+            // Set the conversation and its agent sessions aside; the next tag starts fresh ones.
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            convo::rename(&store, &key, &format!("{key}-cleared-{stamp}"));
+            self.talk.clear();
+            return;
+        }
         let github = match pane {
             Pane::Gh(n) => self.remote.github.clone().map(|g| (g, "pr", n)),
             Pane::Issue(n) => self.remote.github.clone().map(|g| (g, "issue", n)),
