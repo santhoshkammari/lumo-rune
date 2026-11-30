@@ -9,6 +9,7 @@ mod git;
 mod projects;
 mod prs;
 mod remote;
+mod rich;
 mod serve;
 mod session;
 mod space;
@@ -71,6 +72,7 @@ pub struct State {
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
+    peeked: Option<rich::Peek>,
 }
 
 /// What the right panel lists.
@@ -154,6 +156,12 @@ pub struct Item {
 }
 
 impl State {
+    /// Shows a file in the right panel (from a path link or image in a message).
+    fn peek(&mut self, path: PathBuf) {
+        self.peeked = Some(rich::Peek::open(path));
+        self.right.set_open(true);
+    }
+
     fn blank(config: PathBuf) -> State {
         State {
             config,
@@ -203,6 +211,7 @@ impl State {
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
+            peeked: None,
         }
     }
 
@@ -702,6 +711,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.detail.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
     s.ov.setup(waker.clone(), false);
+    rich::setup(waker.clone());
     s.ws.set_waker(waker);
     s.sync();
 }
