@@ -514,6 +514,8 @@ pub struct Fuel {
     pub prompts: i64,
     /// (model, tokens, calls), most tokens first.
     pub models: Vec<(String, i64, i64)>,
+    /// (OpenCode provider id, tokens, calls), most tokens first.
+    pub providers: Vec<(String, i64, i64)>,
     /// Tokens per hour of the range, oldest first.
     pub hours: Vec<i64>,
     pub error: Option<String>,
@@ -540,6 +542,9 @@ pub fn fuel(hours: i64) -> Fuel {
         let mut st = c.prepare(&format!("SELECT coalesce(json_extract(data,'$.model.id'),'?'), sum({tok}) t, count(*) FROM session_message
             WHERE type='assistant' AND time_created >= ?1 GROUP BY 1 ORDER BY t DESC LIMIT 10"))?;
         f.models = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = c.prepare(&format!("SELECT coalesce(json_extract(data,'$.model.providerID'),'?'), sum({tok}) t, count(*) FROM session_message
+            WHERE type='assistant' AND time_created >= ?1 GROUP BY 1 ORDER BY t DESC"))?;
+        f.providers = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut st = c.prepare(&format!("SELECT (time_created - ?1) / 3600000, sum({tok}) FROM session_message WHERE type='assistant' AND time_created >= ?1 GROUP BY 1"))?;
         f.hours = vec![0; hours.max(1) as usize];
         for row in st.query_map([since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
@@ -779,7 +784,11 @@ pub fn skills(_: ()) -> Vec<Skill> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
+    /// The ai-usage provider id, like `claude` or `github-copilot`.
+    pub id: String,
     pub provider: String,
+    /// Whether credentials for it exist.
+    pub configured: bool,
     pub plan: String,
     pub error: String,
     /// (window, used percent, reset at in unix seconds)
@@ -789,7 +798,9 @@ pub struct Usage {
 pub fn parse_usage(text: &str) -> Vec<Usage> {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let Some(list) = v["providers"].as_array() else { return vec![] };
-    list.iter().filter(|p| p["configured"].as_bool().unwrap_or(false)).map(|p| Usage {
+    list.iter().map(|p| Usage {
+        id: p["providerId"].as_str().unwrap_or("").to_string(),
+        configured: p["configured"].as_bool().unwrap_or(false),
         provider: p["providerName"].as_str().or(p["providerId"].as_str()).unwrap_or("").to_string(),
         plan: p["plan"].as_str().unwrap_or("").to_string(),
         error: p["error"].as_str().unwrap_or("").to_string(),
@@ -848,7 +859,9 @@ mod more_tests {
     #[test]
     fn usage_and_frontmatter_parse() {
         let u = parse_usage(r#"{"providers":[{"providerId":"claude","providerName":"Claude","configured":true,"plan":"pro","windows":{"5h":{"usedPercent":50.0,"resetAt":1000}}},{"providerId":"x","configured":false}]}"#);
-        assert_eq!(u.len(), 1);
+        assert_eq!(u.len(), 2, "unconfigured providers are kept so Settings can list them");
+        assert!(u[0].configured && !u[1].configured);
+        assert_eq!(u[1].id, "x");
         assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
         assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
     }

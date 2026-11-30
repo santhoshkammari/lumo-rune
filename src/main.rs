@@ -12,6 +12,7 @@ mod remote;
 mod ctx;
 mod palette;
 mod theme;
+mod providers;
 mod rich;
 mod serve;
 mod session;
@@ -245,6 +246,7 @@ impl State {
         let repo = arg.or(last).or_else(|| repos.first().cloned()).unwrap_or_default();
         let mut s = State { repos, active: repo.clone(), repo, ..State::blank(config) };
         s.theme = theme::Theme::load();
+        s.ws.providers = providers::Prefs::load();
         if !saved.left {
             s.left.toggle();
         }
