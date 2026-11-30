@@ -196,17 +196,27 @@ pub fn post(channel: i64, author: &str, body: &str) -> Result<i64, String> {
 }
 
 pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64, String> {
-    let c = open_at(db).map_err(|e| e.to_string())?;
+    post_meta(db, channel, author, body, "{}")
+}
+
+/// [`post_at`] with the message's `meta` JSON, like `{"woken":["fix"]}` for a dispatch that
+/// runs those agents' turns itself.
+pub fn post_meta(db: &Path, channel: i64, author: &str, body: &str, meta: &str) -> Result<i64, String> {
+    let mut c = open_at(db).map_err(|e| e.to_string())?;
+    // IMMEDIATE takes the write lock before reading MAX(id), so two processes posting at once
+    // cannot pick the same id.
+    let c = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let next: i64 = c.query_row(
         "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), \
          COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'messages.highest_id'), 0)) + 1",
         [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let tags = serde_json::to_string(&mentions(body)).unwrap_or_else(|_| "[]".into());
     c.execute(
-        "INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6)",
-        params![next, channel, author, body, tags, now()]).map_err(|e| e.to_string())?;
+        "INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![next, channel, author, body, tags, meta, now()]).map_err(|e| e.to_string())?;
     c.execute("INSERT INTO settings (key, value) VALUES ('messages.highest_id', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         [next.to_string()]).map_err(|e| e.to_string())?;
+    c.commit().map_err(|e| e.to_string())?;
     Ok(next)
 }
 
@@ -304,9 +314,109 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
     agents.iter().filter(|a| **a == "kiwi").map(|s| s.to_string()).collect()
 }
 
+/// Agent messages after the last human message in a channel; past this, agents tagging each
+/// other stop waking one another until a human speaks again.
+pub const MAX_AGENT_HOPS: usize = 8;
+
+/// [`run_agent`]'s error when the agent is already answering in that channel.
+pub const BUSY: &str = "already answering in this channel";
+
+/// The newest message id in a channel (0 when empty).
+pub fn last_message_id(channel: i64) -> i64 {
+    open().ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
+}
+
+/// Agents tagged by another agent's channel message who have not seen it yet: (handle, channel).
+/// An agent has seen a message when its latest turn started after it (`started`: the newest
+/// message id when the turn began), or, with no turn on record, when it spoke after it.
+/// Only the conversation since the last human message counts, capped at [`MAX_AGENT_HOPS`].
+pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64), i64>, running: &[(String, i64)]) -> Vec<(String, i64)> {
+    let Ok(c) = open_at(db) else { return vec![] };
+    let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
+        .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let channels: Vec<i64> = c.prepare("SELECT DISTINCT channel_id FROM messages WHERE created_at > ?1")
+        .and_then(|mut st| st.query_map([now() - 1800.0], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let mut out = vec![];
+    for ch in channels {
+        let human: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL", params![ch, HUMAN], |r| r.get(0)).unwrap_or(0);
+        if human == 0 {
+            continue;
+        }
+        let msgs: Vec<(i64, String, String, String)> = c.prepare("SELECT id, author, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND thread_id IS NULL AND id > ?2 ORDER BY id")
+            .and_then(|mut st| st.query_map(params![ch, human], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|rows| rows.filter_map(Result::ok).collect()))
+            .unwrap_or_default();
+        if msgs.len() >= MAX_AGENT_HOPS {
+            continue;
+        }
+        for (id, author, body, meta) in &msgs {
+            // A dispatch already ran the agents it names; waking them again would double the turn.
+            let woken: Vec<String> = serde_json::from_str::<serde_json::Value>(meta).ok()
+                .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+                .unwrap_or_default();
+            for t in mentions(body) {
+                if t == *author || woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
+                    continue;
+                }
+                let seen = match started.get(&(t.clone(), ch)) {
+                    Some(at) => at >= id,
+                    None => msgs.iter().any(|(later, a, _, _)| later > id && *a == t),
+                };
+                if !seen {
+                    out.push((t, ch));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A turn in flight for one agent in one channel, held across processes (the app and the
+/// board tools both run turns) so the same agent never answers the same channel twice at once.
+pub struct TurnLock(PathBuf);
+
+impl TurnLock {
+    fn path(handle: &str, channel: i64) -> PathBuf {
+        std::env::temp_dir().join(format!("lumo-turn-{handle}-{channel}.lock"))
+    }
+
+    /// None while another live process holds this agent's turn in this channel.
+    pub fn take(handle: &str, channel: i64) -> Option<Self> {
+        let path = Self::path(handle, channel);
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Some(Self(path));
+                }
+                Err(_) if turn_busy(handle, channel) => return None,
+                // The holder died without cleaning up: clear the stale lock and retry.
+                Err(_) => { let _ = std::fs::remove_file(&path); }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// True while a live process is running `handle`'s turn in `channel`.
+pub fn turn_busy(handle: &str, channel: i64) -> bool {
+    let pid = std::fs::read_to_string(TurnLock::path(handle, channel)).unwrap_or_default();
+    let pid = pid.trim();
+    !pid.is_empty() && Path::new("/proc").join(pid).exists()
+}
+
 /// One agent turn: the channel's messages since the agent last spoke go to its OpenCode session
 /// for this channel (created on first use), and the reply is posted back in the channel.
 pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, String> {
+    let Some(_lock) = TurnLock::take(handle, channel) else {
+        return Err(BUSY.into());
+    };
     let c = open_at(&deps.board_db).map_err(|e| e.to_string())?;
     let m: Member = c.query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = ?1"), [handle], member_row).map_err(|_| format!("no agent @{handle}"))?;
     let name: String = c.query_row("SELECT name FROM channels WHERE id = ?1", [channel], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -881,6 +991,46 @@ mod more_tests {
         assert_eq!(u[1].id, "x");
         assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
         assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
+    }
+
+    #[test]
+    fn turn_lock_blocks_a_second_turn() {
+        let ch = 900_000 + std::process::id() as i64;
+        let first = TurnLock::take("locktest", ch).expect("free lock");
+        assert!(turn_busy("locktest", ch));
+        assert!(TurnLock::take("locktest", ch).is_none(), "same agent, same channel, at once");
+        drop(first);
+        assert!(!turn_busy("locktest", ch));
+        assert!(TurnLock::take("locktest", ch).is_some());
+    }
+
+    #[test]
+    fn agent_tags_wake_unseen_agents_only() {
+        let dir = std::env::temp_dir().join(format!("lumo-wakes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("board.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL);
+             CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', hidden INTEGER DEFAULT 0);
+             INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('kiwi', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
+        let human = post_at(&db, 1, HUMAN, "@kiwi get joker talking").unwrap();
+        post_meta(&db, 1, "kiwi", "@joker your take?", r#"{"woken":["joker"]}"#).unwrap();
+        let ask = post_at(&db, 1, "joker", "chaos. @kiwi your take?").unwrap();
+        post_at(&db, 1, "kiwi", "Banter started").unwrap();
+        let mut started = std::collections::HashMap::new();
+        started.insert(("kiwi".to_string(), 1), human);
+        // Kiwi's turn began before joker asked, so kiwi is woken; joker was run by the dispatch.
+        assert_eq!(pending_wakes(&db, &started, &[]), vec![("kiwi".to_string(), 1)]);
+        assert!(pending_wakes(&db, &started, &[("kiwi".into(), 1)]).is_empty(), "a running agent is not woken twice");
+        started.insert(("kiwi".to_string(), 1), ask);
+        assert!(pending_wakes(&db, &started, &[]).is_empty(), "a turn that began after the tag has seen it");
+        for i in 0..MAX_AGENT_HOPS {
+            post_at(&db, 1, "joker", &format!("@kiwi {i}")).unwrap();
+        }
+        assert!(pending_wakes(&db, &std::collections::HashMap::new(), &[]).is_empty(), "hop cap stops agent ping-pong");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
