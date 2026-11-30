@@ -81,6 +81,31 @@ const CLI_TOOLS = [
     required: ["message"],
   },
   {
+    name: "dash",
+    description:
+      "The user's Dash task list (one task per outcome; group office|personal; type quick|today|anytime). " +
+      "action list (query, group, type, tag, view=archive), show (id: body and comments), add (title, body, " +
+      "group, type, tags), edit (id, title, body, group, type, add_tags, remove_tags), comment (id, comment: " +
+      "progress notes), archive (id, comment: what was done and where), restore (id). Use it to pick up, " +
+      "update and close tasks you are pointed at.",
+    properties: {
+      action: { type: "string", enum: ["list", "show", "add", "edit", "comment", "archive", "restore"] },
+      id: { type: "string", description: "Task id, e.g. 3098" },
+      title: { type: "string" },
+      body: { type: "string" },
+      group: { type: "string", enum: ["office", "personal"] },
+      type: { type: "string", enum: ["quick", "today", "anytime"] },
+      tags: { type: "string", description: "Comma separated, for add" },
+      add_tags: { type: "string" },
+      remove_tags: { type: "string" },
+      comment: { type: "string" },
+      query: { type: "string", description: "Text search, for list" },
+      tag: { type: "string", description: "Tag filter, for list" },
+      view: { type: "string", enum: ["tasks", "archive"] },
+    },
+    required: ["action"],
+  },
+  {
     name: "post_channel",
     description:
       "Post a message in a channel. Agents it @tags (or @all) are woken in the background; " +

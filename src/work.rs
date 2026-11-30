@@ -382,7 +382,7 @@ pub struct Task {
     pub updated: String,
 }
 
-fn dash(args: &[&str]) -> Result<String, String> {
+pub(crate) fn dash(args: &[&str]) -> Result<String, String> {
     let out = Command::new("dash").args(args).output().map_err(|e| format!("dash: {e}"))?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
@@ -413,6 +413,39 @@ pub fn add_task(title: &str, group: &str, kind: &str, tags: &str) -> Result<Stri
     let mut args = vec!["add", title, "-g", group, "-t", kind];
     if !tags.is_empty() {
         args.extend(["-T", tags]);
+    }
+    dash(&args)
+}
+
+/// Fields to change on a task; empty title or no tags leave those as they are.
+#[derive(Clone, Debug, Default)]
+pub struct TaskChange {
+    pub title: String,
+    pub body: String,
+    pub group: &'static str,
+    pub kind: &'static str,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+pub fn edit_task(id: u32, c: &TaskChange) -> Result<String, String> {
+    let id = id.to_string();
+    let mut args: Vec<&str> = vec!["edit", &id];
+    if !c.title.is_empty() {
+        args.extend(["--title", &c.title, "-b", &c.body]);
+    }
+    if !c.group.is_empty() {
+        args.extend(["-g", c.group]);
+    }
+    if !c.kind.is_empty() {
+        args.extend(["-t", c.kind]);
+    }
+    let (add, remove) = (c.add_tags.join(","), c.remove_tags.join(","));
+    if !add.is_empty() {
+        args.extend(["--add-tag", &add]);
+    }
+    if !remove.is_empty() {
+        args.extend(["--remove-tag", &remove]);
     }
     dash(&args)
 }
