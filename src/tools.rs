@@ -506,8 +506,9 @@ fn channel_markdown(ch: &ChannelRow, messages: &[Value]) -> String {
     if !ch.topic.is_empty() {
         out.push_str(&format!("{}\n\n", ch.topic));
     }
+    let when = |m: &Value| m["at"].as_f64().map(|t| { let (time, date) = work::local_clock(t as i64); format!("{date} {time}") }).unwrap_or_default();
     let line = |m: &Value, depth: &str| format!("{depth}**@{}** · {}\n\n{depth}{}\n\n",
-        m["author"].as_str().unwrap_or(""), m["at"], m["body"].as_str().unwrap_or("").replace('\n', &format!("\n{depth}")));
+        m["author"].as_str().unwrap_or(""), when(m), m["body"].as_str().unwrap_or("").replace('\n', &format!("\n{depth}")));
     for m in messages {
         out.push_str(&line(m, ""));
         for r in m["replies"].as_array().into_iter().flatten() {
