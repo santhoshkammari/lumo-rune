@@ -11,6 +11,7 @@ mod prs;
 mod remote;
 mod ctx;
 mod palette;
+mod theme;
 mod rich;
 mod serve;
 mod session;
@@ -82,6 +83,7 @@ pub struct State {
     ctx: Option<ctx::Ctx>,
     /// The Ctrl+K search, while open.
     palette: Option<palette::Palette>,
+    theme: theme::Theme,
 }
 
 /// What the right panel lists.
@@ -225,6 +227,7 @@ impl State {
             peeked: None,
             ctx: None,
             palette: None,
+            theme: theme::Theme::default(),
         }
     }
 
@@ -241,6 +244,7 @@ impl State {
         let last = saved.repo.filter(|p| repos.contains(p));
         let repo = arg.or(last).or_else(|| repos.first().cloned()).unwrap_or_default();
         let mut s = State { repos, active: repo.clone(), repo, ..State::blank(config) };
+        s.theme = theme::Theme::load();
         if !saved.left {
             s.left.toggle();
         }

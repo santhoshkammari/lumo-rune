@@ -74,7 +74,7 @@ fn candidates(s: &State) -> Vec<Hit> {
         ("Agents", "Agent sessions", Space::Agents), ("Code", "Changes, stage and commit", Space::Code), ("Settings", "Agents, skills, usage, fuel", Space::Settings)] {
         v.push(hit("Go to", name.into(), sub.into(), Go::Space(space)));
     }
-    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel)] {
+    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel), ("Appearance", Tab::Appearance)] {
         v.push(hit("Settings", format!("Settings: {name}"), String::new(), Go::Tab(tab)));
     }
     for p in &s.repos {
@@ -149,8 +149,7 @@ pub fn run(s: &mut State, go: Go) {
             }
         }
         Go::Tab(tab) => {
-            s.ws.space = Space::Settings;
-            s.ws.tab = tab;
+            s.ws.open_tab(tab);
         }
         Go::Folder(p) => {
             s.ws.space = Space::Code;

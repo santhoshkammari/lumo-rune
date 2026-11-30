@@ -654,7 +654,7 @@ fn effort_picker(s: &State, k: &Kit) -> El {
 fn settings_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let mut tabs = row().gap(4.0);
-    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel")] {
+    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel"), (Tab::Appearance, "Appearance")] {
         tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| s.ws.open_tab(t)));
     }
     let body = match ws.tab {
@@ -662,10 +662,60 @@ fn settings_view(s: &State, k: &Kit) -> El {
         Tab::Skills => skills_view(s, k),
         Tab::Usage => usage_view(s, k),
         Tab::Fuel => fuel_view(s, k),
+        Tab::Appearance => appearance_view(s, k),
     };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Settings".into(), String::new(), k).child(tabs))
         .child(body)
+}
+
+fn swatch_row(colors: [Color; 3], k: &Kit) -> El {
+    let mut r = row().gap(4.0);
+    for c in colors {
+        r = r.child(el().w(18.0).h(18.0).radius(9.0).fill(c).border(1.0, k.c.border_weak));
+    }
+    r
+}
+
+/// Settings > Appearance: preset themes as cards, and a custom theme from three colours.
+fn appearance_view(s: &State, k: &Kit) -> El {
+    use crate::theme::{self, CUSTOM, PRESETS};
+    let t = &s.theme;
+    let mut grid = row().w_full().gap(10.0).flex_wrap();
+    for p in PRESETS {
+        let on = t.id == p.id;
+        let id = p.id;
+        grid = grid.child(col().key(format!("th-{id}")).w(150.0).padding(12.0).gap(10.0).radius(k.radius.md)
+            .fill(k.c.layer_01).border(if on { 2.0 } else { 1.0 }, if on { k.c.border_focus } else { k.c.border_weak })
+            .hover(k.c.layer_02).on_press(move |s: &mut State| {
+                if let Err(e) = s.theme.pick(id) { s.status = e; }
+            })
+            .child(swatch_row(theme::swatches(p), k))
+            .child(row().gap(6.0).center_y().child(text(p.name).font(k.ty.ui_medium).color(k.c.text_base))
+                .children(on.then(|| icon(&glyphs::CHECK, 13.0).color(k.c.icon_base)))));
+    }
+    let pickers: [fn(&mut State) -> &mut TextEdit; 3] = [|s| &mut s.theme.custom[0], |s| &mut s.theme.custom[1], |s| &mut s.theme.custom[2]];
+    let mut fields = row().w_full().gap(10.0).center_y();
+    for (i, (label, pick)) in ["Background", "Text", "Accent"].into_iter().zip(pickers).enumerate() {
+        fields = fields.child(field(&t.custom[i], label, pick).build(k).key(format!("th-c{i}")).w(150.0));
+    }
+    let preview = theme::parse_seed([&t.custom[0].text, &t.custom[1].text, &t.custom[2].text]).map(|seed| [seed.bg, seed.fg, seed.accent]);
+    let custom_on = t.id == CUSTOM;
+    let apply = Button::new(if custom_on { "Update custom" } else { "Use custom" }.to_string())
+        .variant(ButtonVariant::Neutral).control_size(ControlSize::Small).disabled(preview.is_none())
+        .on_press(|s: &mut State| if let Err(e) = s.theme.save_custom() { s.status = e; })
+        .build(k).key("th-apply");
+    let custom = col().w_full().padding(14.0).gap(12.0).radius(k.radius.md).fill(k.c.layer_01)
+        .border(if custom_on { 2.0 } else { 1.0 }, if custom_on { k.c.border_focus } else { k.c.border_weak })
+        .child(row().gap(8.0).center_y().child(text("Custom").font(k.ty.ui_medium).color(k.c.text_base))
+            .children(preview.map(|c| swatch_row(c, k))))
+        .child(fields.child(apply))
+        .child(caption(if preview.is_some() { "Hex colours, like #1b1d22. Light text on a dark background gives a dark theme." } else { "Each colour must be a hex value like #1b1d22." }, k));
+    col().grow(1.0).w_full().min_h(0.0)
+        .child(col().w_full().padding(18.0).gap(16.0)
+            .child(caption("Theme", k)).child(grid)
+            .child(custom)
+            .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn skills_view(s: &State, k: &Kit) -> El {
