@@ -339,7 +339,7 @@ fn plan_dispatch(db: &Path, d: &Dispatch) -> Result<(Plan, Option<i64>), String>
         None => tagged_agents(&c, ch.id, &d.from, &body)?,
     };
     drop(c);
-    let id = work::post_at(db, ch.id, &d.from, &body)?;
+    let id = work::post_meta(db, ch.id, &d.from, &body, &json!({ "woken": handles }).to_string())?;
     Ok((Plan::Turns { channel: ch.id, handles }, Some(id)))
 }
 
@@ -377,6 +377,9 @@ fn spawn_turns(plan: &Plan, message: &str) -> Result<(), String> {
 /// One board turn; a failure is posted in the channel so the asker sees it.
 fn agent_turn(deps: &TurnDeps, handle: &str, channel: i64) -> Result<String, String> {
     work::run_agent(handle, channel, deps).inspect_err(|e| {
+        if e == work::BUSY {
+            return;
+        }
         let _ = work::post_at(&deps.board_db, channel, handle, &format!("⚠️ my turn failed: {e}"));
     })
 }

@@ -100,6 +100,8 @@ pub struct Ws {
     pub draft: TextEdit,
     pub mention_pick: usize,
     pub running: Vec<(String, i64)>,
+    /// The newest message id when each agent's latest turn in a channel began.
+    pub turn_started: std::collections::HashMap<(String, i64), i64>,
     done_tx: Sender<AgentDone>,
     done_rx: Receiver<AgentDone>,
     waker: Option<Waker>,
@@ -188,6 +190,7 @@ impl Default for Ws {
             draft: TextEdit::new(""),
             mention_pick: 0,
             running: vec![],
+            turn_started: Default::default(),
             done_tx,
             done_rx,
             waker: None,
@@ -512,6 +515,7 @@ impl Ws {
             return;
         }
         self.running.push((handle.clone(), channel));
+        self.turn_started.insert((handle.clone(), channel), work::last_message_id(channel));
         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
@@ -741,11 +745,17 @@ impl Ws {
         }
         while let Ok((handle, ch, r)) = self.done_rx.try_recv() {
             self.running.retain(|x| *x != (handle.clone(), ch));
-            if let Err(e) = r {
+            if let Some(e) = r.as_ref().err().filter(|e| e.as_str() != work::BUSY) {
                 let _ = work::post(ch, &handle, &format!("⚠️ my turn failed: {e}"));
             }
             self.reload_board();
             changed = true;
+        }
+        if changed && !work::board_service_up() {
+            // An agent that tags another in its reply wakes it, as a human's tag would.
+            for (handle, ch) in work::pending_wakes(&work::board_db(), &self.turn_started, &self.running) {
+                self.start_agent(handle, ch);
+            }
         }
         while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
             self.talking.retain(|x| *x != (key.clone(), handle.clone()));
