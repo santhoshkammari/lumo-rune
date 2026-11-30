@@ -157,7 +157,10 @@ fn linkify_line(line: &str) -> String {
         let end = rest.find(|c: char| c.is_whitespace() || c == '`').unwrap_or(rest.len());
         let token = &rest[..end];
         let (word, tail) = trim_trailing(token);
-        if looks_like_path(word) {
+        if is_channel_tag(word) {
+            out.push_str(&format!("[{word}](lumo:channel/{})", &word[1..]));
+            out.push_str(tail);
+        } else if looks_like_path(word) {
             out.push_str(&path_link(word));
             out.push_str(tail);
         } else {
@@ -166,6 +169,12 @@ fn linkify_line(line: &str) -> String {
         rest = &rest[end..];
     }
     out
+}
+
+/// `#name` naming a channel: a letter first, so `#3087` issue numbers stay text.
+fn is_channel_tag(token: &str) -> bool {
+    let Some(name) = token.strip_prefix('#') else { return false };
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn image_for(src: &str) -> Option<Image> {
@@ -182,6 +191,9 @@ fn image_for(src: &str) -> Option<Image> {
 }
 
 fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if let Some(name) = url.strip_prefix("lumo:channel/") {
+        return s.ws.open_channel_named(name);
+    }
     match local_path(url) {
         Some(path) => s.peek(path),
         None => {
@@ -253,6 +265,11 @@ mod tests {
     fn fenced_blocks_untouched() {
         let body = "```\n/tmp/a.rs\n```";
         assert_eq!(linkify(body), body);
+    }
+
+    #[test]
+    fn channel_tags_link_but_issue_numbers_do_not() {
+        assert_eq!(linkify("see #lumo-rune, not #3087"), "see [#lumo-rune](lumo:channel/lumo-rune), not #3087");
     }
 
     #[test]
