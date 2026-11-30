@@ -136,6 +136,9 @@ pub struct Ws {
     pub skill_search: TextEdit,
     pub usage: Result<Vec<Usage>, String>,
     pub usage_load: Latest<Result<Vec<Usage>, String>>,
+    /// Which fuel providers are on and shown in the sidebar.
+    pub providers: crate::providers::Prefs,
+    pub provider_new: TextEdit,
     pub chat: Vec<convo::Note>,
     pub chat_draft: TextEdit,
     /// The sidebar card's 24h fuel, refreshed each minute.
@@ -214,6 +217,8 @@ impl Default for Ws {
             skill_search: TextEdit::new(""),
             usage: Ok(vec![]),
             usage_load: Latest::default(),
+            providers: crate::providers::Prefs::default(),
+            provider_new: TextEdit::new(""),
             chat: convo::load(&chat_dir(), CHAT),
             chat_draft: TextEdit::new(""),
             card: Fuel::default(),
@@ -270,7 +275,12 @@ impl Ws {
             Tab::Agents => self.reload_board(),
             Tab::Skills if self.skills.is_empty() => self.skills_load.request((), work::skills),
             Tab::Usage => self.usage_load.request((), work::usage),
-            Tab::Fuel => self.reload_fuel(),
+            Tab::Fuel => {
+                self.reload_fuel();
+                if !self.usage_load.is_pending() && !self.usage.as_ref().is_ok_and(|u| !u.is_empty()) {
+                    self.usage_load.request((), work::usage);
+                }
+            }
             _ => {}
         }
     }
