@@ -12,6 +12,7 @@ mod remote;
 mod serve;
 mod session;
 mod space;
+mod tools;
 mod view;
 mod work;
 
@@ -774,10 +775,34 @@ fn on_key(s: &mut State, e: &KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
+/// Prints a CLI result and exits: the text on stdout, or the error on stderr with status 1.
+fn finish(result: Result<String, String>) -> ! {
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("serve") {
-        serve::run();
-        return;
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("serve") => {
+            serve::run();
+            return;
+        }
+        Some("tool") => {
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            finish(tools::run_cli(args.get(2).map(String::as_str).unwrap_or(""), &input));
+        }
+        Some("turn") => finish(tools::run_turn_cli(&args[2..])),
+        _ => {}
     }
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),

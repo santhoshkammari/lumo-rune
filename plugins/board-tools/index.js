@@ -9,6 +9,10 @@
 // tool to sessions the DB says are board agents — every other session never
 // sees it — and hands it back to ws-vision's plugin when that board answers
 // for the session.
+//
+// It also serves lumo_ls, lumo_dispatch, lumo_post_channel, lumo_read_channel,
+// lumo_update_agent and lumo_export_channel to every session. Those run
+// `lumo-rune tool <name>` (src/tools.rs), so board.db logic lives in one place.
 
 const HUMAN = "santhosh";
 const MAX_AGENTS = 30;
@@ -20,6 +24,111 @@ const HANDLE = /^[a-z][a-z0-9_-]{1,31}$/;
 const GROUP_MENTIONS = new Set(["agents", "here", "all"]);
 const MENTION = /(?<![\w@])@([a-z][a-z0-9_-]{0,31})/g;
 const CACHE_MS = 30000;
+const DEFAULT_LUMO_BIN = `${process.env.HOME}/.cargo/bin/lumo-rune`;
+const TOOL_TIMEOUT_MS = 15 * 60 * 1000;
+
+// Runs `lumo-rune tool <name>` with the input as JSON on stdin; the Rust side does the work.
+async function lumoTool(bin, name, input) {
+  const { spawn } = await import("node:child_process");
+  return await new Promise((resolve) => {
+    const child = spawn(bin, ["tool", name], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    const timer = setTimeout(() => child.kill(), TOOL_TIMEOUT_MS);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      resolve({ content: `⚠️ could not run ${bin}: ${e.message}` });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ content: code === 0 ? out.trim() : `⚠️ ${err.trim() || `lumo-rune tool ${name} failed`}` });
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+// The board tools served by the Rust CLI: name, description, JSON schema.
+const CLI_TOOLS = [
+  {
+    name: "ls",
+    description:
+      "List the board, like ls. No arguments: every channel and agent. channel: that channel and " +
+      "the full card of each agent in it. agent: that agent's full card (persona, model, effort, " +
+      "OpenCode agent, directory, channels, sessions).",
+    properties: {
+      channel: { type: "string", description: "Channel name or id (optional)" },
+      agent: { type: "string", description: "Agent handle (optional)" },
+    },
+    required: [],
+  },
+  {
+    name: "dispatch",
+    description:
+      "Send a message to an agent, a channel or an OpenCode session. channel + agent: posts in the " +
+      "channel tagging the agent and wakes it there. agent only: goes to the agent's DM. channel only: " +
+      "posts and wakes whoever the message @tags. session_id: straight into that session (for side " +
+      "discussions). Give at least one of channel, agent, session_id. background (default true) returns " +
+      "once the message is posted; false waits for the replies.",
+    properties: {
+      message: { type: "string", description: "What to say" },
+      channel: { type: "string", description: "Channel name or id (optional)" },
+      agent: { type: "string", description: "Agent handle (optional)" },
+      session_id: { type: "string", description: "OpenCode session id, ses_... (optional)" },
+      background: { type: "boolean", description: "Default true: do not wait for the reply" },
+    },
+    required: ["message"],
+  },
+  {
+    name: "post_channel",
+    description:
+      "Post a message in a channel. Agents it @tags (or @all) are woken in the background; " +
+      "untagged messages wake nobody.",
+    properties: {
+      channel: { type: "string", description: "Channel name or id" },
+      message: { type: "string", description: "What to post" },
+    },
+    required: ["channel", "message"],
+  },
+  {
+    name: "read_channel",
+    description:
+      "Read a channel's messages with author, @mentions, time and thread replies, newest last. " +
+      "limit = how many (default 10); skip = how many of the newest to leave out (default 0). " +
+      "Read 3, then skip=3 limit=3 for the three before them. `more` says if older ones exist.",
+    properties: {
+      channel: { type: "string", description: "Channel name or id" },
+      limit: { type: "integer", description: "How many messages (default 10, max 200)" },
+      skip: { type: "integer", description: "Newest messages to leave out (default 0)" },
+    },
+    required: ["channel"],
+  },
+  {
+    name: "update_agent",
+    description:
+      "Edit an agent's card on the board. fields may hold display, persona, model (provider/model), " +
+      "effort, agent (OpenCode agent), directory, role, hidden (bool), channels_add and " +
+      "channels_remove (lists of channels). Returns the updated card; see it first with lumo_ls.",
+    properties: {
+      agent: { type: "string", description: "Agent handle" },
+      fields: { type: "object", description: "Card fields to change" },
+    },
+    required: ["agent", "fields"],
+  },
+  {
+    name: "export_channel",
+    description:
+      "Export a channel's whole history, threads included, as json or md. Returns the file path; " +
+      "without a path it goes to ~/.config/lumo/exports/.",
+    properties: {
+      channel: { type: "string", description: "Channel name or id" },
+      format: { type: "string", enum: ["json", "md"], description: "Default md" },
+      path: { type: "string", description: "Output file (optional)" },
+    },
+    required: ["channel"],
+  },
+];
 
 async function openDb(path) {
   // Node build of opencode: node:sqlite. Bun build (the local CLI): bun:sqlite.
@@ -115,6 +224,7 @@ export default {
     const boardUrls = Array.isArray(options?.boardUrls) && options.boardUrls.length
       ? options.boardUrls.map((u) => String(u))
       : DEFAULT_BOARD_URLS;
+    const lumoBin = typeof options?.lumoBin === "string" && options.lumoBin ? options.lumoBin : DEFAULT_LUMO_BIN;
     const cache = new Map(); // sessionID -> { ok: boolean, at: ms }
 
     async function boardSays(url, sessionID) {
@@ -157,6 +267,20 @@ export default {
 
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "lumo", description: "lumo-rune board tools" });
+      for (const tool of CLI_TOOLS) {
+        editor.add({
+          name: tool.name,
+          description: tool.description,
+          input: { type: "object", properties: tool.properties, required: tool.required, additionalProperties: false },
+          options: { namespace: "lumo", codemode: false },
+          execute: async (input, context) => {
+            const from = (await askerHandleFor(context.sessionID)) || "opencode";
+            if (tool.name === "post_channel")
+              return lumoTool(lumoBin, "dispatch", { ...input, from, background: true });
+            return lumoTool(lumoBin, tool.name, { ...input, from });
+          },
+        });
+      }
       editor.add({
         name: "create_agent",
         description:
