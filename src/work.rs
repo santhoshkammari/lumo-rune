@@ -42,7 +42,7 @@ pub fn board_db() -> PathBuf {
     std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("ws-vision/.run/board.db"))
 }
 
-fn opencode_db() -> PathBuf {
+pub(crate) fn opencode_db() -> PathBuf {
     dirs_home().join(".local/share/opencode/opencode.db")
 }
 
@@ -50,7 +50,7 @@ fn dirs_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -68,6 +68,10 @@ pub struct Member {
     pub agent: String,
     /// Reasoning effort (the model variant); "" = the model's default.
     pub effort: String,
+    /// Permission level from [`crate::access::LEVELS`]; "" = OpenCode's config.
+    pub permission: String,
+    /// Comma-separated tools turned off for this agent.
+    pub tools_off: String,
 }
 
 impl Member {
@@ -77,11 +81,12 @@ impl Member {
     }
 }
 
-const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
+pub(crate) const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,''), COALESCE(permission,''), COALESCE(tools_off,'')";
 
-fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
+pub(crate) fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
     Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
-                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
+                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)?,
+                permission: r.get(8)?, tools_off: r.get(9)? })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,13 +115,17 @@ pub struct Board {
     pub error: Option<String>,
 }
 
-fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
     if c.prepare("SELECT agent, effort FROM members LIMIT 0").is_err() {
         let _ = c.execute("ALTER TABLE members ADD COLUMN agent TEXT DEFAULT ''", []);
         let _ = c.execute("ALTER TABLE members ADD COLUMN effort TEXT DEFAULT ''", []);
+    }
+    if c.prepare("SELECT permission, tools_off FROM members LIMIT 0").is_err() {
+        let _ = c.execute("ALTER TABLE members ADD COLUMN permission TEXT DEFAULT ''", []);
+        let _ = c.execute("ALTER TABLE members ADD COLUMN tools_off TEXT DEFAULT ''", []);
     }
     Ok(c)
 }
@@ -187,33 +196,91 @@ pub fn post(channel: i64, author: &str, body: &str) -> Result<i64, String> {
 }
 
 pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64, String> {
-    let c = open_at(db).map_err(|e| e.to_string())?;
+    post_meta(db, channel, author, body, "{}")
+}
+
+/// [`post_at`] with the message's `meta` JSON, like `{"woken":["fix"]}` for a dispatch that
+/// runs those agents' turns itself.
+pub fn post_meta(db: &Path, channel: i64, author: &str, body: &str, meta: &str) -> Result<i64, String> {
+    let mut c = open_at(db).map_err(|e| e.to_string())?;
+    // IMMEDIATE takes the write lock before reading MAX(id), so two processes posting at once
+    // cannot pick the same id.
+    let c = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let next: i64 = c.query_row(
         "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages), 0), \
          COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'messages.highest_id'), 0)) + 1",
         [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let tags = serde_json::to_string(&mentions(body)).unwrap_or_else(|_| "[]".into());
     c.execute(
-        "INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6)",
-        params![next, channel, author, body, tags, now()]).map_err(|e| e.to_string())?;
+        "INSERT INTO messages (id, channel_id, author, body, mentions, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![next, channel, author, body, tags, meta, now()]).map_err(|e| e.to_string())?;
     c.execute("INSERT INTO settings (key, value) VALUES ('messages.highest_id', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         [next.to_string()]).map_err(|e| e.to_string())?;
+    c.commit().map_err(|e| e.to_string())?;
     Ok(next)
+}
+
+/// A value from board.db's `settings` table.
+pub fn setting(key: &str) -> Option<String> {
+    let c = open().ok()?;
+    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+}
+
+pub fn set_setting(key: &str, value: &str) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A message found by [`search_messages`], with the channel it is in.
+pub struct Found {
+    pub channel_id: i64,
+    pub channel: String,
+    pub author: String,
+    pub body: String,
+}
+
+/// Newest messages whose text contains `q` (case-insensitive), in live channels.
+pub fn search_messages(q: &str, limit: usize) -> Vec<Found> {
+    let Ok(c) = open() else { return vec![] };
+    let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let Ok(mut st) = c.prepare("SELECT m.channel_id, ch.name, m.author, m.body FROM messages m JOIN channels ch ON ch.id = m.channel_id
+        WHERE ch.archived_at IS NULL AND m.body LIKE ?1 ESCAPE '\\' ORDER BY m.id DESC LIMIT ?2") else { return vec![] };
+    st.query_map(params![like, limit as i64], |r| Ok(Found { channel_id: r.get(0)?, channel: r.get(1)?, author: r.get(2)?, body: r.get(3)? }))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
 pub fn save_agent(m: &Member) -> Result<(), String> {
     let c = open().map_err(|e| e.to_string())?;
     c.execute(
-        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, permission, tools_off, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory,
-           agent = excluded.agent, effort = excluded.effort, hidden = 0",
-        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, HUMAN, now()]).map_err(|e| e.to_string())?;
+           agent = excluded.agent, effort = excluded.effort, permission = excluded.permission, tools_off = excluded.tools_off, hidden = 0",
+        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, m.permission, m.tools_off, HUMAN, now()]).map_err(|e| e.to_string())?;
+    if crate::access::sync(m)? {
+        std::thread::spawn(crate::access::reload_opencode);
+    }
     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
     if let Some(g) = general {
         let _ = c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![g, m.handle]);
     }
     let dm = format!("dm-{}", m.handle);
     let _ = c.execute("INSERT OR IGNORE INTO channels (name, kind, created_by, created_at) VALUES (?1, 'dm', ?2, ?3)", params![dm, HUMAN, now()]);
+    let _ = c.execute("UPDATE channels SET archived_at = NULL WHERE name = ?1", [&dm]);
+    Ok(())
+}
+
+/// Hides an agent and archives its DM channel; messages stay, and [`save_agent`] restores both.
+pub fn delete_agent(handle: &str) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    let n = c.execute("UPDATE members SET hidden = 1 WHERE handle = ?1 AND kind = 'agent'", [handle]).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("no agent @{handle}"));
+    }
+    c.execute("UPDATE channels SET archived_at = ?2 WHERE name = ?1", params![format!("dm-{handle}"), now()]).map_err(|e| e.to_string())?;
+    crate::access::remove(handle);
     Ok(())
 }
 
@@ -247,9 +314,109 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
     agents.iter().filter(|a| **a == "kiwi").map(|s| s.to_string()).collect()
 }
 
+/// Agent messages after the last human message in a channel; past this, agents tagging each
+/// other stop waking one another until a human speaks again.
+pub const MAX_AGENT_HOPS: usize = 8;
+
+/// [`run_agent`]'s error when the agent is already answering in that channel.
+pub const BUSY: &str = "already answering in this channel";
+
+/// The newest message id in a channel (0 when empty).
+pub fn last_message_id(channel: i64) -> i64 {
+    open().ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
+}
+
+/// Agents tagged by another agent's channel message who have not seen it yet: (handle, channel).
+/// An agent has seen a message when its latest turn started after it (`started`: the newest
+/// message id when the turn began), or, with no turn on record, when it spoke after it.
+/// Only the conversation since the last human message counts, capped at [`MAX_AGENT_HOPS`].
+pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64), i64>, running: &[(String, i64)]) -> Vec<(String, i64)> {
+    let Ok(c) = open_at(db) else { return vec![] };
+    let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
+        .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let channels: Vec<i64> = c.prepare("SELECT DISTINCT channel_id FROM messages WHERE created_at > ?1")
+        .and_then(|mut st| st.query_map([now() - 1800.0], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let mut out = vec![];
+    for ch in channels {
+        let human: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL", params![ch, HUMAN], |r| r.get(0)).unwrap_or(0);
+        if human == 0 {
+            continue;
+        }
+        let msgs: Vec<(i64, String, String, String)> = c.prepare("SELECT id, author, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND thread_id IS NULL AND id > ?2 ORDER BY id")
+            .and_then(|mut st| st.query_map(params![ch, human], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|rows| rows.filter_map(Result::ok).collect()))
+            .unwrap_or_default();
+        if msgs.len() >= MAX_AGENT_HOPS {
+            continue;
+        }
+        for (id, author, body, meta) in &msgs {
+            // A dispatch already ran the agents it names; waking them again would double the turn.
+            let woken: Vec<String> = serde_json::from_str::<serde_json::Value>(meta).ok()
+                .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+                .unwrap_or_default();
+            for t in mentions(body) {
+                if t == *author || woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
+                    continue;
+                }
+                let seen = match started.get(&(t.clone(), ch)) {
+                    Some(at) => at >= id,
+                    None => msgs.iter().any(|(later, a, _, _)| later > id && *a == t),
+                };
+                if !seen {
+                    out.push((t, ch));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A turn in flight for one agent in one channel, held across processes (the app and the
+/// board tools both run turns) so the same agent never answers the same channel twice at once.
+pub struct TurnLock(PathBuf);
+
+impl TurnLock {
+    fn path(handle: &str, channel: i64) -> PathBuf {
+        std::env::temp_dir().join(format!("lumo-turn-{handle}-{channel}.lock"))
+    }
+
+    /// None while another live process holds this agent's turn in this channel.
+    pub fn take(handle: &str, channel: i64) -> Option<Self> {
+        let path = Self::path(handle, channel);
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Some(Self(path));
+                }
+                Err(_) if turn_busy(handle, channel) => return None,
+                // The holder died without cleaning up: clear the stale lock and retry.
+                Err(_) => { let _ = std::fs::remove_file(&path); }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// True while a live process is running `handle`'s turn in `channel`.
+pub fn turn_busy(handle: &str, channel: i64) -> bool {
+    let pid = std::fs::read_to_string(TurnLock::path(handle, channel)).unwrap_or_default();
+    let pid = pid.trim();
+    !pid.is_empty() && Path::new("/proc").join(pid).exists()
+}
+
 /// One agent turn: the channel's messages since the agent last spoke go to its OpenCode session
 /// for this channel (created on first use), and the reply is posted back in the channel.
 pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, String> {
+    let Some(_lock) = TurnLock::take(handle, channel) else {
+        return Err(BUSY.into());
+    };
     let c = open_at(&deps.board_db).map_err(|e| e.to_string())?;
     let m: Member = c.query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = ?1"), [handle], member_row).map_err(|_| format!("no agent @{handle}"))?;
     let name: String = c.query_row("SELECT name FROM channels WHERE id = ?1", [channel], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -272,15 +439,19 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!(
-            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nIf a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
+            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_dispatch / lumo_post_channel (message an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
             m.handle, m.display, m.persona));
     }
     prompt.push_str(&lines.join("\n"));
     let workspace = deps.workspace.to_string_lossy().to_string();
     let dir = if m.directory.is_empty() { workspace } else { m.directory.clone() };
     let title = session.is_none().then(|| format!("{}_{name}", m.display));
+    // Keep the agent file in step even when the agent was changed outside Lumo's Settings.
+    if crate::access::sync(&m)? {
+        crate::access::reload_opencode();
+    }
     let (reply, sid) = opencode_turn(
-        &dir, &m.model_ref(), &m.agent, session.as_deref().or(pre_session.as_deref()),
+        &dir, &m.model_ref(), &crate::access::run_as(&m), session.as_deref().or(pre_session.as_deref()),
         title.as_deref(), &prompt, &deps.opencode,
     )?;
     if session.is_none() && !sid.is_empty() {
@@ -382,7 +553,7 @@ pub struct Task {
     pub updated: String,
 }
 
-fn dash(args: &[&str]) -> Result<String, String> {
+pub(crate) fn dash(args: &[&str]) -> Result<String, String> {
     let out = Command::new("dash").args(args).output().map_err(|e| format!("dash: {e}"))?;
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
@@ -417,6 +588,39 @@ pub fn add_task(title: &str, group: &str, kind: &str, tags: &str) -> Result<Stri
     dash(&args)
 }
 
+/// Fields to change on a task; empty title or no tags leave those as they are.
+#[derive(Clone, Debug, Default)]
+pub struct TaskChange {
+    pub title: String,
+    pub body: String,
+    pub group: &'static str,
+    pub kind: &'static str,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+pub fn edit_task(id: u32, c: &TaskChange) -> Result<String, String> {
+    let id = id.to_string();
+    let mut args: Vec<&str> = vec!["edit", &id];
+    if !c.title.is_empty() {
+        args.extend(["--title", &c.title, "-b", &c.body]);
+    }
+    if !c.group.is_empty() {
+        args.extend(["-g", c.group]);
+    }
+    if !c.kind.is_empty() {
+        args.extend(["-t", c.kind]);
+    }
+    let (add, remove) = (c.add_tags.join(","), c.remove_tags.join(","));
+    if !add.is_empty() {
+        args.extend(["--add-tag", &add]);
+    }
+    if !remove.is_empty() {
+        args.extend(["--remove-tag", &remove]);
+    }
+    dash(&args)
+}
+
 pub fn archive_task(id: u32) -> Result<String, String> {
     dash(&["archive", &id.to_string(), "-c", "done in Lumo"])
 }
@@ -437,6 +641,8 @@ pub struct Fuel {
     pub prompts: i64,
     /// (model, tokens, calls), most tokens first.
     pub models: Vec<(String, i64, i64)>,
+    /// (OpenCode provider id, tokens, calls), most tokens first.
+    pub providers: Vec<(String, i64, i64)>,
     /// Tokens per hour of the range, oldest first.
     pub hours: Vec<i64>,
     pub error: Option<String>,
@@ -463,6 +669,9 @@ pub fn fuel(hours: i64) -> Fuel {
         let mut st = c.prepare(&format!("SELECT coalesce(json_extract(data,'$.model.id'),'?'), sum({tok}) t, count(*) FROM session_message
             WHERE type='assistant' AND time_created >= ?1 GROUP BY 1 ORDER BY t DESC LIMIT 10"))?;
         f.models = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = c.prepare(&format!("SELECT coalesce(json_extract(data,'$.model.providerID'),'?'), sum({tok}) t, count(*) FROM session_message
+            WHERE type='assistant' AND time_created >= ?1 GROUP BY 1 ORDER BY t DESC"))?;
+        f.providers = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut st = c.prepare(&format!("SELECT (time_created - ?1) / 3600000, sum({tok}) FROM session_message WHERE type='assistant' AND time_created >= ?1 GROUP BY 1"))?;
         f.hours = vec![0; hours.max(1) as usize];
         for row in st.query_map([since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
@@ -702,7 +911,11 @@ pub fn skills(_: ()) -> Vec<Skill> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
+    /// The ai-usage provider id, like `claude` or `github-copilot`.
+    pub id: String,
     pub provider: String,
+    /// Whether credentials for it exist.
+    pub configured: bool,
     pub plan: String,
     pub error: String,
     /// (window, used percent, reset at in unix seconds)
@@ -712,7 +925,9 @@ pub struct Usage {
 pub fn parse_usage(text: &str) -> Vec<Usage> {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let Some(list) = v["providers"].as_array() else { return vec![] };
-    list.iter().filter(|p| p["configured"].as_bool().unwrap_or(false)).map(|p| Usage {
+    list.iter().map(|p| Usage {
+        id: p["providerId"].as_str().unwrap_or("").to_string(),
+        configured: p["configured"].as_bool().unwrap_or(false),
         provider: p["providerName"].as_str().or(p["providerId"].as_str()).unwrap_or("").to_string(),
         plan: p["plan"].as_str().unwrap_or("").to_string(),
         error: p["error"].as_str().unwrap_or("").to_string(),
@@ -771,9 +986,51 @@ mod more_tests {
     #[test]
     fn usage_and_frontmatter_parse() {
         let u = parse_usage(r#"{"providers":[{"providerId":"claude","providerName":"Claude","configured":true,"plan":"pro","windows":{"5h":{"usedPercent":50.0,"resetAt":1000}}},{"providerId":"x","configured":false}]}"#);
-        assert_eq!(u.len(), 1);
+        assert_eq!(u.len(), 2, "unconfigured providers are kept so Settings can list them");
+        assert!(u[0].configured && !u[1].configured);
+        assert_eq!(u[1].id, "x");
         assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
         assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
+    }
+
+    #[test]
+    fn turn_lock_blocks_a_second_turn() {
+        let ch = 900_000 + std::process::id() as i64;
+        let first = TurnLock::take("locktest", ch).expect("free lock");
+        assert!(turn_busy("locktest", ch));
+        assert!(TurnLock::take("locktest", ch).is_none(), "same agent, same channel, at once");
+        drop(first);
+        assert!(!turn_busy("locktest", ch));
+        assert!(TurnLock::take("locktest", ch).is_some());
+    }
+
+    #[test]
+    fn agent_tags_wake_unseen_agents_only() {
+        let dir = std::env::temp_dir().join(format!("lumo-wakes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("board.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL);
+             CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', hidden INTEGER DEFAULT 0);
+             INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('kiwi', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
+        let human = post_at(&db, 1, HUMAN, "@kiwi get joker talking").unwrap();
+        post_meta(&db, 1, "kiwi", "@joker your take?", r#"{"woken":["joker"]}"#).unwrap();
+        let ask = post_at(&db, 1, "joker", "chaos. @kiwi your take?").unwrap();
+        post_at(&db, 1, "kiwi", "Banter started").unwrap();
+        let mut started = std::collections::HashMap::new();
+        started.insert(("kiwi".to_string(), 1), human);
+        // Kiwi's turn began before joker asked, so kiwi is woken; joker was run by the dispatch.
+        assert_eq!(pending_wakes(&db, &started, &[]), vec![("kiwi".to_string(), 1)]);
+        assert!(pending_wakes(&db, &started, &[("kiwi".into(), 1)]).is_empty(), "a running agent is not woken twice");
+        started.insert(("kiwi".to_string(), 1), ask);
+        assert!(pending_wakes(&db, &started, &[]).is_empty(), "a turn that began after the tag has seen it");
+        for i in 0..MAX_AGENT_HOPS {
+            post_at(&db, 1, "joker", &format!("@kiwi {i}")).unwrap();
+        }
+        assert!(pending_wakes(&db, &std::collections::HashMap::new(), &[]).is_empty(), "hop cap stops agent ping-pong");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

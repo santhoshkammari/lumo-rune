@@ -10,6 +10,35 @@ use crate::convo;
 use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
 
 pub const CHAT: &str = "chat";
+/// The Dash agent's conversation key (its OpenCode session is kept in the chat store).
+pub const DASH: &str = "dash";
+
+/// How the Dash notepad shows its text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotesView {
+    Raw,
+    Split,
+    Preview,
+}
+
+/// A Dash task being edited in place.
+pub struct TaskEdit {
+    pub id: u32,
+    pub title: TextEdit,
+    pub body: TextEdit,
+    pub tags: TextEdit,
+    pub group: &'static str,
+    pub kind: &'static str,
+    old_tags: String,
+}
+
+fn notepad_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(work::WORKSPACE).join("ws-vision/brainpad/notepad.md")
+}
+
+fn tag_list(tags: &str) -> Vec<String> {
+    tags.split([',', ' ']).filter(|t| !t.is_empty()).map(String::from).collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
@@ -28,6 +57,7 @@ pub enum Tab {
     Skills,
     Usage,
     Fuel,
+    Appearance,
 }
 
 impl Space {
@@ -53,6 +83,14 @@ pub const COMMANDS: &[(&str, &str)] = &[("/clear", "Clear every message in this 
 type AgentDone = (String, i64, Result<String, String>);
 type TalkDone = (String, String, Result<String, String>);
 
+/// One entry in the composer's tag popup.
+pub struct Suggestion {
+    pub insert: String,
+    pub sub: String,
+    /// The member handle to draw an avatar for; channels have none.
+    pub avatar: Option<String>,
+}
+
 pub struct Ws {
     pub space: Space,
     pub board: Board,
@@ -62,6 +100,8 @@ pub struct Ws {
     pub draft: TextEdit,
     pub mention_pick: usize,
     pub running: Vec<(String, i64)>,
+    /// The newest message id when each agent's latest turn in a channel began.
+    pub turn_started: std::collections::HashMap<(String, i64), i64>,
     done_tx: Sender<AgentDone>,
     done_rx: Receiver<AgentDone>,
     waker: Option<Waker>,
@@ -81,6 +121,14 @@ pub struct Ws {
     pub task_kind: &'static str,
     pub group_filter: Option<&'static str>,
     pub open_task: Option<u32>,
+    pub kind_filter: Option<&'static str>,
+    pub task_edit: Option<TaskEdit>,
+    /// The task whose "send to agent" picker is open.
+    pub assign_for: Option<u32>,
+    pub dash_talk: Vec<convo::Note>,
+    pub notes_open: bool,
+    pub notes_view: NotesView,
+    pub notes: TextEdit,
     pub fuel: Fuel,
     pub fuel_hours: i64,
     pub fuel_load: Latest<Fuel>,
@@ -90,6 +138,9 @@ pub struct Ws {
     pub skill_search: TextEdit,
     pub usage: Result<Vec<Usage>, String>,
     pub usage_load: Latest<Result<Vec<Usage>, String>>,
+    /// Which fuel providers are on and shown in the sidebar.
+    pub providers: crate::providers::Prefs,
+    pub provider_new: TextEdit,
     pub chat: Vec<convo::Note>,
     pub chat_draft: TextEdit,
     /// The sidebar card's 24h fuel, refreshed each minute.
@@ -109,10 +160,19 @@ pub struct Ws {
     /// OpenCode agent and reasoning effort for the agent being edited ("" = default).
     pub a_agent: String,
     pub a_effort: String,
+    pub a_permission: String,
+    /// The last channel export: channel id and file.
+    pub exported: Option<(i64, std::path::PathBuf)>,
+    pub a_tools_off: Vec<String>,
     pub note: String,
 }
 
 /// The assistant chat's store: `~/.local/share/lumo/chat/`.
+const DASH_PERSONA: &str = "You are Dash, the agent that keeps the user's task list. The `dash` CLI is on PATH \
+(dash list --json, dash show ID, dash add TITLE -g office|personal -t quick|today|anytime --tags a,b, dash edit ID --title/-b/-g/-t/--add-tag/--remove-tag, \
+dash comment ID TEXT, dash archive ID -c REASON, dash restore ID). Every task has one group (office or personal) and one type \
+(quick, today or anytime); no priorities. Do what the user asks with dash, then reply in one to three plain lines: what changed, with task IDs.";
+
 pub fn chat_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/lumo/chat")
 }
@@ -130,6 +190,7 @@ impl Default for Ws {
             draft: TextEdit::new(""),
             mention_pick: 0,
             running: vec![],
+            turn_started: Default::default(),
             done_tx,
             done_rx,
             waker: None,
@@ -147,6 +208,13 @@ impl Default for Ws {
             task_kind: "anytime",
             group_filter: None,
             open_task: None,
+            kind_filter: None,
+            task_edit: None,
+            assign_for: None,
+            dash_talk: convo::load(&chat_dir(), DASH),
+            notes_open: false,
+            notes_view: NotesView::Raw,
+            notes: TextEdit::new(&std::fs::read_to_string(notepad_path()).unwrap_or_default()),
             fuel: Fuel::default(),
             fuel_hours: 24,
             fuel_load: Latest::default(),
@@ -156,6 +224,8 @@ impl Default for Ws {
             skill_search: TextEdit::new(""),
             usage: Ok(vec![]),
             usage_load: Latest::default(),
+            providers: crate::providers::Prefs::default(),
+            provider_new: TextEdit::new(""),
             chat: convo::load(&chat_dir(), CHAT),
             chat_draft: TextEdit::new(""),
             card: Fuel::default(),
@@ -172,6 +242,9 @@ impl Default for Ws {
             a_persona: TextEdit::new(""),
             a_agent: String::new(),
             a_effort: String::new(),
+            a_permission: String::new(),
+            exported: None,
+            a_tools_off: vec![],
             note: String::new(),
         }
     }
@@ -212,7 +285,12 @@ impl Ws {
             Tab::Agents => self.reload_board(),
             Tab::Skills if self.skills.is_empty() => self.skills_load.request((), work::skills),
             Tab::Usage => self.usage_load.request((), work::usage),
-            Tab::Fuel => self.reload_fuel(),
+            Tab::Fuel => {
+                self.reload_fuel();
+                if !self.usage_load.is_pending() && !self.usage.as_ref().is_ok_and(|u| !u.is_empty()) {
+                    self.usage_load.request((), work::usage);
+                }
+            }
             _ => {}
         }
     }
@@ -224,6 +302,9 @@ impl Ws {
             return;
         }
         self.chat_draft.clear();
+        if body == "/clear" {
+            return self.new_chat();
+        }
         match convo::add(&chat_dir(), CHAT, work::HUMAN, &body) {
             Ok(n) => self.chat = n,
             Err(e) => return self.note = e,
@@ -285,36 +366,53 @@ impl Ws {
         self.board.channels.iter().find(|c| Some(c.id) == self.channel)
     }
 
-    /// The `@word` being typed at the caret: its byte start and the word after `@`.
-    pub fn mention_query(&self) -> Option<(usize, String)> {
+    /// The `@word` or `#word` being typed at the caret: its byte start, the sigil, and the word.
+    pub fn tag_query(&self) -> Option<(usize, char, String)> {
         let caret = self.draft.range().1.min(self.draft.text.len());
         let before = &self.draft.text[..caret];
-        let at = before.rfind('@')?;
+        let at = before.rfind(['@', '#'])?;
+        let sigil = before[at..].chars().next()?;
         let word = &before[at + 1..];
         let starts_word = at == 0 || before[..at].ends_with(char::is_whitespace);
-        (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, word.to_lowercase()))
+        (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, sigil, word.to_lowercase()))
     }
 
-    /// Board members matching the `@word` at the caret, agents first.
-    pub fn mention_matches(&self) -> Vec<Member> {
-        let Some((_, q)) = self.mention_query() else { return vec![] };
-        let mut m: Vec<Member> = self.board.members.iter()
-            .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
-            .cloned().collect();
-        m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
-        m.truncate(6);
-        m
+    /// What the `@word` (members, agents first) or `#word` (channels) at the caret could be.
+    pub fn tag_matches(&self) -> Vec<Suggestion> {
+        let Some((_, sigil, q)) = self.tag_query() else { return vec![] };
+        let mut out: Vec<Suggestion> = if sigil == '#' {
+            let mut chans: Vec<&work::Channel> = self.board.channels.iter()
+                .filter(|c| !c.dm && c.name.to_lowercase().contains(&q)).collect();
+            chans.sort_by_key(|c| !c.name.to_lowercase().starts_with(&q));
+            chans.into_iter().map(|c| Suggestion { insert: format!("#{}", c.name), sub: c.topic.clone(), avatar: None }).collect()
+        } else {
+            let mut m: Vec<&Member> = self.board.members.iter()
+                .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
+                .collect();
+            m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
+            m.into_iter().map(|m| Suggestion { insert: format!("@{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()) }).collect()
+        };
+        out.truncate(6);
+        out
     }
 
-    /// Replaces the `@word` at the caret with `@handle `.
-    pub fn accept_mention(&mut self, handle: &str) {
-        let Some((at, _)) = self.mention_query() else { return };
+    /// Replaces the tag word at the caret with `insert` and a space.
+    pub fn accept_tag(&mut self, insert: &str) {
+        let Some((at, _, _)) = self.tag_query() else { return };
         let caret = self.draft.range().1.min(self.draft.text.len());
         let mut text = self.draft.text.clone();
-        text.replace_range(at..caret, &format!("@{handle} "));
+        text.replace_range(at..caret, &format!("{insert} "));
         self.draft.replace_text(text);
-        self.draft.set_caret(at + handle.len() + 2);
+        self.draft.set_caret(at + insert.len() + 1);
         self.mention_pick = 0;
+    }
+
+    /// Opens the channel named `name` (a `#name` link in a message).
+    pub fn open_channel_named(&mut self, name: &str) {
+        match self.board.channels.iter().find(|c| c.name == name).map(|c| c.id) {
+            Some(id) => self.open_channel(id),
+            None => self.note = format!("No channel #{name}"),
+        }
     }
 
     /// Up/Down move through the suggestions, Tab or Enter takes one.
@@ -324,7 +422,7 @@ impl Ws {
             self.draft.set_caret(c.len());
             return true;
         }
-        let matches = self.mention_matches();
+        let matches = self.tag_matches();
         if matches.is_empty() {
             return false;
         }
@@ -333,8 +431,8 @@ impl Ws {
             rune::Key::Up => self.mention_pick = (self.mention_pick + n - 1) % n,
             rune::Key::Down => self.mention_pick = (self.mention_pick + 1) % n,
             rune::Key::Tab | rune::Key::Enter => {
-                let h = matches[self.mention_pick.min(n - 1)].handle.clone();
-                self.accept_mention(&h);
+                let insert = matches[self.mention_pick.min(n - 1)].insert.clone();
+                self.accept_tag(&insert);
             }
             _ => return false,
         }
@@ -361,11 +459,22 @@ impl Ws {
         }
     }
 
+    /// Exports a channel as `md` or `json` and says where the file went.
+    pub fn export_channel(&mut self, id: i64, format: &str) {
+        match crate::tools::export_channel(&work::board_db(), &id.to_string(), format, None) {
+            Ok(path) => {
+                self.note = format!("Exported to {}", path.display());
+                self.exported = Some((id, path));
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
     /// Puts `s` into the draft at the caret and focuses it (the composer's @ and / buttons).
     pub fn insert_draft(&mut self, s: &str) {
         let at = self.draft.range().1.min(self.draft.text.len());
         let mut text = self.draft.text.clone();
-        let pad = if at > 0 && !text[..at].ends_with(char::is_whitespace) && s == "@" { " " } else { "" };
+        let pad = if at > 0 && !text[..at].ends_with(char::is_whitespace) && (s == "@" || s == "#") { " " } else { "" };
         text.insert_str(at, &format!("{pad}{s}"));
         self.draft.replace_text(text);
         self.draft.set_caret(at + pad.len() + s.len());
@@ -384,11 +493,15 @@ impl Ws {
             self.clear_channel(ch.id);
             return;
         }
-        if let Err(e) = work::post(ch.id, work::HUMAN, &body) {
-            self.note = e;
-            return;
-        }
+        let id = match work::post(ch.id, work::HUMAN, &body) {
+            Ok(id) => id,
+            Err(e) => {
+                self.note = e;
+                return;
+            }
+        };
         self.draft.clear();
+        self.board.messages.push(work::Message { id, author: work::HUMAN.into(), body: body.clone(), at: work::now(), replies: 0 });
         if !work::board_service_up() {
             for handle in work::targets(&self.board, &ch, &body) {
                 self.start_agent(handle, ch.id);
@@ -402,6 +515,7 @@ impl Ws {
             return;
         }
         self.running.push((handle.clone(), channel));
+        self.turn_started.insert((handle.clone(), channel), work::last_message_id(channel));
         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
@@ -432,6 +546,7 @@ impl Ws {
         self.task_load.request(self.archive, work::tasks);
     }
 
+    /// The composer's + button: the draft becomes a task as written, with the chosen group and type.
     pub fn add_task(&mut self) {
         let title = self.task_title.text.trim().to_string();
         if title.is_empty() {
@@ -440,6 +555,91 @@ impl Ws {
         self.task_title.clear();
         let (g, k) = (self.task_group, self.task_kind);
         self.task_job.request(title, move |t| work::add_task(&t, g, k, ""));
+    }
+
+    /// Enter in the Dash composer: the draft goes to the Dash agent, which runs `dash` for you.
+    pub fn send_dash(&mut self) {
+        let body = self.task_title.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        self.task_title.clear();
+        if body == "/clear" {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            convo::rename(&chat_dir(), DASH, &format!("dash-{stamp}"));
+            self.dash_talk.clear();
+            return;
+        }
+        match convo::add(&chat_dir(), DASH, work::HUMAN, &body) {
+            Ok(n) => self.dash_talk = n,
+            Err(e) => return self.note = e,
+        }
+        let me = Member { handle: "dash".into(), kind: "agent".into(), display: "Dash".into(), directory: work::WORKSPACE.into(),
+            persona: DASH_PERSONA.into(), ..Member::default() };
+        let context = format!("Defaults for new tasks: group {}, type {}.", self.task_group, self.task_kind);
+        self.spawn_talk(DASH.into(), me.handle.clone(), move || convo::ask(&chat_dir(), DASH, &me, std::path::Path::new(""), &context));
+    }
+
+    pub fn edit_task(&mut self, id: u32) {
+        let Some(t) = self.tasks.iter().find(|t| t.id == id) else { return };
+        let pick = |v: &str, all: &[&'static str]| all.iter().copied().find(|x| *x == v).unwrap_or(all[0]);
+        self.task_edit = Some(TaskEdit {
+            id,
+            title: TextEdit::new(&t.title),
+            body: TextEdit::new(&t.body),
+            tags: TextEdit::new(&t.tags),
+            group: pick(&t.group, &["office", "personal"]),
+            kind: pick(&t.kind, &["anytime", "quick", "today"]),
+            old_tags: t.tags.clone(),
+        });
+        self.open_task = Some(id);
+    }
+
+    pub fn save_task_edit(&mut self) {
+        let Some(e) = self.task_edit.take() else { return };
+        let (old, new) = (tag_list(&e.old_tags), tag_list(&e.tags.text));
+        let edit = work::TaskChange {
+            title: e.title.text.trim().to_string(),
+            body: e.body.text.clone(),
+            group: e.group,
+            kind: e.kind,
+            add_tags: new.iter().filter(|t| !old.contains(t)).cloned().collect(),
+            remove_tags: old.iter().filter(|t| !new.contains(t)).cloned().collect(),
+        };
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == e.id) {
+            t.title = edit.title.clone();
+            t.body = edit.body.clone();
+            t.group = edit.group.into();
+            t.kind = edit.kind.into();
+            t.tags = new.join(",");
+        }
+        self.task_job.request((e.id, edit), |(id, edit)| work::edit_task(id, &edit));
+    }
+
+    /// Points an agent at a task: tags the task `agent-<handle>` and DMs the agent the task.
+    pub fn assign_task(&mut self, id: u32, handle: String) {
+        self.assign_for = None;
+        let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else { return };
+        let message = format!(
+            "Work on Dash task #{id}: {}\n\n{}\n\nRead it with `dash show {id}`, post progress with `dash comment {id} \"...\"`, \
+             and when it is done run `dash archive {id} -c \"done: <what and where>\"`. Reply here with the result.",
+            t.title, t.body.trim()
+        );
+        let input = serde_json::json!({"from": work::HUMAN, "agent": handle, "message": message}).to_string();
+        let tag = format!("agent-{handle}");
+        self.note = format!("Sent #{id} to @{handle}");
+        self.task_job.request((id, tag, input), |(id, tag, input)| {
+            crate::tools::run_cli("dispatch", &input)?;
+            work::edit_task(id, &work::TaskChange { add_tags: vec![tag], ..work::TaskChange::default() })
+        });
+    }
+
+    pub fn save_notes(&self) {
+        let path = notepad_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, &self.notes.text);
     }
 
     pub fn toggle_task(&mut self, id: u32) {
@@ -462,6 +662,35 @@ impl Ws {
         self.a_persona = TextEdit::new(&m.persona);
         self.a_agent = m.agent.clone();
         self.a_effort = m.effort.clone();
+        self.a_permission = m.permission.clone();
+        self.a_tools_off = crate::access::off_list(&m.tools_off).into_iter().map(String::from).collect();
+    }
+
+    /// Changes one agent's settings in place (from its right-click menu).
+    pub fn patch_agent(&mut self, handle: &str, f: impl FnOnce(&mut Member)) {
+        let Some(mut m) = self.board.members.iter().find(|m| m.handle == handle).cloned() else { return };
+        f(&mut m);
+        match work::save_agent(&m) {
+            Ok(()) => {
+                self.note = format!("Saved @{handle}");
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Hides the agent and archives its DM; saving an agent with the same handle brings both back.
+    pub fn delete_agent(&mut self, handle: &str) {
+        match work::delete_agent(handle) {
+            Ok(()) => {
+                self.note = format!("Deleted @{handle}");
+                if self.agent.as_deref() == Some(handle) {
+                    self.agent = None;
+                }
+                self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
     }
 
     pub fn save_agent(&mut self) {
@@ -483,6 +712,8 @@ impl Ws {
             directory: self.a_dir.text.trim().to_string(),
             agent: self.a_agent.clone(),
             effort: self.a_effort.clone(),
+            permission: self.a_permission.clone(),
+            tools_off: self.a_tools_off.join(","),
         };
         match work::save_agent(&m) {
             Ok(()) => {
@@ -514,23 +745,33 @@ impl Ws {
         }
         while let Ok((handle, ch, r)) = self.done_rx.try_recv() {
             self.running.retain(|x| *x != (handle.clone(), ch));
-            if let Err(e) = r {
+            if let Some(e) = r.as_ref().err().filter(|e| e.as_str() != work::BUSY) {
                 let _ = work::post(ch, &handle, &format!("⚠️ my turn failed: {e}"));
             }
             self.reload_board();
             changed = true;
         }
+        if changed && !work::board_service_up() {
+            // An agent that tags another in its reply wakes it, as a human's tag would.
+            for (handle, ch) in work::pending_wakes(&work::board_db(), &self.turn_started, &self.running) {
+                self.start_agent(handle, ch);
+            }
+        }
         while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
             self.talking.retain(|x| *x != (key.clone(), handle.clone()));
             if let Err(e) = r {
-                if key == CHAT {
-                    let _ = convo::add(&chat_dir(), CHAT, &handle, &format!("⚠️ {e}"));
+                if key == CHAT || key == DASH {
+                    let _ = convo::add(&chat_dir(), &key, &handle, &format!("⚠️ {e}"));
                 } else {
                     self.note = format!("@{handle}: {e}");
                 }
             }
             if key == CHAT {
                 self.chat = convo::load(&chat_dir(), CHAT);
+            }
+            if key == DASH {
+                self.dash_talk = convo::load(&chat_dir(), DASH);
+                self.reload_tasks();
             }
             self.talk_done.push(key);
             changed = true;
@@ -554,7 +795,8 @@ impl Ws {
             changed = true;
         }
         let live = matches!(self.space, Space::Channels) || !self.running.is_empty();
-        if live && !self.board_load.is_pending() && self.board_at.elapsed() > Duration::from_secs(3) {
+        let every = Duration::from_millis(if self.running.is_empty() { 2000 } else { 1000 });
+        if live && !self.board_load.is_pending() && self.board_at.elapsed() > every {
             self.reload_board();
         }
         if let Some(f) = self.card_load.take() {
