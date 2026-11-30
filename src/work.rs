@@ -42,7 +42,7 @@ pub fn board_db() -> PathBuf {
     std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("ws-vision/.run/board.db"))
 }
 
-fn opencode_db() -> PathBuf {
+pub(crate) fn opencode_db() -> PathBuf {
     dirs_home().join(".local/share/opencode/opencode.db")
 }
 
@@ -50,7 +50,7 @@ fn dirs_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -77,9 +77,9 @@ impl Member {
     }
 }
 
-const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
+pub(crate) const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
 
-fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
+pub(crate) fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
     Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
                 directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
 }
@@ -110,7 +110,7 @@ pub struct Board {
     pub error: Option<String>,
 }
 
-fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
@@ -272,7 +272,7 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!(
-            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nIf a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
+            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_dispatch / lumo_post_channel (message an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
             m.handle, m.display, m.persona));
     }
     prompt.push_str(&lines.join("\n"));
