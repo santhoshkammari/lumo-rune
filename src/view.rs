@@ -26,7 +26,7 @@ static BRANCH: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 5.4V10.6M11 7.1C11 9 9 9.5 5.6 10.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
 };
-static PULL: Icon = Icon {
+pub(crate) static PULL: Icon = Icon {
     name: "lumo-pull",
     view: 16.0,
     body: r#"<circle cx="4.5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M4.5 5.4V10.6M11.5 10.6V6.5C11.5 5.4 10.8 4.5 9.5 4.5H7.5M8.8 3L7.3 4.5L8.8 6" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -969,6 +969,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
     let mut overlays = Vec::new();
     crate::ctx::mount(s, &k, &mut overlays);
+    crate::palette::mount(s, &k, &mut overlays);
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
         .inspector(&s.right, |s: &mut State| &mut s.right, if let Some(p) = &s.peeked { peek_panel(p, &k) } else if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })

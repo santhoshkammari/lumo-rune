@@ -201,6 +201,25 @@ pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64,
     Ok(next)
 }
 
+/// A message found by [`search_messages`], with the channel it is in.
+pub struct Found {
+    pub channel_id: i64,
+    pub channel: String,
+    pub author: String,
+    pub body: String,
+}
+
+/// Newest messages whose text contains `q` (case-insensitive), in live channels.
+pub fn search_messages(q: &str, limit: usize) -> Vec<Found> {
+    let Ok(c) = open() else { return vec![] };
+    let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let Ok(mut st) = c.prepare("SELECT m.channel_id, ch.name, m.author, m.body FROM messages m JOIN channels ch ON ch.id = m.channel_id
+        WHERE ch.archived_at IS NULL AND m.body LIKE ?1 ESCAPE '\\' ORDER BY m.id DESC LIMIT ?2") else { return vec![] };
+    st.query_map(params![like, limit as i64], |r| Ok(Found { channel_id: r.get(0)?, channel: r.get(1)?, author: r.get(2)?, body: r.get(3)? }))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
 pub fn save_agent(m: &Member) -> Result<(), String> {
     let c = open().map_err(|e| e.to_string())?;
     c.execute(
