@@ -713,13 +713,40 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-fn bubble(author: &str, body: &str, k: &Kit) -> El {
+fn bubble(author: &str, body: &str, key: String, k: &Kit) -> El {
     let initial = author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
-    row().w_full().gap(10.0).items_start()
+    let body = if body.trim().is_empty() { "No description." } else { body };
+    row().w_full().gap(10.0).items_start().hover_group()
         .child(row().size(24.0, 24.0).center().radius(12.0).fill(k.c.layer_03).child(text(initial).font(k.ty.small_medium).color(k.c.text_base)))
         .child(col().grow(1.0).min_w(0.0).padding(10.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
-            .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
-            .child(Markdown::new(if body.trim().is_empty() { "No description.".to_string() } else { body.to_string() }).hard_breaks(true).build(k)))
+            .child(row().w_full().center_y()
+                .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(el().grow(1.0))
+                .child(crate::rich::copy_button(body, format!("{key}-copy"), k)))
+            .child(crate::rich::markdown(body, k)))
+}
+
+/// The right panel showing a file opened from a message link.
+fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
+    let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.path.display().to_string());
+    let head = row().w_full().h(36.0).px(10.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(icon(&glyphs::FILE_CODE, 14.0).color(k.c.icon_faint))
+        .child(col().grow(1.0).min_w(0.0)
+            .child(text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+            .child(text(p.path.display().to_string()).font(k.ty.small).color(k.c.text_faint).truncate()))
+        .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).label("Close file")
+            .on_press(|s: &mut State| s.peeked = None).build(k).key("peek-close"));
+    let body = match &p.body {
+        Err(e) => text(e.clone()).font(k.ty.small).color(k.c.text_muted).wrap(),
+        Ok(_) if crate::rich::is_image(&p.path) => crate::rich::markdown(&format!("![]({})", p.path.display()), k),
+        Ok(t) if p.path.extension().is_some_and(|e| e == "md") => crate::rich::markdown(t, k),
+        Ok(t) => {
+            let lang = p.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            Markdown::new(format!("````{lang}\n{t}\n````")).selectable(true).build(k)
+        }
+    };
+    col().w_full().h_full().min_h(0.0).child(head)
+        .child(col().w_full().padding(10.0).child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
@@ -748,10 +775,10 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
             let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         }).build(k).key("open-gh"));
     let loading = s.detail.is_pending();
-    let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, k));
+    let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, format!("gh-{n}-body"), k));
     if let Some(d) = s.shown.as_ref().filter(|d| d.pane == Some(me)) {
-        for (who, body) in &d.comments {
-            thread = thread.child(bubble(who, body, k));
+        for (i, (who, body)) in d.comments.iter().enumerate() {
+            thread = thread.child(bubble(who, body, format!("gh-{n}-c{i}"), k));
         }
     }
     if loading {
@@ -839,8 +866,8 @@ fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
     if s.talk.is_empty() {
         thread = thread.child(caption("No comments yet. Tag an agent with @name to put it to work here.", k).wrap());
     }
-    for n in &s.talk {
-        thread = thread.child(bubble(&n.author, &n.body, k));
+    for (i, n) in s.talk.iter().enumerate() {
+        thread = thread.child(bubble(&n.author, &n.body, format!("talk-{i}"), k));
     }
     for (key, h) in &s.ws.talking {
         if *key == s.talk_key {
@@ -921,7 +948,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
     SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
+        .inspector(&s.right, |s: &mut State| &mut s.right, if let Some(p) = &s.peeked { peek_panel(p, &k) } else if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
