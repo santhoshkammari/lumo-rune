@@ -10,6 +10,35 @@ use crate::convo;
 use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
 
 pub const CHAT: &str = "chat";
+/// The Dash agent's conversation key (its OpenCode session is kept in the chat store).
+pub const DASH: &str = "dash";
+
+/// How the Dash notepad shows its text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotesView {
+    Raw,
+    Split,
+    Preview,
+}
+
+/// A Dash task being edited in place.
+pub struct TaskEdit {
+    pub id: u32,
+    pub title: TextEdit,
+    pub body: TextEdit,
+    pub tags: TextEdit,
+    pub group: &'static str,
+    pub kind: &'static str,
+    old_tags: String,
+}
+
+fn notepad_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(work::WORKSPACE).join("ws-vision/brainpad/notepad.md")
+}
+
+fn tag_list(tags: &str) -> Vec<String> {
+    tags.split([',', ' ']).filter(|t| !t.is_empty()).map(String::from).collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
@@ -89,6 +118,14 @@ pub struct Ws {
     pub task_kind: &'static str,
     pub group_filter: Option<&'static str>,
     pub open_task: Option<u32>,
+    pub kind_filter: Option<&'static str>,
+    pub task_edit: Option<TaskEdit>,
+    /// The task whose "send to agent" picker is open.
+    pub assign_for: Option<u32>,
+    pub dash_talk: Vec<convo::Note>,
+    pub notes_open: bool,
+    pub notes_view: NotesView,
+    pub notes: TextEdit,
     pub fuel: Fuel,
     pub fuel_hours: i64,
     pub fuel_load: Latest<Fuel>,
@@ -121,6 +158,11 @@ pub struct Ws {
 }
 
 /// The assistant chat's store: `~/.local/share/lumo/chat/`.
+const DASH_PERSONA: &str = "You are Dash, the agent that keeps the user's task list. The `dash` CLI is on PATH \
+(dash list --json, dash show ID, dash add TITLE -g office|personal -t quick|today|anytime --tags a,b, dash edit ID --title/-b/-g/-t/--add-tag/--remove-tag, \
+dash comment ID TEXT, dash archive ID -c REASON, dash restore ID). Every task has one group (office or personal) and one type \
+(quick, today or anytime); no priorities. Do what the user asks with dash, then reply in one to three plain lines: what changed, with task IDs.";
+
 pub fn chat_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/lumo/chat")
 }
@@ -155,6 +197,13 @@ impl Default for Ws {
             task_kind: "anytime",
             group_filter: None,
             open_task: None,
+            kind_filter: None,
+            task_edit: None,
+            assign_for: None,
+            dash_talk: convo::load(&chat_dir(), DASH),
+            notes_open: false,
+            notes_view: NotesView::Raw,
+            notes: TextEdit::new(&std::fs::read_to_string(notepad_path()).unwrap_or_default()),
             fuel: Fuel::default(),
             fuel_hours: 24,
             fuel_load: Latest::default(),
@@ -464,6 +513,7 @@ impl Ws {
         self.task_load.request(self.archive, work::tasks);
     }
 
+    /// The composer's + button: the draft becomes a task as written, with the chosen group and type.
     pub fn add_task(&mut self) {
         let title = self.task_title.text.trim().to_string();
         if title.is_empty() {
@@ -472,6 +522,91 @@ impl Ws {
         self.task_title.clear();
         let (g, k) = (self.task_group, self.task_kind);
         self.task_job.request(title, move |t| work::add_task(&t, g, k, ""));
+    }
+
+    /// Enter in the Dash composer: the draft goes to the Dash agent, which runs `dash` for you.
+    pub fn send_dash(&mut self) {
+        let body = self.task_title.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        self.task_title.clear();
+        if body == "/clear" {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            convo::rename(&chat_dir(), DASH, &format!("dash-{stamp}"));
+            self.dash_talk.clear();
+            return;
+        }
+        match convo::add(&chat_dir(), DASH, work::HUMAN, &body) {
+            Ok(n) => self.dash_talk = n,
+            Err(e) => return self.note = e,
+        }
+        let me = Member { handle: "dash".into(), kind: "agent".into(), display: "Dash".into(), directory: work::WORKSPACE.into(),
+            persona: DASH_PERSONA.into(), ..Member::default() };
+        let context = format!("Defaults for new tasks: group {}, type {}.", self.task_group, self.task_kind);
+        self.spawn_talk(DASH.into(), me.handle.clone(), move || convo::ask(&chat_dir(), DASH, &me, std::path::Path::new(""), &context));
+    }
+
+    pub fn edit_task(&mut self, id: u32) {
+        let Some(t) = self.tasks.iter().find(|t| t.id == id) else { return };
+        let pick = |v: &str, all: &[&'static str]| all.iter().copied().find(|x| *x == v).unwrap_or(all[0]);
+        self.task_edit = Some(TaskEdit {
+            id,
+            title: TextEdit::new(&t.title),
+            body: TextEdit::new(&t.body),
+            tags: TextEdit::new(&t.tags),
+            group: pick(&t.group, &["office", "personal"]),
+            kind: pick(&t.kind, &["anytime", "quick", "today"]),
+            old_tags: t.tags.clone(),
+        });
+        self.open_task = Some(id);
+    }
+
+    pub fn save_task_edit(&mut self) {
+        let Some(e) = self.task_edit.take() else { return };
+        let (old, new) = (tag_list(&e.old_tags), tag_list(&e.tags.text));
+        let edit = work::TaskChange {
+            title: e.title.text.trim().to_string(),
+            body: e.body.text.clone(),
+            group: e.group,
+            kind: e.kind,
+            add_tags: new.iter().filter(|t| !old.contains(t)).cloned().collect(),
+            remove_tags: old.iter().filter(|t| !new.contains(t)).cloned().collect(),
+        };
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == e.id) {
+            t.title = edit.title.clone();
+            t.body = edit.body.clone();
+            t.group = edit.group.into();
+            t.kind = edit.kind.into();
+            t.tags = new.join(",");
+        }
+        self.task_job.request((e.id, edit), |(id, edit)| work::edit_task(id, &edit));
+    }
+
+    /// Points an agent at a task: tags the task `agent-<handle>` and DMs the agent the task.
+    pub fn assign_task(&mut self, id: u32, handle: String) {
+        self.assign_for = None;
+        let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else { return };
+        let message = format!(
+            "Work on Dash task #{id}: {}\n\n{}\n\nRead it with `dash show {id}`, post progress with `dash comment {id} \"...\"`, \
+             and when it is done run `dash archive {id} -c \"done: <what and where>\"`. Reply here with the result.",
+            t.title, t.body.trim()
+        );
+        let input = serde_json::json!({"from": work::HUMAN, "agent": handle, "message": message}).to_string();
+        let tag = format!("agent-{handle}");
+        self.note = format!("Sent #{id} to @{handle}");
+        self.task_job.request((id, tag, input), |(id, tag, input)| {
+            crate::tools::run_cli("dispatch", &input)?;
+            work::edit_task(id, &work::TaskChange { add_tags: vec![tag], ..work::TaskChange::default() })
+        });
+    }
+
+    pub fn save_notes(&self) {
+        let path = notepad_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, &self.notes.text);
     }
 
     pub fn toggle_task(&mut self, id: u32) {
@@ -555,14 +690,18 @@ impl Ws {
         while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
             self.talking.retain(|x| *x != (key.clone(), handle.clone()));
             if let Err(e) = r {
-                if key == CHAT {
-                    let _ = convo::add(&chat_dir(), CHAT, &handle, &format!("⚠️ {e}"));
+                if key == CHAT || key == DASH {
+                    let _ = convo::add(&chat_dir(), &key, &handle, &format!("⚠️ {e}"));
                 } else {
                     self.note = format!("@{handle}: {e}");
                 }
             }
             if key == CHAT {
                 self.chat = convo::load(&chat_dir(), CHAT);
+            }
+            if key == DASH {
+                self.dash_talk = convo::load(&chat_dir(), DASH);
+                self.reload_tasks();
             }
             self.talk_done.push(key);
             changed = true;

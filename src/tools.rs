@@ -16,6 +16,78 @@ const GROUP_MENTIONS: [&str; 3] = ["all", "agents", "here"];
 const EDITABLE: [&str; 8] = ["display", "persona", "model", "effort", "agent", "directory", "role", "hidden"];
 
 /// Runs one tool by name for `lumo-rune tool <name>`; the JSON result or error text goes to stdout.
+/// The Dash task list for agents: list, show, add, edit, comment, archive, restore.
+fn dash_tool(input: &Value) -> Result<String, String> {
+    let field = |k: &str| str_field(input, k).unwrap_or_default();
+    let action = field("action");
+    let id = input["id"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| field("id"));
+    let need_id = || if id.is_empty() { Err(format!("{action} needs id")) } else { Ok(()) };
+    let from = field("from");
+    let signed = |text: String| if from.is_empty() { text } else { format!("@{from}: {text}") };
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |flag: &str, v: String| if !v.is_empty() {
+        args.push(flag.into());
+        args.push(v);
+    };
+    let head: Vec<String> = match action.as_str() {
+        "list" => {
+            push("-q", field("query"));
+            push("--group", field("group"));
+            push("--type", field("type"));
+            push("-l", field("tag"));
+            if field("view") == "archive" {
+                push("--view", "archive".into());
+            }
+            vec!["list".into(), "--json".into()]
+        }
+        "show" => {
+            need_id()?;
+            vec!["show".into(), id.clone()]
+        }
+        "add" => {
+            let title = field("title");
+            if title.is_empty() {
+                return Err("add needs title".into());
+            }
+            push("-g", field("group"));
+            push("-t", field("type"));
+            push("--tags", field("tags"));
+            push("-b", field("body"));
+            vec!["add".into(), title]
+        }
+        "edit" => {
+            need_id()?;
+            push("--title", field("title"));
+            push("-b", field("body"));
+            push("-g", field("group"));
+            push("-t", field("type"));
+            push("--add-tag", field("add_tags"));
+            push("--remove-tag", field("remove_tags"));
+            vec!["edit".into(), id.clone()]
+        }
+        "comment" => {
+            need_id()?;
+            let text = field("comment");
+            if text.is_empty() {
+                return Err("comment needs comment".into());
+            }
+            vec!["comment".into(), id.clone(), signed(text)]
+        }
+        "archive" => {
+            need_id()?;
+            push("-c", signed(field("comment")));
+            vec!["archive".into(), id.clone()]
+        }
+        "restore" => {
+            need_id()?;
+            vec!["restore".into(), id.clone()]
+        }
+        other => return Err(format!("unknown dash action {other:?}; use list, show, add, edit, comment, archive, restore")),
+    };
+    let all: Vec<String> = head.into_iter().chain(args).collect();
+    crate::work::dash(&all.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 pub fn run_cli(name: &str, input: &str) -> Result<String, String> {
     let input: Value = if input.trim().is_empty() { json!({}) } else { serde_json::from_str(input).map_err(|e| format!("input is not JSON: {e}"))? };
     let deps = TurnDeps::production();
@@ -35,7 +107,8 @@ pub fn run_cli(name: &str, input: &str) -> Result<String, String> {
             let path = str_field(&input, "path").map(PathBuf::from);
             export_channel(&deps.board_db, &channel, &format, path.as_deref()).map(|p| p.display().to_string())
         }
-        other => Err(format!("unknown tool {other}; tools: ls, dispatch, read_channel, update_agent, export_channel")),
+        "dash" => dash_tool(&input),
+        other => Err(format!("unknown tool {other}; tools: ls, dispatch, read_channel, update_agent, export_channel, dash")),
     }
 }
 
@@ -447,6 +520,13 @@ fn channel_markdown(ch: &ChannelRow, messages: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dash_tool_checks_its_input() {
+        assert!(dash_tool(&json!({"action": "show"})).unwrap_err().contains("needs id"));
+        assert!(dash_tool(&json!({"action": "add"})).unwrap_err().contains("needs title"));
+        assert!(dash_tool(&json!({"action": "nuke"})).unwrap_err().contains("unknown dash action"));
+    }
 
     fn scratch(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("lumo-tools-{name}-{}", std::process::id()));
