@@ -224,6 +224,9 @@ impl Ws {
             return;
         }
         self.chat_draft.clear();
+        if body == "/clear" {
+            return self.new_chat();
+        }
         match convo::add(&chat_dir(), CHAT, work::HUMAN, &body) {
             Ok(n) => self.chat = n,
             Err(e) => return self.note = e,

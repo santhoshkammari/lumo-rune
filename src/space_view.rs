@@ -170,16 +170,9 @@ pub(super) fn space_view(s: &State, k: &Kit) -> El {
         Space::Code => nothing_open(k),
         Space::Agents => agents_view::center(s, k),
     };
-    let mut c = col().key("space").w_full().h_full().min_w(0.0).min_h(0.0).padding(8.0).child(body);
-    if !s.ws.note.is_empty() {
-        c = c.child(row().w_full().h(26.0).px(10.0).gap(8.0).center_y()
-            .child(text(s.ws.note.clone()).font(k.ty.small).color(k.c.text_muted).shrink().min_w(0.0).truncate())
-            .child(el().grow(1.0))
-            .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-                .label("Dismiss").on_press(|s: &mut State| s.ws.note.clear()).build(k).key("ws-note-x")));
-    }
-    c
+    col().key("space").w_full().h_full().min_w(0.0).min_h(0.0).padding(8.0).child(body)
 }
+
 
 fn header(title: String, sub: String, k: &Kit) -> El {
     row().w_full().px(18.0).py(14.0).gap(12.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
