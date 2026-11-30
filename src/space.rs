@@ -159,6 +159,8 @@ pub struct Ws {
     pub a_agent: String,
     pub a_effort: String,
     pub a_permission: String,
+    /// The last channel export: channel id and file.
+    pub exported: Option<(i64, std::path::PathBuf)>,
     pub a_tools_off: Vec<String>,
     pub note: String,
 }
@@ -238,6 +240,7 @@ impl Default for Ws {
             a_agent: String::new(),
             a_effort: String::new(),
             a_permission: String::new(),
+            exported: None,
             a_tools_off: vec![],
             note: String::new(),
         }
@@ -448,6 +451,17 @@ impl Ws {
                 self.board.messages.clear();
                 self.note = "Channel cleared".into();
                 self.reload_board();
+            }
+            Err(e) => self.note = e,
+        }
+    }
+
+    /// Exports a channel as `md` or `json` and says where the file went.
+    pub fn export_channel(&mut self, id: i64, format: &str) {
+        match crate::tools::export_channel(&work::board_db(), &id.to_string(), format, None) {
+            Ok(path) => {
+                self.note = format!("Exported to {}", path.display());
+                self.exported = Some((id, path));
             }
             Err(e) => self.note = e,
         }
