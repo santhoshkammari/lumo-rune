@@ -57,6 +57,9 @@ pub struct State {
     pr_files: Vec<FileDiff>,
     pr_file: usize,
     reviews: HashMap<u32, String>,
+    review_job: Latest<(u32, String)>,
+    /// The open PR shows its thread instead of the diff.
+    pr_thread: bool,
     side: Side,
     remote: remote::Sync,
     syncing: Latest<remote::Sync>,
@@ -196,6 +199,8 @@ impl State {
             pr_files: vec![],
             pr_file: 0,
             reviews: HashMap::new(),
+            review_job: Latest::default(),
+            pr_thread: false,
             side: Side::Pulls,
             remote: remote::Sync::default(),
             syncing: Latest::default(),
@@ -591,7 +596,10 @@ impl State {
         };
         match pane {
             Pane::Pr(n) => match self.prs.iter().find(|p| p.id == n) {
-                Some(p) => pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, ""),
+                Some(p) => {
+                    let review = self.reviews.get(&n).map(|r| format!("- AI review of this PR:\n{r}\n")).unwrap_or_default();
+                    pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, &review)
+                }
                 None => (format!("Repository folder: {repo}"), self.repo.clone()),
             },
             Pane::New => match (&self.base, &self.head) {
@@ -643,8 +651,9 @@ impl State {
         for agent in convo::tagged(&body) {
             let (store, key2, context, dir, gh) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
             let a = agent.clone();
+            let thread = matches!(pane, Pane::Pr(_));
             self.ws.spawn_talk(key.clone(), agent.handle.clone(), move || {
-                let reply = convo::ask(&store, &key2, &a, &dir, &context)?;
+                let reply = if thread { convo::ask_fresh(&store, &key2, &a, &dir, &context)? } else { convo::ask(&store, &key2, &a, &dir, &context)? };
                 if let Some((slug, kind, n)) = gh {
                     remote::comment(&slug, kind, n, &format!("**@{}** (agent):\n\n{reply}", a.handle))?;
                 }
@@ -661,8 +670,8 @@ impl State {
     fn review_pr(&mut self, id: u32) {
         let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
         let patch = git::range_patch(&self.repo, &p.target, &p.source);
-        let text = ai::review(&patch).unwrap_or_else(|e| format!("Review failed: {e}"));
-        self.reviews.insert(id, text);
+        self.reviews.remove(&id);
+        self.review_job.request((id, patch), |(id, patch)| (id, ai::review(&patch).unwrap_or_else(|e| format!("Review failed: {e}"))));
     }
 
     fn create_pr(&mut self) {
@@ -709,6 +718,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
     s.detail.set_waker(waker.clone());
+    s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
     s.ov.setup(waker.clone(), false);
     rich::setup(waker.clone());
@@ -750,6 +760,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Err(e) => s.status = format!("{what} failed: {e}"),
         }
         s.refresh();
+        changed = true;
+    }
+    if let Some((id, text)) = s.review_job.take() {
+        s.reviews.insert(id, text);
         changed = true;
     }
     if let Some(d) = s.detail.take() {
