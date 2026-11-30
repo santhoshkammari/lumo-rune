@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
-mod space_view;
+pub(crate) mod space_view;
 #[path = "agents_view.rs"]
 mod agents_view;
 pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextInput, glyphs};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
 use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
 
@@ -26,7 +26,7 @@ static BRANCH: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11" cy="5.5" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 5.4V10.6M11 7.1C11 9 9 9.5 5.6 10.8" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
 };
-static PULL: Icon = Icon {
+pub(crate) static PULL: Icon = Icon {
     name: "lumo-pull",
     view: 16.0,
     body: r#"<circle cx="4.5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M4.5 5.4V10.6M11.5 10.6V6.5C11.5 5.4 10.8 4.5 9.5 4.5H7.5M8.8 3L7.3 4.5L8.8 6" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -157,7 +157,7 @@ fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
         let ren = p.clone();
         r = r.renaming(&s.rename_input, |s: &mut State| &mut s.rename_input, move |s: &mut State, _| s.rename_repo(&ren), |s: &mut State, _| s.renaming = None);
     }
-    let mut out = vec![r.build(k).key(format!("repo-{}", p.display()))];
+    let mut out = vec![crate::ctx::on_right(r.build(k).key(format!("repo-{}", p.display())), crate::ctx::Target::Folder(p.clone()))];
     if menu_open && s.renaming.is_none() {
         let (dup, ren, rm) = (p.clone(), p.clone(), p.clone());
         out.push(SidebarRow::new("Duplicate").icon(&glyphs::COPY).depth(1).height(30.0)
@@ -228,6 +228,7 @@ fn pr_row(s: &State, p: &prs::LocalPr, k: &Kit) -> El {
         .on_select(move |s: &mut State, _| s.open_tab(Pane::Pr(id)))
         .build(k)
         .key(format!("pr-{id}"))
+        .on_secondary_press(move |s: &mut State, at, _: &mut rune::Tx| s.ctx = Some(crate::ctx::Ctx { target: crate::ctx::Target::Pr(id), at, sub: None }))
 }
 
 fn remote_status(state: &str) -> prs::Status {
@@ -583,18 +584,34 @@ fn pr_new_view(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).gap(16.0).items_center().child(card).child(talk).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
+static AT_THREAD: Icon = Icon {
+    name: "lumo-thread",
+    view: 16.0,
+    body: r#"<path d="M3 3.5H13V10.5H8L5 13V10.5H3Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/><path d="M5.5 6H10.5M5.5 8H9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+
 fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
     let Some(p) = s.prs.iter().find(|p| p.id == id) else {
         return panel(k).grow(1.0).h_full().center().child(empty("Pull request not found", "It may have been removed.", k));
     };
     let open = p.status == prs::Status::Open;
+    let reviewing = s.review_job.is_pending();
+    let thread_label = if s.talk.is_empty() { "Thread".to_string() } else { format!("Thread {}", s.talk.len()) };
     let mut actions = row().gap(6.0).center_y()
-        .child(Button::new("AI review").variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"));
+        .child(Button::new(if reviewing { "Reviewing…" } else { "AI review" }).variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE)
+            .disabled(reviewing).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"))
+        .child(Button::new(thread_label).variant(if s.pr_thread { ButtonVariant::Neutral } else { ButtonVariant::Ghost }).icon(&AT_THREAD)
+            .help("The PR's thread: tag any agent; each reply runs in a new session with the full thread and PR context")
+            .on_press(|s: &mut State| s.pr_thread = !s.pr_thread).build(k).key("thread"));
     if open {
         actions = actions
             .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| {
                 let r = prs::set_status(&s.repo, id, prs::Status::Closed);
+                let closed = r.is_ok();
                 s.fail(r);
+                if closed {
+                    s.close_tab(Pane::Pr(id));
+                }
             }).build(k).key("close"))
             .child(Button::new("Merge").variant(ButtonVariant::Submit).icon(&glyphs::CHECK).on_press(move |s: &mut State| {
                 let r = prs::merge(&s.repo, id);
@@ -655,20 +672,22 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
         files = files.child(empty("No file changes", "The branches are the same.", k));
     }
     let left = col().w(360.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
-        .child(col().w_full().max_h(220.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
-                .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(caption(&s.pr_files.len().to_string(), k)))
-            .child(files.scroll(ScrollSpec::default()).shrink().min_h(0.0)))
-        .child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0));
-    let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
+        .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+            .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(caption(&s.pr_files.len().to_string(), k)))
+        .child(files.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     let mut right = col().grow(1.0).min_w(0.0).min_h(0.0);
     if let Some(review) = s.reviews.get(&id) {
-        right = right.child(col().w_full().max_h(200.0).padding(12.0).gap(6.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
-            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base)))
-            .child(col().w_full().child(text(review.clone()).font(k.ty.ui).color(k.c.text_muted).wrap()).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
+        right = right.child(col().w_full().max_h(260.0).padding(12.0).gap(6.0).hover_group().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
+            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(el().grow(1.0)).child(crate::rich::copy_button(review, "review-copy".into(), k)))
+            .child(col().w_full().child(crate::rich::markdown(review, k)).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
     }
-    right = right.child(d.grow(1.0).min_w(0.0).min_h(0.0));
+    right = if s.pr_thread {
+        right.child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0))
+    } else {
+        right.child(DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k).grow(1.0).min_w(0.0).min_h(0.0))
+    };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(head)
         .child(row().grow(1.0).min_h(0.0).min_w(0.0).child(left).child(right))
@@ -713,13 +732,40 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).items_center().child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-fn bubble(author: &str, body: &str, k: &Kit) -> El {
+fn bubble(author: &str, body: &str, key: String, k: &Kit) -> El {
     let initial = author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
-    row().w_full().gap(10.0).items_start()
+    let body = if body.trim().is_empty() { "No description." } else { body };
+    row().w_full().gap(10.0).items_start().hover_group()
         .child(row().size(24.0, 24.0).center().radius(12.0).fill(k.c.layer_03).child(text(initial).font(k.ty.small_medium).color(k.c.text_base)))
         .child(col().grow(1.0).min_w(0.0).padding(10.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
-            .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
-            .child(Markdown::new(if body.trim().is_empty() { "No description.".to_string() } else { body.to_string() }).hard_breaks(true).build(k)))
+            .child(row().w_full().center_y()
+                .child(text(author.to_string()).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(el().grow(1.0))
+                .child(crate::rich::copy_button(body, format!("{key}-copy"), k)))
+            .child(crate::rich::markdown(body, k)))
+}
+
+/// The right panel showing a file opened from a message link.
+fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
+    let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.path.display().to_string());
+    let head = row().w_full().h(36.0).px(10.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(icon(&glyphs::FILE_CODE, 14.0).color(k.c.icon_faint))
+        .child(col().grow(1.0).min_w(0.0)
+            .child(text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+            .child(text(p.path.display().to_string()).font(k.ty.small).color(k.c.text_faint).truncate()))
+        .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).label("Close file")
+            .on_press(|s: &mut State| s.peeked = None).build(k).key("peek-close"));
+    let body = match &p.body {
+        Err(e) => text(e.clone()).font(k.ty.small).color(k.c.text_muted).wrap(),
+        Ok(_) if crate::rich::is_image(&p.path) => crate::rich::markdown(&format!("![]({})", p.path.display()), k),
+        Ok(t) if p.path.extension().is_some_and(|e| e == "md") => crate::rich::markdown(t, k),
+        Ok(t) => {
+            let lang = p.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            Markdown::new(format!("````{lang}\n{t}\n````")).selectable(true).build(k)
+        }
+    };
+    col().w_full().h_full().min_h(0.0).child(head)
+        .child(col().w_full().padding(10.0).child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
@@ -748,10 +794,10 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
             let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         }).build(k).key("open-gh"));
     let loading = s.detail.is_pending();
-    let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, k));
+    let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, format!("gh-{n}-body"), k));
     if let Some(d) = s.shown.as_ref().filter(|d| d.pane == Some(me)) {
-        for (who, body) in &d.comments {
-            thread = thread.child(bubble(who, body, k));
+        for (i, (who, body)) in d.comments.iter().enumerate() {
+            thread = thread.child(bubble(who, body, format!("gh-{n}-c{i}"), k));
         }
     }
     if loading {
@@ -802,14 +848,15 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
 /// Enter sends; there is no send button (as in opencode-rune's composer).
 fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
     col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
-        .child(row().w_full().px(14.0).pt(12.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().px(6.0).pt(4.0).child(input.grow(1.0).min_w(0.0)))
         .child(row().w_full().px(8.0).pb(8.0).gap(2.0).center_y().children(tools).child(el().grow(1.0))
             .child(text("Enter to send · Shift+Enter new line").font(k.ty.small).color(k.c.text_faint)).child(el().w(6.0)))
 }
 
-/// The chat box's text field: plain (the box is its frame), roomy, and taller as lines are added.
-fn chat_input(edit: &TextEdit, placeholder: String) -> TextInput {
-    TextInput::new(edit).placeholder(placeholder).plain().height(52.0)
+/// The chat box's text field: plain (the box is its frame), wrapping onto new lines and
+/// growing with them up to 10 rows, then scrolling inside.
+fn chat_input(edit: &TextEdit, placeholder: String) -> TextArea {
+    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(1, 10).width(None)
 }
 
 /// A small toolbar button in the chat box, like Slack's @ and /.
@@ -820,7 +867,8 @@ fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut 
 
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
-    let input = chat_input(&s.talk_draft, "Comment, or tag an agent: @fix work on this".into())
+    let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; @agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: @fix work on this" };
+    let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
     let at = chat_tool("@", "Tag an agent", "talk-at".into(), k, |s: &mut State| {
@@ -838,8 +886,8 @@ fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
     if s.talk.is_empty() {
         thread = thread.child(caption("No comments yet. Tag an agent with @name to put it to work here.", k).wrap());
     }
-    for n in &s.talk {
-        thread = thread.child(bubble(&n.author, &n.body, k));
+    for (i, n) in s.talk.iter().enumerate() {
+        thread = thread.child(bubble(&n.author, &n.body, format!("talk-{i}"), k));
     }
     for (key, h) in &s.ws.talking {
         if *key == s.talk_key {
@@ -848,7 +896,7 @@ fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
     }
     col().w_full().h_full().min_h(0.0)
         .child(row().w_full().h(32.0).px(12.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(text("Conversation").font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.talk.len().to_string(), k)))
+            .child(text(if matches!(me, Pane::Pr(_)) { "Thread" } else { "Conversation" }).font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.talk.len().to_string(), k)))
         .child(thread.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
         .child(talk_composer(s, me, k))
 }
@@ -883,32 +931,25 @@ fn center(s: &State, k: &Kit) -> El {
         Some(me @ (Pane::Gh(_) | Pane::Issue(_))) => remote_view(s, me, k),
         None => nothing_open(k),
     };
-    let mut c = col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
+    col().key("center").w_full().h_full().min_w(0.0).min_h(0.0)
         .child(row().w_full().h(40.0).px(4.0).center_y().min_w(0.0).child(tab_strip(s, k).grow(1.0).min_w(0.0)))
-        .child(col().grow(1.0).min_h(0.0).min_w(0.0).px(8.0).pb(8.0).child(body));
-    if !s.status.is_empty() {
-        c = c.child(row().w_full().h(26.0).px(14.0).gap(8.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-            .child(dot(red()))
-            .child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).shrink().min_w(0.0).truncate())
-            .child(el().grow(1.0))
-            .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-                .label("Dismiss").on_press(|s: &mut State| s.status.clear()).build(k).key("status-x")));
-    }
-    c
+        .child(col().grow(1.0).min_h(0.0).min_w(0.0).px(8.0).pb(8.0).child(body))
 }
+
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.persist();
-    let k = Kit::neutral(true);
+    let k = s.theme.kit();
     let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
     let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
     let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
+    let in_code = s.ws.space == crate::space::Space::Code;
     let lead = row().gap(8.0).center_y()
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .children((!branch.is_empty()).then(|| pill(branch, green(), &k)));
+        .children(in_code.then(|| text(title).font(k.ty.ui_medium).color(k.c.text_base)))
+        .children((in_code && !branch.is_empty()).then(|| pill(branch, green(), &k)));
     let syncing = s.syncing.is_pending() || s.busy.is_some();
     let trail = row().gap(2.0).center_y()
-        .children((!s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
+        .children((in_code && !s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
         .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
             .on_press(|s: &mut State| {
                 s.refresh();
@@ -926,9 +967,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
             .on_press(|s: &mut State| s.right.toggle()).build(&k).key("inspector-toggle"));
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
-    SplitView::new(center(s, &k))
+    let mut overlays = Vec::new();
+    crate::ctx::mount(s, &k, &mut overlays);
+    crate::palette::mount(s, &k, &mut overlays);
+    let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
+        .inspector(&s.right, |s: &mut State| &mut s.right, if let Some(p) = &s.peeked { peek_panel(p, &k) } else if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
@@ -937,5 +981,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).edge(14.0).gap(4.0).in_header())
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
-        .build(&k)
+        .build(&k);
+    rune_kit::root(base, overlays)
 }

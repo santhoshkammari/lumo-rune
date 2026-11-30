@@ -444,6 +444,13 @@ impl ComposerHost for State {
         if text.is_empty() {
             return;
         }
+        if text == "/clear" {
+            // A fresh session in the same folder takes this one's place; the old one stays listed.
+            let dir = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
+            self.oc.edit = TextEdit::new("");
+            self.oc.new_session(dir);
+            return;
+        }
         let mid = opencode_kit::client::message_id();
         if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
             t.messages.push(Message::User { id: mid.clone(), text: text.clone() });
