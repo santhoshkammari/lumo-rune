@@ -57,6 +57,7 @@ pub enum Tab {
     Skills,
     Usage,
     Fuel,
+    Appearance,
 }
 
 impl Space {
