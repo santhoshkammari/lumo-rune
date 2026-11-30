@@ -133,7 +133,7 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
     let mut usage = col().w_full().gap(8.0);
     if let Ok(list) = &s.ws.usage {
-        for u in list.iter().filter(|u| !u.windows.is_empty()) {
+        for u in list.iter().filter(|u| !u.windows.is_empty() && s.ws.providers.sidebar(&u.id, true)) {
             let mut bars = row().w_full().gap(10.0);
             for (name, pct, _) in &u.windows {
                 let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
@@ -147,6 +147,12 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
             let name = u.provider.split([' ', '/']).next().unwrap_or("").to_string();
             usage = usage.child(col().w_full().gap(4.0).child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(bars));
         }
+    }
+    let quota_ids: Vec<&str> = s.ws.usage.as_deref().unwrap_or(&[]).iter().filter(|u| !u.windows.is_empty()).map(|u| u.id.as_str()).collect();
+    for (id, tokens, _) in s.ws.card.providers.iter().filter(|(id, ..)| !quota_ids.contains(&id.as_str()) && s.ws.providers.sidebar(id, false)) {
+        usage = usage.child(row().w_full().gap(6.0).center_y()
+            .child(text(crate::providers::name(id)).font(k.ty.small_medium).color(k.c.text_base).truncate().shrink().min_w(0.0)).child(el().grow(1.0))
+            .child(text(format!("{} · 24h", work::compact(*tokens))).font(k.ty.small).color(k.c.text_faint)));
     }
     let card = col().grow(1.0).min_w(0.0).gap(4.0)
         .child(row().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
@@ -548,7 +554,56 @@ fn fuel_view(s: &State, k: &Kit) -> El {
     let sub = f.error.clone().unwrap_or_else(|| "OpenCode token use, read from opencode.db".into());
     col().grow(1.0).w_full().min_h(0.0)
         .child(row().w_full().px(18.0).pt(14.0).gap(8.0).center_y().child(caption(&sub, k)).child(el().grow(1.0)).child(ranges))
-        .child(col().w_full().padding(18.0).gap(14.0).child(stats).child(chart).child(models).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(col().w_full().padding(18.0).gap(14.0).child(stats).child(providers_card(s, k)).child(chart).child(models).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+/// Every fuel provider with its quota or tokens, an on/off switch, and whether it shows in
+/// the sidebar; add any provider by its OpenCode id.
+fn providers_card(s: &State, k: &Kit) -> El {
+    let ws = &s.ws;
+    let usage = ws.usage.as_deref().unwrap_or(&[]);
+    let rows = crate::providers::rows(usage, &ws.fuel, &ws.providers);
+    let mut card = col().w_full().padding(14.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(row().w_full().pb(6.0).gap(8.0).center_y().child(text("Providers").font(k.ty.ui_medium).color(k.c.text_base)).child(el().grow(1.0))
+            .child(caption("On", k).w(44.0)).child(caption("Sidebar", k).w(56.0)));
+    for r in &rows {
+        let detail = match &r.quota {
+            Some(q) if !q.error.is_empty() => q.error.clone(),
+            Some(q) if !q.windows.is_empty() => q.windows.iter().map(|(n, p, _)| format!("{n} {p:.0}%")).collect::<Vec<_>>().join(" · "),
+            Some(q) if !q.configured => "No credentials".into(),
+            _ => String::new(),
+        };
+        let used = if r.calls > 0 { format!("{} tokens · {} calls", work::compact(r.tokens), r.calls) } else { "no calls in range".into() };
+        let sub = [detail, used].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let (on_id, side_id, rm_id, show) = (r.id.clone(), r.id.clone(), r.id.clone(), !r.sidebar);
+        let ink = if r.on { k.c.text_base } else { k.c.text_faint };
+        card = card.child(row().key(format!("prov-{}", r.id)).w_full().py(6.0).gap(8.0).center_y()
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(row().gap(6.0).center_y().child(text(r.name.clone()).font(k.ty.ui).color(ink))
+                    .child(text(r.id.clone()).font(k.ty.small).color(k.c.text_faint)))
+                .child(text(sub).font(k.ty.small).color(k.c.text_faint).truncate()))
+            .children(r.added.then(|| IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Remove provider")
+                .on_press(move |s: &mut State| if let Err(e) = s.ws.providers.remove(&rm_id) { s.status = e; }).build(k).key(format!("prov-rm-{}", r.id))))
+            .child(el().w(44.0).child(rune_kit::Switch::new(r.on).label(format!("{} on", r.name)).hide_label().control_size(ControlSize::Small)
+                .on_toggle(move |s: &mut State| if let Err(e) = s.ws.providers.toggle_on(&on_id) { s.status = e; }).build(k).key(format!("prov-on-{}", r.id))))
+            .child(el().w(56.0).child(rune_kit::Switch::new(r.sidebar).label(format!("{} in sidebar", r.name)).hide_label().control_size(ControlSize::Small).disabled(!r.on)
+                .on_toggle(move |s: &mut State| if let Err(e) = s.ws.providers.set_sidebar(&side_id, show) { s.status = e; }).build(k).key(format!("prov-side-{}", r.id)))));
+    }
+    if rows.is_empty() {
+        card = card.child(caption(if ws.usage_load.is_pending() || ws.fuel_load.is_pending() { "Loading providers…" } else { "No providers yet." }, k));
+    }
+    let add = |s: &mut State| {
+        let id = s.ws.provider_new.text.clone();
+        match s.ws.providers.add(&id) {
+            Ok(()) => s.ws.provider_new = TextEdit::new(""),
+            Err(e) => s.status = e,
+        }
+    };
+    card.child(row().w_full().pt(8.0).gap(8.0).center_y()
+        .child(TextInput::new(&ws.provider_new).placeholder("Add a provider by id, like anthropic or zai").height(30.0)
+            .on_edit(|s: &mut State| &mut s.ws.provider_new).on_submit(move |s: &mut State, _| add(s)).build(k).key("prov-new").grow(1.0))
+        .child(Button::new("Add provider").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+            .disabled(ws.provider_new.text.trim().is_empty()).on_press(add).build(k).key("prov-add")))
 }
 
 // ---------- settings: agents ----------
@@ -747,7 +802,7 @@ fn usage_view(s: &State, k: &Kit) -> El {
     match &ws.usage {
         Err(e) => list = list.child(caption(e, k).wrap()),
         Ok(v) if v.is_empty() => list = list.child(caption(if ws.usage_load.is_pending() { "Checking providers…" } else { "No providers configured." }, k)),
-        Ok(v) => for (i, u) in v.iter().enumerate() {
+        Ok(v) => for (i, u) in v.iter().filter(|u| u.configured && s.ws.providers.on(&u.id)).enumerate() {
             let mut card = col().key(format!("use-{i}")).w_full().padding(14.0).gap(10.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
                 .child(row().gap(8.0).center_y().child(text(u.provider.clone()).font(k.ty.ui_medium).color(k.c.text_base))
                     .children((!u.plan.is_empty()).then(|| caption(&u.plan, k))));
