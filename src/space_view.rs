@@ -245,6 +245,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
     let tools = vec![
         chat_tool("@", "Tag an agent", "draft-at".into(), k, |s: &mut State| s.ws.insert_draft("@")),
+        chat_tool("#", "Link a channel", "draft-hash".into(), k, |s: &mut State| s.ws.insert_draft("#")),
         chat_tool("/", "Commands: /clear", "draft-slash".into(), k, |s: &mut State| {
             if s.ws.draft.text.is_empty() {
                 s.ws.insert_draft("/");
@@ -267,17 +268,21 @@ fn channel_view(s: &State, k: &Kit) -> El {
         }
         composer = composer.child(menu);
     }
-    let matches = ws.mention_matches();
+    let matches = ws.tag_matches();
     if !matches.is_empty() {
         let pick = ws.mention_pick.min(matches.len() - 1);
         let mut menu = col().w_full().padding(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
-        for (i, m) in matches.iter().enumerate() {
-            let h = m.handle.clone();
+        for (i, m) in matches.into_iter().enumerate() {
+            let lead = match &m.avatar {
+                Some(h) => avatar(h, 20.0, k),
+                None => row().size(20.0, 20.0).center().child(icon(&HASH, 14.0).color(k.c.icon_faint)),
+            };
+            let insert = m.insert.clone();
             let mut r = row().w_full().gap(8.0).px(8.0).py(5.0).center_y().radius(k.radius.sm)
-                .child(avatar(&m.handle, 20.0, k))
-                .child(text(format!("@{}", m.handle)).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(m.display.clone()).font(k.ty.small).color(k.c.text_muted))
-                .on_press(move |s: &mut State| s.ws.accept_mention(&h)).key(format!("mention-{i}"));
+                .child(lead)
+                .child(text(m.insert).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(m.sub).font(k.ty.small).color(k.c.text_muted).truncate())
+                .on_press(move |s: &mut State| s.ws.accept_tag(&insert)).key(format!("mention-{i}"));
             if i == pick {
                 r = r.fill(k.c.layer_03);
             }

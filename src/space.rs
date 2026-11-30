@@ -53,6 +53,14 @@ pub const COMMANDS: &[(&str, &str)] = &[("/clear", "Clear every message in this 
 type AgentDone = (String, i64, Result<String, String>);
 type TalkDone = (String, String, Result<String, String>);
 
+/// One entry in the composer's tag popup.
+pub struct Suggestion {
+    pub insert: String,
+    pub sub: String,
+    /// The member handle to draw an avatar for; channels have none.
+    pub avatar: Option<String>,
+}
+
 pub struct Ws {
     pub space: Space,
     pub board: Board,
@@ -288,36 +296,53 @@ impl Ws {
         self.board.channels.iter().find(|c| Some(c.id) == self.channel)
     }
 
-    /// The `@word` being typed at the caret: its byte start and the word after `@`.
-    pub fn mention_query(&self) -> Option<(usize, String)> {
+    /// The `@word` or `#word` being typed at the caret: its byte start, the sigil, and the word.
+    pub fn tag_query(&self) -> Option<(usize, char, String)> {
         let caret = self.draft.range().1.min(self.draft.text.len());
         let before = &self.draft.text[..caret];
-        let at = before.rfind('@')?;
+        let at = before.rfind(['@', '#'])?;
+        let sigil = before[at..].chars().next()?;
         let word = &before[at + 1..];
         let starts_word = at == 0 || before[..at].ends_with(char::is_whitespace);
-        (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, word.to_lowercase()))
+        (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, sigil, word.to_lowercase()))
     }
 
-    /// Board members matching the `@word` at the caret, agents first.
-    pub fn mention_matches(&self) -> Vec<Member> {
-        let Some((_, q)) = self.mention_query() else { return vec![] };
-        let mut m: Vec<Member> = self.board.members.iter()
-            .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
-            .cloned().collect();
-        m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
-        m.truncate(6);
-        m
+    /// What the `@word` (members, agents first) or `#word` (channels) at the caret could be.
+    pub fn tag_matches(&self) -> Vec<Suggestion> {
+        let Some((_, sigil, q)) = self.tag_query() else { return vec![] };
+        let mut out: Vec<Suggestion> = if sigil == '#' {
+            let mut chans: Vec<&work::Channel> = self.board.channels.iter()
+                .filter(|c| !c.dm && c.name.to_lowercase().contains(&q)).collect();
+            chans.sort_by_key(|c| !c.name.to_lowercase().starts_with(&q));
+            chans.into_iter().map(|c| Suggestion { insert: format!("#{}", c.name), sub: c.topic.clone(), avatar: None }).collect()
+        } else {
+            let mut m: Vec<&Member> = self.board.members.iter()
+                .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
+                .collect();
+            m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
+            m.into_iter().map(|m| Suggestion { insert: format!("@{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()) }).collect()
+        };
+        out.truncate(6);
+        out
     }
 
-    /// Replaces the `@word` at the caret with `@handle `.
-    pub fn accept_mention(&mut self, handle: &str) {
-        let Some((at, _)) = self.mention_query() else { return };
+    /// Replaces the tag word at the caret with `insert` and a space.
+    pub fn accept_tag(&mut self, insert: &str) {
+        let Some((at, _, _)) = self.tag_query() else { return };
         let caret = self.draft.range().1.min(self.draft.text.len());
         let mut text = self.draft.text.clone();
-        text.replace_range(at..caret, &format!("@{handle} "));
+        text.replace_range(at..caret, &format!("{insert} "));
         self.draft.replace_text(text);
-        self.draft.set_caret(at + handle.len() + 2);
+        self.draft.set_caret(at + insert.len() + 1);
         self.mention_pick = 0;
+    }
+
+    /// Opens the channel named `name` (a `#name` link in a message).
+    pub fn open_channel_named(&mut self, name: &str) {
+        match self.board.channels.iter().find(|c| c.name == name).map(|c| c.id) {
+            Some(id) => self.open_channel(id),
+            None => self.note = format!("No channel #{name}"),
+        }
     }
 
     /// Up/Down move through the suggestions, Tab or Enter takes one.
@@ -327,7 +352,7 @@ impl Ws {
             self.draft.set_caret(c.len());
             return true;
         }
-        let matches = self.mention_matches();
+        let matches = self.tag_matches();
         if matches.is_empty() {
             return false;
         }
@@ -336,8 +361,8 @@ impl Ws {
             rune::Key::Up => self.mention_pick = (self.mention_pick + n - 1) % n,
             rune::Key::Down => self.mention_pick = (self.mention_pick + 1) % n,
             rune::Key::Tab | rune::Key::Enter => {
-                let h = matches[self.mention_pick.min(n - 1)].handle.clone();
-                self.accept_mention(&h);
+                let insert = matches[self.mention_pick.min(n - 1)].insert.clone();
+                self.accept_tag(&insert);
             }
             _ => return false,
         }
@@ -368,7 +393,7 @@ impl Ws {
     pub fn insert_draft(&mut self, s: &str) {
         let at = self.draft.range().1.min(self.draft.text.len());
         let mut text = self.draft.text.clone();
-        let pad = if at > 0 && !text[..at].ends_with(char::is_whitespace) && s == "@" { " " } else { "" };
+        let pad = if at > 0 && !text[..at].ends_with(char::is_whitespace) && (s == "@" || s == "#") { " " } else { "" };
         text.insert_str(at, &format!("{pad}{s}"));
         self.draft.replace_text(text);
         self.draft.set_caret(at + pad.len() + s.len());
