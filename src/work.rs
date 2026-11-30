@@ -201,6 +201,19 @@ pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64,
     Ok(next)
 }
 
+/// A value from board.db's `settings` table.
+pub fn setting(key: &str) -> Option<String> {
+    let c = open().ok()?;
+    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+}
+
+pub fn set_setting(key: &str, value: &str) -> Result<(), String> {
+    let c = open().map_err(|e| e.to_string())?;
+    c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// A message found by [`search_messages`], with the channel it is in.
 pub struct Found {
     pub channel_id: i64,
