@@ -158,6 +158,8 @@ pub struct Ws {
     /// OpenCode agent and reasoning effort for the agent being edited ("" = default).
     pub a_agent: String,
     pub a_effort: String,
+    pub a_permission: String,
+    pub a_tools_off: Vec<String>,
     pub note: String,
 }
 
@@ -235,6 +237,8 @@ impl Default for Ws {
             a_persona: TextEdit::new(""),
             a_agent: String::new(),
             a_effort: String::new(),
+            a_permission: String::new(),
+            a_tools_off: vec![],
             note: String::new(),
         }
     }
@@ -640,6 +644,8 @@ impl Ws {
         self.a_persona = TextEdit::new(&m.persona);
         self.a_agent = m.agent.clone();
         self.a_effort = m.effort.clone();
+        self.a_permission = m.permission.clone();
+        self.a_tools_off = crate::access::off_list(&m.tools_off).into_iter().map(String::from).collect();
     }
 
     /// Changes one agent's settings in place (from its right-click menu).
@@ -688,6 +694,8 @@ impl Ws {
             directory: self.a_dir.text.trim().to_string(),
             agent: self.a_agent.clone(),
             effort: self.a_effort.clone(),
+            permission: self.a_permission.clone(),
+            tools_off: self.a_tools_off.join(","),
         };
         match work::save_agent(&m) {
             Ok(()) => {

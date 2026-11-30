@@ -68,6 +68,10 @@ pub struct Member {
     pub agent: String,
     /// Reasoning effort (the model variant); "" = the model's default.
     pub effort: String,
+    /// Permission level from [`crate::access::LEVELS`]; "" = OpenCode's config.
+    pub permission: String,
+    /// Comma-separated tools turned off for this agent.
+    pub tools_off: String,
 }
 
 impl Member {
@@ -77,11 +81,12 @@ impl Member {
     }
 }
 
-pub(crate) const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
+pub(crate) const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,''), COALESCE(permission,''), COALESCE(tools_off,'')";
 
 pub(crate) fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
     Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
-                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
+                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)?,
+                permission: r.get(8)?, tools_off: r.get(9)? })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +122,10 @@ pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
     if c.prepare("SELECT agent, effort FROM members LIMIT 0").is_err() {
         let _ = c.execute("ALTER TABLE members ADD COLUMN agent TEXT DEFAULT ''", []);
         let _ = c.execute("ALTER TABLE members ADD COLUMN effort TEXT DEFAULT ''", []);
+    }
+    if c.prepare("SELECT permission, tools_off FROM members LIMIT 0").is_err() {
+        let _ = c.execute("ALTER TABLE members ADD COLUMN permission TEXT DEFAULT ''", []);
+        let _ = c.execute("ALTER TABLE members ADD COLUMN tools_off TEXT DEFAULT ''", []);
     }
     Ok(c)
 }
@@ -236,10 +245,13 @@ pub fn search_messages(q: &str, limit: usize) -> Vec<Found> {
 pub fn save_agent(m: &Member) -> Result<(), String> {
     let c = open().map_err(|e| e.to_string())?;
     c.execute(
-        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, permission, tools_off, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory,
-           agent = excluded.agent, effort = excluded.effort, hidden = 0",
-        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, HUMAN, now()]).map_err(|e| e.to_string())?;
+           agent = excluded.agent, effort = excluded.effort, permission = excluded.permission, tools_off = excluded.tools_off, hidden = 0",
+        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, m.permission, m.tools_off, HUMAN, now()]).map_err(|e| e.to_string())?;
+    if crate::access::sync(m)? {
+        std::thread::spawn(crate::access::reload_opencode);
+    }
     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
     if let Some(g) = general {
         let _ = c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![g, m.handle]);
@@ -258,6 +270,7 @@ pub fn delete_agent(handle: &str) -> Result<(), String> {
         return Err(format!("no agent @{handle}"));
     }
     c.execute("UPDATE channels SET archived_at = ?2 WHERE name = ?1", params![format!("dm-{handle}"), now()]).map_err(|e| e.to_string())?;
+    crate::access::remove(handle);
     Ok(())
 }
 
@@ -323,8 +336,12 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     let workspace = deps.workspace.to_string_lossy().to_string();
     let dir = if m.directory.is_empty() { workspace } else { m.directory.clone() };
     let title = session.is_none().then(|| format!("{}_{name}", m.display));
+    // Keep the agent file in step even when the agent was changed outside Lumo's Settings.
+    if crate::access::sync(&m)? {
+        crate::access::reload_opencode();
+    }
     let (reply, sid) = opencode_turn(
-        &dir, &m.model_ref(), &m.agent, session.as_deref().or(pre_session.as_deref()),
+        &dir, &m.model_ref(), &crate::access::run_as(&m), session.as_deref().or(pre_session.as_deref()),
         title.as_deref(), &prompt, &deps.opencode,
     )?;
     if session.is_none() && !sid.is_empty() {
