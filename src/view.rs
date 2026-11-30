@@ -583,18 +583,34 @@ fn pr_new_view(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().child(col().w_full().padding(32.0).gap(16.0).items_center().child(card).child(talk).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
+static AT_THREAD: Icon = Icon {
+    name: "lumo-thread",
+    view: 16.0,
+    body: r#"<path d="M3 3.5H13V10.5H8L5 13V10.5H3Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/><path d="M5.5 6H10.5M5.5 8H9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+
 fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
     let Some(p) = s.prs.iter().find(|p| p.id == id) else {
         return panel(k).grow(1.0).h_full().center().child(empty("Pull request not found", "It may have been removed.", k));
     };
     let open = p.status == prs::Status::Open;
+    let reviewing = s.review_job.is_pending();
+    let thread_label = if s.talk.is_empty() { "Thread".to_string() } else { format!("Thread {}", s.talk.len()) };
     let mut actions = row().gap(6.0).center_y()
-        .child(Button::new("AI review").variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"));
+        .child(Button::new(if reviewing { "Reviewing…" } else { "AI review" }).variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE)
+            .disabled(reviewing).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"))
+        .child(Button::new(thread_label).variant(if s.pr_thread { ButtonVariant::Neutral } else { ButtonVariant::Ghost }).icon(&AT_THREAD)
+            .help("The PR's thread: tag any agent; each reply runs in a new session with the full thread and PR context")
+            .on_press(|s: &mut State| s.pr_thread = !s.pr_thread).build(k).key("thread"));
     if open {
         actions = actions
             .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| {
                 let r = prs::set_status(&s.repo, id, prs::Status::Closed);
+                let closed = r.is_ok();
                 s.fail(r);
+                if closed {
+                    s.close_tab(Pane::Pr(id));
+                }
             }).build(k).key("close"))
             .child(Button::new("Merge").variant(ButtonVariant::Submit).icon(&glyphs::CHECK).on_press(move |s: &mut State| {
                 let r = prs::merge(&s.repo, id);
@@ -655,20 +671,22 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
         files = files.child(empty("No file changes", "The branches are the same.", k));
     }
     let left = col().w(360.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
-        .child(col().w_full().max_h(220.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
-                .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(caption(&s.pr_files.len().to_string(), k)))
-            .child(files.scroll(ScrollSpec::default()).shrink().min_h(0.0)))
-        .child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0));
-    let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
+        .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+            .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(caption(&s.pr_files.len().to_string(), k)))
+        .child(files.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     let mut right = col().grow(1.0).min_w(0.0).min_h(0.0);
     if let Some(review) = s.reviews.get(&id) {
-        right = right.child(col().w_full().max_h(200.0).padding(12.0).gap(6.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
-            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base)))
-            .child(col().w_full().child(text(review.clone()).font(k.ty.ui).color(k.c.text_muted).wrap()).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
+        right = right.child(col().w_full().max_h(260.0).padding(12.0).gap(6.0).hover_group().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
+            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(el().grow(1.0)).child(crate::rich::copy_button(review, "review-copy".into(), k)))
+            .child(col().w_full().child(crate::rich::markdown(review, k)).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
     }
-    right = right.child(d.grow(1.0).min_w(0.0).min_h(0.0));
+    right = if s.pr_thread {
+        right.child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0))
+    } else {
+        right.child(DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k).grow(1.0).min_w(0.0).min_h(0.0))
+    };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(head)
         .child(row().grow(1.0).min_h(0.0).min_w(0.0).child(left).child(right))
@@ -848,7 +866,8 @@ fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut 
 
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
-    let input = chat_input(&s.talk_draft, "Comment, or tag an agent: @fix work on this".into())
+    let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; @agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: @fix work on this" };
+    let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
     let at = chat_tool("@", "Tag an agent", "talk-at".into(), k, |s: &mut State| {
@@ -876,7 +895,7 @@ fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
     }
     col().w_full().h_full().min_h(0.0)
         .child(row().w_full().h(32.0).px(12.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-            .child(text("Conversation").font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.talk.len().to_string(), k)))
+            .child(text(if matches!(me, Pane::Pr(_)) { "Thread" } else { "Conversation" }).font(k.ty.ui_medium).color(k.c.text_base)).child(caption(&s.talk.len().to_string(), k)))
         .child(thread.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
         .child(talk_composer(s, me, k))
 }
@@ -923,12 +942,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
     let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
     let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
+    let in_code = s.ws.space == crate::space::Space::Code;
     let lead = row().gap(8.0).center_y()
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .children((!branch.is_empty()).then(|| pill(branch, green(), &k)));
+        .children(in_code.then(|| text(title).font(k.ty.ui_medium).color(k.c.text_base)))
+        .children((in_code && !branch.is_empty()).then(|| pill(branch, green(), &k)));
     let syncing = s.syncing.is_pending() || s.busy.is_some();
     let trail = row().gap(2.0).center_y()
-        .children((!s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
+        .children((in_code && !s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
         .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
             .on_press(|s: &mut State| {
                 s.refresh();
