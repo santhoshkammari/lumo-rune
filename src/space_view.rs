@@ -1,7 +1,6 @@
 //! Views for the workspace spaces: channels, dash, chat, settings, and the sidebar's clock card.
 
 use super::*;
-use rune_kit::Markdown;
 use crate::space::{Space, Tab};
 use crate::work::{self, HUMAN};
 
@@ -185,7 +184,7 @@ fn header(title: String, sub: String, k: &Kit) -> El {
 
 fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
     let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
-    let body = Markdown::new(m.body.clone()).hard_breaks(true).build(k);
+    let body = crate::rich::markdown(&m.body, k);
     let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
     if !grouped {
         c = c.child(row().gap(8.0).center_y()
@@ -203,7 +202,8 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, k: &Kit) -> El {
         row().size(28.0, 28.0).center().radius(8.0).fill(author_color(&m.author).alpha(0.22))
             .child(text(initial).font(k.ty.small_medium).color(author_color(&m.author)))
     };
-    row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().child(avatar).child(c)
+    row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().hover_group()
+        .child(avatar).child(c).child(crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k))
 }
 
 fn when(at: f64) -> String {
@@ -611,8 +611,8 @@ fn chat_view(s: &State, k: &Kit) -> El {
     if ws.chat.is_empty() {
         list = list.child(empty("Chat", "Ask anything. Replies come from OpenCode's default model, working in your workspace folder.", k));
     }
-    for n in &ws.chat {
-        list = list.child(bubble(&n.author, &n.body, k));
+    for (i, n) in ws.chat.iter().enumerate() {
+        list = list.child(bubble(&n.author, &n.body, format!("chat-{i}"), k));
     }
     if ws.talking.iter().any(|(key, _)| key == crate::space::CHAT) {
         list = list.child(row().gap(8.0).center_y().child(dot(amber())).child(text("Lumo is thinking…").font(k.ty.small).color(k.c.text_muted)));
