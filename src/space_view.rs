@@ -639,6 +639,7 @@ fn agents_view(s: &State, k: &Kit) -> El {
             .child(f("Model", "provider/model — type to search", &ws.a_model, "ag-model", |s| &mut s.ws.a_model))
             .child(model_picker(s, k))
             .child(effort_picker(s, k))
+            .child(access_picker(s, k))
             .child(f("Folder", "/home/ntlpt24/Master/Projects/workspace", &ws.a_dir, "ag-dir", |s| &mut s.ws.a_dir))
             .child(f("Role prompt", "What this agent owns and how it works", &ws.a_persona, "ag-persona", |s| &mut s.ws.a_persona))
             .child(row().w_full().gap(8.0).child(el().grow(1.0))
@@ -657,7 +658,8 @@ fn picker_label(label: &str, k: &Kit) -> El {
 /// The OpenCode agent an agent's turns run as: build, plan, or any primary agent OpenCode has.
 fn agent_picker(s: &State, k: &Kit) -> El {
     let mut chips = row().gap(6.0).child(chip("Default", "ag-type-default".into(), s.ws.a_agent.is_empty(), k, |s| s.ws.a_agent.clear()));
-    let mut ids: Vec<String> = s.oc.catalog.agents.iter().map(|(id, _)| id.clone()).collect();
+    // Lumo's own per-agent files (lumo-<handle>) are not types to pick.
+    let mut ids: Vec<String> = s.oc.catalog.agents.iter().map(|(id, _)| id.clone()).filter(|id| !id.starts_with(crate::access::PREFIX)).collect();
     if ids.is_empty() {
         ids = vec!["build".into(), "plan".into()];
     }
@@ -704,6 +706,42 @@ fn effort_picker(s: &State, k: &Kit) -> El {
         chips = chips.child(chip(&crate::agents::capital(&e), format!("ag-ef-{e}"), s.ws.a_effort == e, k, move |s| s.ws.a_effort = pick.clone()));
     }
     col().w_full().gap(6.0).child(picker_label("Reasoning effort", k)).child(chips)
+}
+
+/// Permission level and the tools this agent may use. Anything but Default with every tool on
+/// makes Lumo write an OpenCode agent file for it, and its turns run as that agent.
+fn access_picker(s: &State, k: &Kit) -> El {
+    use crate::access::{LEVELS, TOOLS};
+    let ws = &s.ws;
+    let mut levels = row().gap(6.0).flex_wrap();
+    for (id, label, _) in LEVELS {
+        let pick = id.to_string();
+        levels = levels.child(chip(label, format!("ag-perm-{label}"), ws.a_permission == *id, k, move |s| s.ws.a_permission = pick.clone()));
+    }
+    let meaning = LEVELS.iter().find(|l| l.0 == ws.a_permission).map(|l| l.2).unwrap_or("");
+    let blocked = |tool: &str| match ws.a_permission.as_str() {
+        "noshell" => tool == "bash",
+        "readonly" => matches!(tool, "edit" | "bash"),
+        _ => false,
+    };
+    let mut tools = row().w_full().gap(8.0).flex_wrap();
+    for (id, label) in TOOLS {
+        let tool = id.to_string();
+        let on = !blocked(id) && !ws.a_tools_off.iter().any(|t| t == id);
+        tools = tools.child(row().w(150.0).gap(8.0).items_center()
+            .child(rune_kit::Switch::new(on).label(label.to_string()).hide_label().control_size(ControlSize::Small).disabled(blocked(id))
+                .on_toggle(move |s: &mut State| {
+                    let off = &mut s.ws.a_tools_off;
+                    match off.iter().position(|t| *t == tool) {
+                        Some(i) => { off.remove(i); }
+                        None => off.push(tool.clone()),
+                    }
+                }).build(k).key(format!("ag-tool-{id}")))
+            .child(text(label.to_string()).font(k.ty.small).color(if blocked(id) { k.c.text_muted } else { k.c.text_base })));
+    }
+    col().w_full().gap(6.0)
+        .child(picker_label("Permission level", k)).child(levels).child(caption(meaning, k))
+        .child(picker_label("Tools", k)).child(tools)
 }
 
 fn settings_view(s: &State, k: &Kit) -> El {

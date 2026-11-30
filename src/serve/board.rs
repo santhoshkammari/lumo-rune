@@ -93,6 +93,7 @@ pub fn save_agent(req: &Request) -> Result<Response, Response> {
     let m = work::Member {
         handle, kind: "agent".into(), display, persona: field("persona"), model: field("model"),
         directory: field("directory"), agent: field("agent"), effort: field("effort"),
+        permission: field("permission"), tools_off: field("tools_off"),
     };
     Ok(Response::from_result(work::save_agent(&m).map(|()| json!({}))))
 }
