@@ -412,11 +412,15 @@ impl Ws {
             self.clear_channel(ch.id);
             return;
         }
-        if let Err(e) = work::post(ch.id, work::HUMAN, &body) {
-            self.note = e;
-            return;
-        }
+        let id = match work::post(ch.id, work::HUMAN, &body) {
+            Ok(id) => id,
+            Err(e) => {
+                self.note = e;
+                return;
+            }
+        };
         self.draft.clear();
+        self.board.messages.push(work::Message { id, author: work::HUMAN.into(), body: body.clone(), at: work::now(), replies: 0 });
         if !work::board_service_up() {
             for handle in work::targets(&self.board, &ch, &body) {
                 self.start_agent(handle, ch.id);
@@ -582,7 +586,8 @@ impl Ws {
             changed = true;
         }
         let live = matches!(self.space, Space::Channels) || !self.running.is_empty();
-        if live && !self.board_load.is_pending() && self.board_at.elapsed() > Duration::from_secs(3) {
+        let every = Duration::from_millis(if self.running.is_empty() { 2000 } else { 1000 });
+        if live && !self.board_load.is_pending() && self.board_at.elapsed() > every {
             self.reload_board();
         }
         if let Some(f) = self.card_load.take() {
