@@ -101,6 +101,8 @@ fn items(s: &State, target: &Target) -> Vec<MenuItem> {
             vec![
                 act("Open", &HASH_ICON, move |s| s.ws.open_channel(id)),
                 copy("Copy name", format!("#{name}")),
+                act("Export as Markdown", &glyphs::FILE, move |s| s.ws.export_channel(id, "md")),
+                act("Export as JSON", &glyphs::FILE, move |s| s.ws.export_channel(id, "json")),
                 act("Clear messages", &glyphs::DASH, move |s| s.ws.clear_channel(id)),
                 act("Archive channel", &glyphs::FOLDER, move |s| s.ws.drop_channel(id, false)),
                 act("Delete channel", &glyphs::CLOSE, move |s| s.ws.drop_channel(id, true)).danger(true),

@@ -224,6 +224,22 @@ fn when(at: f64) -> String {
     }
 }
 
+/// Writes the channel's whole history, threads included, to ~/.config/lumo/exports, then
+/// shows where the file went with a button to open it.
+fn export_buttons(s: &State, id: i64, k: &Kit) -> El {
+    let b = |label: &str, format: &'static str| Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| s.ws.export_channel(id, format)).build(k).key(format!("export-{format}"));
+    let mut r = row().gap(4.0).center_y();
+    if let Some((_, path)) = s.ws.exported.as_ref().filter(|(c, _)| *c == id) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let open = path.clone();
+        r = r.child(text(format!("Saved {name}")).font(k.ty.small).color(k.c.text_faint))
+            .child(Button::new("Open").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                .on_press(move |_: &mut State| { let _ = std::process::Command::new("xdg-open").arg(&open).spawn(); }).build(k).key("export-open"));
+    }
+    r.child(b("Export .md", "md")).child(b("Export .json", "json"))
+}
+
 fn channel_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let Some(ch) = ws.current_channel() else {
@@ -300,7 +316,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
     }
     let composer = composer.child(composer_box(input, tools, k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
-        .child(header(title, sub, k))
+        .child(header(title, sub, k).child(export_buttons(s, ch.id, k)))
         .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
         .child(composer)
 }
