@@ -9,6 +9,7 @@ mod git;
 mod projects;
 mod prs;
 mod remote;
+mod ctx;
 mod rich;
 mod serve;
 mod session;
@@ -76,6 +77,8 @@ pub struct State {
     talk_key: String,
     talk_draft: TextEdit,
     peeked: Option<rich::Peek>,
+    /// The open right-click menu.
+    ctx: Option<ctx::Ctx>,
 }
 
 /// What the right panel lists.
@@ -217,6 +220,7 @@ impl State {
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
             peeked: None,
+            ctx: None,
         }
     }
 

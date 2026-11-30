@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
-mod space_view;
+pub(crate) mod space_view;
 #[path = "agents_view.rs"]
 mod agents_view;
 pub use agents_view::agent_toolbar;
@@ -157,7 +157,7 @@ fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
         let ren = p.clone();
         r = r.renaming(&s.rename_input, |s: &mut State| &mut s.rename_input, move |s: &mut State, _| s.rename_repo(&ren), |s: &mut State, _| s.renaming = None);
     }
-    let mut out = vec![r.build(k).key(format!("repo-{}", p.display()))];
+    let mut out = vec![crate::ctx::on_right(r.build(k).key(format!("repo-{}", p.display())), crate::ctx::Target::Folder(p.clone()))];
     if menu_open && s.renaming.is_none() {
         let (dup, ren, rm) = (p.clone(), p.clone(), p.clone());
         out.push(SidebarRow::new("Duplicate").icon(&glyphs::COPY).depth(1).height(30.0)
@@ -228,6 +228,7 @@ fn pr_row(s: &State, p: &prs::LocalPr, k: &Kit) -> El {
         .on_select(move |s: &mut State, _| s.open_tab(Pane::Pr(id)))
         .build(k)
         .key(format!("pr-{id}"))
+        .on_secondary_press(move |s: &mut State, at, _: &mut rune::Tx| s.ctx = Some(crate::ctx::Ctx { target: crate::ctx::Target::Pr(id), at, sub: None }))
 }
 
 fn remote_status(state: &str) -> prs::Status {
@@ -966,7 +967,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
             .on_press(|s: &mut State| s.right.toggle()).build(&k).key("inspector-toggle"));
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
-    SplitView::new(center(s, &k))
+    let mut overlays = Vec::new();
+    crate::ctx::mount(s, &k, &mut overlays);
+    let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
         .inspector(&s.right, |s: &mut State| &mut s.right, if let Some(p) = &s.peeked { peek_panel(p, &k) } else if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
         .toolbar(toolbar)
@@ -977,5 +980,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).edge(14.0).gap(4.0).in_header())
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
-        .build(&k)
+        .build(&k);
+    rune_kit::root(base, overlays)
 }
