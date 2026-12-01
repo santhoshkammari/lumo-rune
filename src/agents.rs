@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use opencode_kit::model::{
     Attachment, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
 };
 use opencode_kit::prompt::attachment_inputs;
-use rune::{FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
+use rune::{FileDialogFilesResult, FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
 use session_view::composer::{ComposerHost, is_stop_shortcut, land};
 use session_view::composer::attachments::{head, mime_for, name_of, push_unique};
@@ -184,6 +184,8 @@ pub struct Oc {
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
     children_at: Instant,
     attach_load: Latest<Result<Vec<Attachment>, String>>,
+    /// Where the attachment picker opens when the active session has no directory.
+    last_attach_dir: PathBuf,
     dock_shown: Option<String>,
     pub session_files: Vec<String>,
     session_files_load: Latest<Result<Vec<String>, String>>,
@@ -229,6 +231,7 @@ impl Default for Oc {
             children_load: Latest::default(),
             children_at: long_ago,
             attach_load: Latest::default(),
+            last_attach_dir: crate::work::workspace(),
             dock_shown: None,
             session_files: Vec::new(),
             session_files_load: Latest::default(),
@@ -496,15 +499,31 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.suggestion_sel = 0;
     }
 
-    /// Native, non-blocking file picker; bytes are read on a worker by `attach_load`.
+    fn attachment_directory(&self) -> PathBuf {
+        self.current()
+            .map(|c| c.directory.as_str())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.last_attach_dir.clone())
+    }
+
+    fn land_picked_files(&mut self, paths: Vec<PathBuf>, focus: bool) {
+        if let Some(parent) = paths.first().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
+            self.last_attach_dir = parent.to_path_buf();
+        }
+        self.attach_load.request(paths, load_paths);
+        if focus {
+            self.edit.focused = true;
+        }
+    }
+
+    /// Native, non-blocking multi-file picker; bytes are read on a worker by `attach_load`.
     pub fn pick_attachment_files(&mut self, tx: &mut Tx) {
-        let options = FileDialogOptions { title: "Attach images or files".into(), ..Default::default() };
-        tx.open_files(options, |s: &mut State, result, _| match result {
-            Ok(Some(paths)) if !paths.is_empty() => {
-                s.oc.attach_load.request(paths, load_paths);
-            }
-            Ok(_) => {}
-            Err(e) => s.oc.note = format!("Attach failed: {e}"),
+        let options = attachment_options(&self.attachment_directory());
+        tx.open_files(options, |s: &mut State, result, tx: &mut Tx| {
+            tx.instant();
+            let focus = auto_focus_composer(session_view::style::touch_controls(), tx.by_keys());
+            handle_picked_files(&mut s.oc, result, focus);
         });
     }
 
@@ -682,6 +701,46 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         }
         self.note = format!("Agent: {next}");
         self.sent.request((server, cur.id, next), |(server, id, agent)| server.switch_agent(&id, &agent).map_err(err));
+    }
+}
+
+/// Picker options for attachments: the active session's directory (or the last pick's), common
+/// attachment types plus an all-files fallback so no file becomes unpickable.
+fn attachment_options(directory: &Path) -> FileDialogOptions {
+    FileDialogOptions {
+        title: "Attach images and files".into(),
+        directory: Some(directory.to_path_buf()),
+        ..Default::default()
+    }
+    .filter("Images and documents", &["png", "jpg", "jpeg", "gif", "webp", "pdf"])
+    .filter("All files", &["*"])
+}
+
+#[derive(Debug)]
+enum PickedFiles {
+    Files(Vec<PathBuf>),
+    Cancel,
+    Failed(String),
+}
+
+fn picked_files(result: FileDialogFilesResult) -> PickedFiles {
+    match result {
+        Ok(Some(paths)) if !paths.is_empty() => PickedFiles::Files(paths),
+        Ok(_) => PickedFiles::Cancel,
+        Err(e) => PickedFiles::Failed(e.to_string()),
+    }
+}
+
+/// As upstream: a pick must not pop the OS keyboard on touch screens unless keys were used.
+fn auto_focus_composer(touch_controls: bool, by_keys: bool) -> bool {
+    !touch_controls || by_keys
+}
+
+fn handle_picked_files(oc: &mut Oc, result: FileDialogFilesResult, focus: bool) {
+    match picked_files(result) {
+        PickedFiles::Files(paths) => oc.land_picked_files(paths, focus),
+        PickedFiles::Cancel => {}
+        PickedFiles::Failed(e) => oc.note = format!("Attach failed: {e}"),
     }
 }
 
@@ -1181,4 +1240,86 @@ impl session_view::dock::DockHost for State {
 pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_options_start_in_the_given_directory_with_filters() {
+        let options = attachment_options(Path::new("/work/project"));
+        assert_eq!(options.title, "Attach images and files");
+        assert_eq!(options.directory.as_deref(), Some(Path::new("/work/project")));
+        assert!(options.filters.iter().any(|(_, ext)| ext.iter().any(|e| e == "png")));
+        assert!(options.filters.iter().any(|(_, ext)| ext.iter().any(|e| e == "pdf")));
+        assert!(options.filters.iter().any(|(name, ext)| name == "All files" && ext == &vec!["*".to_string()]));
+    }
+
+    #[test]
+    fn picker_directory_uses_the_session_or_the_last_pick() {
+        let mut oc = Oc::default();
+        oc.last_attach_dir = PathBuf::from("/last/used");
+        assert_eq!(oc.attachment_directory(), PathBuf::from("/last/used"));
+        oc.list.push(SessionInfo { id: "s1".into(), directory: "/session/dir".into(), ..Default::default() });
+        oc.active = Some("s1".into());
+        assert_eq!(oc.attachment_directory(), PathBuf::from("/session/dir"));
+    }
+
+    #[test]
+    fn multi_select_keeps_every_picked_path() {
+        let a = PathBuf::from("/work/project/a.png");
+        let b = PathBuf::from("/work/project/b.pdf");
+        match picked_files(Ok(Some(vec![a.clone(), b.clone()]))) {
+            PickedFiles::Files(paths) => assert_eq!(paths, vec![a, b]),
+            other => panic!("expected both picked files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_and_error_leave_the_composer_untouched() {
+        let mut oc = Oc::default();
+        oc.edit = TextEdit::new("draft");
+        oc.edit.focused = false;
+        let chips = oc.chat.files.len();
+        handle_picked_files(&mut oc, Ok(None), true);
+        assert_eq!(oc.edit.text, "draft");
+        assert!(!oc.edit.focused);
+        assert_eq!(oc.chat.files.len(), chips);
+        assert!(oc.note.is_empty());
+        handle_picked_files(&mut oc, Err(rune::FileDialogError("no portal".into())), true);
+        assert_eq!(oc.edit.text, "draft");
+        assert!(!oc.edit.focused);
+        assert_eq!(oc.chat.files.len(), chips);
+        assert!(oc.note.contains("Attach failed"));
+    }
+
+    #[test]
+    fn a_successful_pick_focuses_the_composer_and_remembers_the_directory() {
+        let mut oc = Oc::default();
+        oc.edit.focused = false;
+        handle_picked_files(
+            &mut oc,
+            Ok(Some(vec![PathBuf::from("/work/project/a.png")])),
+            auto_focus_composer(false, false),
+        );
+        assert!(oc.edit.focused);
+        assert!(oc.attach_load.is_pending() || oc.attach_load.take().is_some());
+        assert_eq!(oc.last_attach_dir, PathBuf::from("/work/project"));
+    }
+
+    #[test]
+    fn focus_after_pick_follows_the_touch_and_keyboard_guard() {
+        assert!(auto_focus_composer(false, false));
+        assert!(!auto_focus_composer(true, false));
+        assert!(auto_focus_composer(true, true));
+        let mut oc = Oc::default();
+        oc.edit.focused = false;
+        handle_picked_files(
+            &mut oc,
+            Ok(Some(vec![PathBuf::from("/tmp/a.png")])),
+            auto_focus_composer(true, false),
+        );
+        assert!(!oc.edit.focused);
+    }
 }
