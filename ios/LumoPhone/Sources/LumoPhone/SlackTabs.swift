@@ -100,7 +100,7 @@ struct DMsView: View {
             Text("Message an agent directly to hand it work in private.")
                 .font(.body).foregroundStyle(Slack.muted).multilineTextAlignment(.center)
             Button { composing = true } label: {
-                Text("Browse Agents").font(.body.weight(.bold)).foregroundStyle(.white)
+                Text("Browse Agents").font(.body.weight(.bold)).foregroundStyle(Slack.onSend)
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .background(Slack.green, in: .rect(cornerRadius: 10))
             }
@@ -172,7 +172,7 @@ struct ActivityView: View {
                 PersonAvatar(handle: i.author, size: 44)
                     .overlay(alignment: .bottomTrailing) {
                         Image(systemName: i.replies > 0 ? "bubble.left.fill" : i.dm ? "bubble.left.and.bubble.right.fill" : "at")
-                            .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                            .font(.system(size: 10, weight: .bold)).foregroundStyle(Slack.strong)
                             .frame(width: 20, height: 20)
                             .background(Slack.aubergine, in: .circle)
                             .overlay(Circle().stroke(Slack.background, lineWidth: 2))
@@ -283,16 +283,16 @@ struct SearchView: View {
         SlackHeader {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.8))
-                    TextField("", text: $query, prompt: Text("Search").foregroundStyle(.white.opacity(0.7)))
-                        .foregroundStyle(.white).focused($focused).submitLabel(.search)
+                    Image(systemName: "magnifyingglass").foregroundStyle(Slack.strong.opacity(0.8))
+                    TextField("", text: $query, prompt: Text("Search").foregroundStyle(Slack.strong.opacity(0.7)))
+                        .foregroundStyle(Slack.strong).focused($focused).submitLabel(.search)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .onSubmit { remember() }
                 }
                 .padding(.horizontal, 14).frame(height: 44)
                 .glassEffect(.regular, in: .capsule)
                 Button(action: close) {
-                    Image(systemName: "xmark").font(.body.weight(.semibold)).foregroundStyle(.white).frame(width: 44, height: 44)
+                    Image(systemName: "xmark").font(.body.weight(.semibold)).foregroundStyle(Slack.strong).frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)

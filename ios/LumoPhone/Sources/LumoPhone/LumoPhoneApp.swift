@@ -3,13 +3,15 @@ import SwiftUI
 @main
 struct LumoPhoneApp: App {
     @State private var model = AppModel()
+    @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
 
     var body: some Scene {
         WindowGroup {
             RootView()
+                .id(theme)
                 .environment(model)
-                .tint(.primary)
-                .preferredColorScheme(.dark)
+                .tint(Slack.strong)
+                .preferredColorScheme(AppTheme.current.dark ? .dark : .light)
         }
     }
 }

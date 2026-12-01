@@ -1,40 +1,85 @@
 import SwiftUI
 import UIKit
 
-/// ChatGPT's dark look on Slack's layout: pure black canvas, neutral greys, white accents, no tints.
-enum Slack {
-    static func dyn(_ light: UIColor, _ dark: UIColor) -> Color {
-        Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
+/// The app's colour themes. Every Slack colour below reads the current one, and the app root
+/// re-renders on change (`.id(theme)`), so a switch repaints every screen at once.
+enum AppTheme: String, CaseIterable, Identifiable {
+    case slate, midnight, dracula, nord, githubLight, solarized
+
+    var id: String { rawValue }
+    static let key = "app.theme"
+    static var current: AppTheme { AppTheme(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .slate }
+
+    var title: String {
+        switch self {
+        case .slate: "Slate"
+        case .midnight: "Midnight"
+        case .dracula: "Dracula"
+        case .nord: "Nord"
+        case .githubLight: "GitHub Light"
+        case .solarized: "Solarized Light"
+        }
     }
 
+    var blurb: String {
+        switch self {
+        case .slate: "Slack's dark grey, the default"
+        case .midnight: "True black, easiest on OLED and at night"
+        case .dracula: "The classic developer dark theme"
+        case .nord: "Cool, low-contrast arctic blues"
+        case .githubLight: "Clean and bright, like GitHub"
+        case .solarized: "Warm paper tones, soft on the eyes"
+        }
+    }
+
+    var dark: Bool { self != .githubLight && self != .solarized }
+
+    /// background, raised, bubble, text, strong, muted, link
+    var hex: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) {
+        switch self {
+        case .slate: (0x1A1D21, 0x222529, 0x313338, 0xECECEC, 0xFFFFFF, 0x9B9B9B, 0x1D9BD1)
+        case .midnight: (0x000000, 0x0E0E10, 0x1C1C1E, 0xE5E5E7, 0xFFFFFF, 0x8E8E93, 0x0A84FF)
+        case .dracula: (0x282A36, 0x2F3241, 0x44475A, 0xF8F8F2, 0xFFFFFF, 0x9AA2C8, 0xBD93F9)
+        case .nord: (0x2E3440, 0x3B4252, 0x434C5E, 0xE5E9F0, 0xECEFF4, 0x9AA5B8, 0x88C0D0)
+        case .githubLight: (0xFFFFFF, 0xF6F8FA, 0xEAEEF2, 0x1F2328, 0x0D1117, 0x59636E, 0x0969DA)
+        case .solarized: (0xFDF6E3, 0xF5EEDB, 0xEEE8D5, 0x3B4A50, 0x073642, 0x6F7F80, 0x268BD2)
+        }
+    }
+}
+
+/// Slack's layout, painted by the current `AppTheme`.
+enum Slack {
     static func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> UIColor {
         UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: a)
     }
+    private static func c(_ hex: UInt32, _ a: CGFloat = 1) -> Color { Color(uiColor: rgb(hex, a)) }
+    private static var t: AppTheme { AppTheme.current }
 
-    static let aubergine = Color(uiColor: rgb(0x2F2F2F))
-    static let header = LinearGradient(colors: [background, background], startPoint: .leading, endPoint: .trailing)
-    static let background = dyn(.white, rgb(0x1A1D21))
-    static let raised = dyn(rgb(0xF4F4F4), rgb(0x222529))
-    /// Your message bubble, like ChatGPT's.
-    static let bubble = dyn(rgb(0xF0F0F0), rgb(0x313338))
-    static let line = dyn(rgb(0x000000, 0.10), rgb(0xFFFFFF, 0.10))
-    static let outline = dyn(rgb(0x000000, 0.14), rgb(0xFFFFFF, 0.16))
-    static let text = dyn(rgb(0x0D0D0D), rgb(0xECECEC))
-    static let strong = dyn(rgb(0x0D0D0D), .white)
-    static let muted = dyn(rgb(0x5D5D5D), rgb(0x9B9B9B))
-    static let tabTint = dyn(.black, .white)
-    static let lavender = dyn(rgb(0x5D5D5D), rgb(0xB4B4B4))
-    static let chipOn = dyn(rgb(0xE8E8E8), rgb(0x2F2F2F))
-    static let chipOnBorder = dyn(rgb(0x000000, 0.2), rgb(0xFFFFFF, 0.22))
-    static let fab = Color(uiColor: rgb(0x2F2F2F))
-    static let green = dyn(rgb(0x2F2F2F), rgb(0x2F2F2F))
-    static let send = dyn(.black, .white)
-    static let bannerFill = dyn(rgb(0xF4F4F4), rgb(0x222529))
-    static let bannerBorder = dyn(rgb(0x000000, 0.12), rgb(0xFFFFFF, 0.12))
-    static let link = dyn(rgb(0x1264A3), rgb(0x1D9BD1))
-    static let presence = Color(uiColor: rgb(0x2BAC76))
+    static var background: Color { c(t.hex.0) }
+    static var raised: Color { c(t.hex.1) }
+    /// Your message bubble, chips, the floating button.
+    static var bubble: Color { c(t.hex.2) }
+    static var text: Color { c(t.hex.3) }
+    static var strong: Color { c(t.hex.4) }
+    static var muted: Color { c(t.hex.5) }
+    static var link: Color { c(t.hex.6) }
+    static var header: LinearGradient { LinearGradient(colors: [background, background], startPoint: .leading, endPoint: .trailing) }
+    static var line: Color { c(t.hex.4, 0.10) }
+    static var outline: Color { c(t.hex.4, 0.15) }
+    static var tabTint: Color { strong }
+    static var lavender: Color { muted }
+    static var chipOn: Color { bubble }
+    static var chipOnBorder: Color { c(t.hex.4, 0.22) }
+    static var aubergine: Color { bubble }
+    static var fab: Color { bubble }
+    /// A filled button with `onSend` text.
+    static var green: Color { send }
+    static var send: Color { strong }
     /// Text on a `send`-coloured button.
-    static let onSend = dyn(.white, .black)
+    static var onSend: Color { background }
+    static var bannerFill: Color { raised }
+    static var bannerBorder: Color { c(t.hex.4, 0.12) }
+    static let presence = Color(uiColor: rgb(0x2BAC76))
     static let drawerWidth: CGFloat = 338
 }
 
@@ -63,7 +108,7 @@ struct HeaderTitle: View {
     var body: some View {
         SlackHeader {
             HStack {
-                Text(title).font(.system(size: 30, weight: .heavy)).foregroundStyle(.white).padding(.leading, 10)
+                Text(title).font(.system(size: 30, weight: .heavy)).foregroundStyle(Slack.strong).padding(.leading, 10)
                 Spacer()
                 Button { preferences = true } label: { MeAvatar(size: 34) }
                     .buttonStyle(.plain)
@@ -105,7 +150,7 @@ struct MeAvatar: View {
             .background(Color(uiColor: Slack.rgb(0x1264A3)).gradient, in: .circle)
             .overlay(alignment: .bottomTrailing) {
                 Circle().fill(Slack.presence).frame(width: size * 0.32, height: size * 0.32)
-                    .overlay(Circle().stroke(Color(uiColor: Slack.rgb(0x2A0A2D)), lineWidth: 2))
+                    .overlay(Circle().stroke(Slack.background, lineWidth: 2))
                     .offset(x: 2, y: 2)
             }
     }
@@ -125,7 +170,7 @@ struct TagBanner: View {
         HStack(alignment: link == nil ? .center : .top, spacing: 12) {
             Text(tag)
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Slack.background)
                 .padding(.horizontal, 6).padding(.vertical, 4)
                 .background(Slack.lavender, in: .rect(cornerRadius: 5))
             VStack(alignment: .leading, spacing: 2) {
@@ -221,7 +266,7 @@ struct FloatingPlus: View {
 
     var body: some View {
         Button(action: tap) {
-            Image(systemName: "plus").font(.system(size: 24, weight: .regular)).foregroundStyle(.white)
+            Image(systemName: "plus").font(.system(size: 24, weight: .regular)).foregroundStyle(Slack.strong)
                 .frame(width: 58, height: 58)
                 .glassEffect(.regular.interactive(), in: .circle)
         }

@@ -257,8 +257,8 @@ struct MarkdownText: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: Slack.rgb(0x111214)), in: .rect(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08)))
+                    .background(Slack.raised, in: .rect(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Slack.line))
                 case .table(let s):
                     ScrollView(.horizontal) {
                         Text(s).font(.system(size: 12, design: .monospaced)).fixedSize()

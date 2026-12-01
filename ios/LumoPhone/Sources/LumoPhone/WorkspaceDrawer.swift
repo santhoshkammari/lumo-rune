@@ -143,6 +143,7 @@ struct PreferencesView: View {
     @AppStorage("home.unreadsOnTop") private var unreadsOnTop = true
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("channel.tipHidden") private var tipHidden = false
+    @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
 
     var body: some View {
         NavigationStack {
@@ -162,6 +163,23 @@ struct PreferencesView: View {
                     LabeledContent("Status", value: model.reachable ? "Online" : "Offline")
                     LabeledContent("Repository", value: model.repoName)
                 }
+                Section("Theme") {
+                    ForEach(AppTheme.allCases) { t in
+                        Button { withAnimation(.easeInOut(duration: 0.25)) { theme = t.rawValue } } label: {
+                            HStack(spacing: 12) {
+                                ThemeSwatch(theme: t)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                    Text(t.blurb).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if theme == t.rawValue { Image(systemName: "checkmark").font(.body.weight(.bold)).foregroundStyle(.primary) }
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 Section("Home") {
                     Toggle("Unreads on top", isOn: $unreadsOnTop)
                     Toggle("Show the Lumo banner", isOn: Binding(get: { !bannerHidden }, set: { bannerHidden = !$0 }))
@@ -172,6 +190,30 @@ struct PreferencesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
         }
+    }
+}
+
+/// A mini preview of a theme: its canvas, a bubble, a text line and the link colour.
+struct ThemeSwatch: View {
+    let theme: AppTheme
+
+    var body: some View {
+        let h = theme.hex
+        let col = { (x: UInt32) in Color(uiColor: Slack.rgb(x)) }
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 9, style: .continuous).fill(col(h.0))
+            VStack(alignment: .leading, spacing: 4) {
+                Capsule().fill(col(h.4)).frame(width: 22, height: 4)
+                Capsule().fill(col(h.5)).frame(width: 16, height: 4)
+                HStack(spacing: 3) {
+                    RoundedRectangle(cornerRadius: 3).fill(col(h.2)).frame(width: 14, height: 9)
+                    Circle().fill(col(h.6)).frame(width: 9, height: 9)
+                }
+            }
+            .padding(7)
+        }
+        .frame(width: 44, height: 44)
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(.primary.opacity(0.15)))
     }
 }
 

@@ -344,7 +344,7 @@ struct TaskDetail: View {
                     if let error { ErrorPill(text: error) }
                     Button { Task { await done() } } label: {
                         Label(archived ? "Move back to open" : "Mark as done", systemImage: archived ? "arrow.uturn.backward" : "checkmark")
-                            .font(.body.weight(.bold)).foregroundStyle(.white)
+                            .font(.body.weight(.bold)).foregroundStyle(Slack.onSend)
                             .frame(maxWidth: .infinity, minHeight: 50)
                             .background(Slack.green, in: .rect(cornerRadius: 10))
                     }

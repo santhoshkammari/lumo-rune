@@ -72,7 +72,7 @@ struct SlackHome: View {
             HStack(spacing: 14) {
                 Color.clear.frame(width: 52, height: 52)
                 Text(model.active?.name ?? "Lumo")
-                    .font(.system(size: 30, weight: .heavy)).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.6)
+                    .font(.system(size: 30, weight: .heavy)).foregroundStyle(Slack.strong).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer(minLength: 120)
             }
         }
@@ -112,7 +112,7 @@ struct SlackHome: View {
                 Text(filter.rawValue)
             }
         } label: {
-            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 18, weight: .medium)).foregroundStyle(.white)
+            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 18, weight: .medium)).foregroundStyle(Slack.strong)
                 .frame(width: 30, height: 40).contentShape(.rect)
         }
         .accessibilityLabel("Sort and filter")
