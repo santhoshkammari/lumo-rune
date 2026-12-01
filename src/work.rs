@@ -982,7 +982,7 @@ fn utc_offset() -> i64 {
     })
 }
 
-/// ("2:05:09 PM", "Sun, 29 Nov 2026") for unix seconds, in local time.
+/// ("2:05:09 PM", "Sat, 28 Nov") for unix seconds, in local time.
 pub fn local_clock(unix: i64) -> (String, String) {
     let t = unix + utc_offset();
     let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
@@ -995,12 +995,11 @@ pub fn local_clock(unix: i64) -> (String, String) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
     let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
     let h = secs / 3600;
     let h12 = if h % 12 == 0 { 12 } else { h % 12 };
-    (format!("{h12}:{:02}:{:02} {}", secs % 3600 / 60, secs % 60, if h < 12 { "AM" } else { "PM" }), format!("{wd}, {d} {mon} {y}"))
+    (format!("{h12}:{:02}:{:02} {}", secs % 3600 / 60, secs % 60, if h < 12 { "AM" } else { "PM" }), format!("{wd}, {d} {mon}"))
 }
 
 #[cfg(test)]
@@ -1060,8 +1059,8 @@ mod more_tests {
     #[test]
     fn clock_formats_known_day() {
         let (_, date) = local_clock(1_795_893_444 - utc_offset());
-        assert!(date.ends_with("2026"), "{date}");
-        assert_eq!(local_clock(-utc_offset()).1, "Thu, 1 Jan 1970");
+        assert_eq!(date, "Sat, 28 Nov");
+        assert_eq!(local_clock(-utc_offset()).1, "Thu, 1 Jan");
         assert_eq!(local_clock(13 * 3600 + 5 * 60 + 9 - utc_offset()).0, "1:05:09 PM");
         assert_eq!(local_clock(-utc_offset()).0, "12:00:00 AM");
         assert_eq!(channel_slug(" My Channel #2 "), "my-channel-2");
