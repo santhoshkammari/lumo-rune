@@ -68,6 +68,11 @@ struct DMsView: View {
                 }
             }
             .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
+            .onChange(of: model.go, initial: true) { _, route in
+                guard let route else { return }
+                path = NavigationPath([route])
+                model.go = nil
+            }
         }
     }
 
