@@ -13,7 +13,7 @@ pub(crate) mod space_view;
 mod agents_view;
 pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
-use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip, Toolbar};
+use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
 use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
@@ -437,7 +437,7 @@ fn pr_panel(s: &State, k: &Kit) -> El {
     if pulls {
         let local: Vec<&prs::LocalPr> = s.prs.iter().enumerate().rev()
             .filter(|(_, p)| keep(p.status))
-            .filter(|(i, _)| hit(&s.cache.pr_search[*i]))
+            .filter(|(i, _)| s.cache.pr_search.get(*i).map_or(true, |key| hit(key)))
             .map(|(_, p)| p).collect();
         if !local.is_empty() && !s.remote.prs.is_empty() {
             list = list.child(row().h(24.0).px(8.0).center_y().child(caption("Local", k)));
@@ -449,7 +449,10 @@ fn pr_panel(s: &State, k: &Kit) -> El {
     }
     let remote_hits: Vec<&remote::Remote> = remote_items.iter().enumerate()
         .filter(|(_, r)| keep(remote_status(&r.state)))
-        .filter(|(i, _)| hit(if pulls { &s.cache.gh_search[*i] } else { &s.cache.issue_search[*i] }))
+        .filter(|(i, _)| {
+            let keys = if pulls { &s.cache.gh_search } else { &s.cache.issue_search };
+            keys.get(*i).map_or(true, |key| hit(key))
+        })
         .map(|(_, r)| r).collect();
     if !remote_hits.is_empty() {
         list = list.child(row().h(24.0).px(8.0).center_y().child(caption(&format!("GitHub · {}", s.remote.github.clone().unwrap_or_default()), k)));
@@ -552,9 +555,9 @@ fn dropdown(s: &State, k: &Kit, id: Dd, glyph: &'static Icon, current: String, i
             .collect();
         let total = hits.len();
         let mut list = col().w_full().gap(1.0);
-        for it in hits.into_iter().take(80) {
+        for (index, it) in hits.into_iter().take(80).enumerate() {
             let value = it.value.clone();
-            let mut line = row().key(format!("dd-{}-{}", id.key(), it.value)).w_full().h(30.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
+            let mut line = row().key(format!("dd-{}-{index}", id.key())).w_full().h(30.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
                 .hover(k.c.layer_02)
                 .child(icon(glyph, 14.0).color(k.c.icon_faint))
                 .child(text(it.label.clone()).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).truncate());
@@ -865,7 +868,7 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     let needle = s.launch_search.text.to_lowercase();
     let mut list = col().w_full().gap(2.0);
     let hits: Vec<&prs::LocalPr> = s.prs.iter().enumerate().rev()
-        .filter(|(i, _)| needle.is_empty() || s.cache.launcher_search[*i].contains(&needle))
+        .filter(|(i, _)| s.cache.launcher_search.get(*i).is_none_or(|key| key.contains(&needle)))
         .map(|(_, p)| p).collect();
     if hits.is_empty() {
         list = list.child(empty("No pull requests", "Create one from any branch.", k));
@@ -1117,7 +1120,36 @@ fn right_side(s: &State, k: &Kit) -> El {
     } else {
         pr_panel(s, k)
     };
+    let pr_view = s.peeked.is_none() && s.ws.space != crate::space::Space::Agents;
+    let mut head = row().w_full().gap(2.0).center_y()
+        .child(IconButton::new(&shell::INSPECTOR).variant(IconButtonVariant::GhostMuted).expanded(s.right.is_open())
+            .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
+            .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(k).key("inspector-toggle"));
+    if pr_view {
+        let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
+        head = head
+            .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
+                .on_press(|s: &mut State| {
+                    s.refresh();
+                    s.note = "Syncing…".into();
+                    s.sync();
+                }).build(k).key("refresh"))
+            .child(IconButton::new(&DOWN).variant(IconButtonVariant::GhostMuted).label("Pull").help("Pull (fast-forward)")
+                .on_press(|s: &mut State| s.run_job("Pull")).build(k).key("pull"))
+            .child(IconButton::new(&UP).variant(IconButtonVariant::GhostMuted).label("Push").help("Push")
+                .on_press(|s: &mut State| s.run_job("Push")).build(k).key("push"))
+            .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                .control_size(ControlSize::Small).icon(&PULL)
+                .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(k).key("pulls-toggle"));
+    }
+    head = head.child(el().grow(1.0));
+    if pr_view && !s.note.is_empty() {
+        let syncing = s.syncing.is_pending() || s.busy.is_some();
+        let note = if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 28) };
+        head = head.child(text(note).font(k.ty.small).color(k.c.text_faint).truncate());
+    }
     col().w_full().h_full().min_h(0.0)
+        .child(head.px(12.0).pt(8.0))
         .child(body.grow(1.0).min_h(0.0))
         .child(space_view::fuel_card(s, k))
 }
@@ -1133,33 +1165,6 @@ fn agents_overlays(s: &State, cx: &mut Cx<State>) -> Vec<rune::El> {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let profile = crate::prof_start();
     let k = &s.kit;
-    let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
-    let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
-    let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
-    let in_code = s.ws.space == crate::space::Space::Code;
-    let lead = row().gap(8.0).center_y()
-        .children(in_code.then(|| text(title).font(k.ty.ui_medium).color(k.c.text_base)))
-        .children((in_code && !branch.is_empty()).then(|| pill(branch, green(), &k)));
-    let syncing = s.syncing.is_pending() || s.busy.is_some();
-    let trail = row().gap(2.0).center_y()
-        .children((in_code && !s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
-        .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
-            .on_press(|s: &mut State| {
-                s.refresh();
-                s.note = "Syncing…".into();
-                s.sync();
-            }).build(&k).key("refresh"))
-        .child(IconButton::new(&DOWN).variant(IconButtonVariant::GhostMuted).label("Pull").help("Pull (fast-forward)")
-            .on_press(|s: &mut State| s.run_job("Pull")).build(&k).key("pull"))
-        .child(IconButton::new(&UP).variant(IconButtonVariant::GhostMuted).label("Push").help("Push")
-            .on_press(|s: &mut State| s.run_job("Push")).build(&k).key("push"))
-        .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
-            .control_size(ControlSize::Small).icon(&PULL)
-            .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(&k).key("pulls-toggle"))
-        .child(IconButton::new(&shell::INSPECTOR).variant(IconButtonVariant::GhostMuted).expanded(s.right.is_open())
-            .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
-            .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(&k).key("inspector-toggle"));
-    let toolbar = Toolbar::new().leading(lead).trailing(trail);
     let mut overlays = Vec::new();
     crate::ctx::mount(s, &k, &mut overlays);
     crate::palette::mount(s, &k, &mut overlays);
@@ -1171,10 +1176,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
         .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
-        .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
-        .toolbar_in_panel()
         .sidebar_padding(14.0, 8.0)
         .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).edge(14.0).gap(4.0).in_header())
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
