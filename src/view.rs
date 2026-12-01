@@ -16,7 +16,7 @@ use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
+use crate::{Dd, Item, Pane, Side, State, chat, git, projects, prs, remote};
 
 static DOTS: Icon = Icon {
     name: "lumo-dots",
@@ -1204,13 +1204,27 @@ fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
     let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
-    let at = chat_tool("@", "Tag an agent", "talk-tag".into(), k, |s: &mut State| {
-        let n = s.talk_draft.text.len();
-        s.talk_draft.set_caret(n);
-        s.talk_draft.insert("@");
-        s.talk_draft.focused = true;
-    });
-    col().w_full().padding(8.0).child(composer_box(input, vec![at], k))
+    let mut tools: Vec<El> = Vec::new();
+    for a in chat::actions_for("talk") {
+        match a {
+            chat::Action::Mention => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-tag".into(), k, |s: &mut State| s.insert_talk("@"))),
+            chat::Action::Task => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-task".into(), k, |s: &mut State| s.insert_talk("+task "))),
+            chat::Action::Assist => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-assist".into(), k, |s: &mut State| s.assist_talk(chat::AssistOp::Tidy))),
+            chat::Action::Later => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-later".into(), k, |s: &mut State| s.insert_talk(" @later 10m"))),
+            chat::Action::Continue => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-continue".into(), k, |s: &mut State| s.insert_talk(" @continue"))),
+            chat::Action::Preview => tools.push(chat_tool(chat::action_label(*a), chat::action_hint(*a), "talk-preview".into(), k, |s: &mut State| s.preview = !s.preview)),
+            chat::Action::Attach => {}
+        }
+    }
+    if let Some(last) = s.talk.last() {
+        let author = last.author.clone();
+        let body = last.body.clone();
+        tools.push(chat_tool("Reply", "Quote the last message", "talk-reply".into(), k, move |s: &mut State| {
+            let quoted = chat::quote(&author, &body);
+            s.insert_talk(&quoted);
+        }));
+    }
+    col().w_full().padding(8.0).child(composer_box(input, tools, k))
 }
 
 /// A pull request's conversation: comments, agents at work, and the composer.
@@ -1220,7 +1234,12 @@ fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
         thread = thread.child(caption("No comments yet. Tag an agent with @name to put it to work here.", k).wrap());
     }
     for (i, n) in s.talk.iter().enumerate() {
-        thread = thread.child(bubble(&n.author, &n.body, format!("talk-{i}"), k));
+        let note = if s.preview {
+            Markdown::new(format!("**@{}**\n\n{}", n.author, n.body)).selectable(true).build(k).key(format!("talk-{i}"))
+        } else {
+            bubble(&n.author, &n.body, format!("talk-{i}"), k)
+        };
+        thread = thread.child(note);
     }
     for (key, h) in &s.ws.talking {
         if *key == s.talk_key {

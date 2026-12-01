@@ -1009,7 +1009,39 @@ impl ComposerHost for State {
         session_view::dock::face_transition(self.knobs())
     }
     fn composer_send(&mut self, tx: &mut Tx) {
-        let text = self.oc.edit.text.trim().to_owned();
+        let plan = chat::compose_plan(&self.oc.edit.text, State::now_secs(), "agents");
+        let text = match plan {
+            chat::ComposeAction::Ignore => return,
+            chat::ComposeAction::CreateTask { draft } => {
+                self.create_task(draft);
+                tx.instant();
+                return;
+            }
+            chat::ComposeAction::Assist { body, .. } => {
+                self.oc.edit = TextEdit::new(&body);
+                self.oc.edit.focused = true;
+                self.set_status(format!("Assist: {body}"));
+                tx.instant();
+                return;
+            }
+            chat::ComposeAction::Send { body, mode, at, .. } => {
+                if mode == chat::SendMode::Later {
+                    if let Some(at) = at {
+                        self.oc.chat.scheduled.push(chat::Scheduled {
+                            body: body.clone(), at, mode, context: "agents".into(),
+                        });
+                        self.oc.edit.clear();
+                        self.set_status("Message scheduled");
+                        tx.instant();
+                        return;
+                    }
+                }
+                if mode == chat::SendMode::Continue {
+                    self.set_status("Sent — the session continues");
+                }
+                body
+            }
+        };
         let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return };
         if text.is_empty() {
             return;
@@ -1025,7 +1057,7 @@ impl ComposerHost for State {
             Some((name, args)) if name != "clear" => (Some(name), args),
             _ => (None, text.clone()),
         };
-        let mut wire = chat::wire(&body, &self.oc.chat.choices);
+        let mut wire = chat::wire_rich(&body, &self.oc.chat.choices);
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let prompt = Prompt {
             id: Some(message_id()),

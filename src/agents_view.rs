@@ -143,6 +143,12 @@ fn trigger(label: String, key: &str, k: &Kit, m: Menu) -> El {
         .on_press(move |s: &mut State| s.oc.toggle_menu(m)).build(k).key(key.to_string())
 }
 
+/// A toolbar button from the composer's shared action set.
+fn action_button(label: &'static str, hint: &'static str, key: &str, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+    Button::new(label.to_string()).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .help(hint.to_string()).on_press(press).build(k).key(key.to_string())
+}
+
 /// The composer's toolbar, as in opencode-rune: the + menu, the agent, and provider / model.
 pub fn agent_toolbar(s: &State) -> Vec<El> {
     let k = &s.kit;
@@ -156,6 +162,16 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
     let (efforts, cur) = s.oc.efforts();
     if !efforts.is_empty() {
         items.push(trigger(if cur.is_empty() { "Default".into() } else { capital(&cur) }, "oc-effort", &k, Menu::Effort));
+    }
+    for a in chat::actions_for("agents") {
+        match a {
+            chat::Action::Task => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-task", &k, |s: &mut State| s.insert_agents("+task "))),
+            chat::Action::Assist => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-assist", &k, |s: &mut State| s.assist_agents(chat::AssistOp::Tidy))),
+            chat::Action::Later => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-later", &k, |s: &mut State| s.insert_agents(" @later 10m"))),
+            chat::Action::Continue => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-continue", &k, |s: &mut State| s.insert_agents(" @continue"))),
+            chat::Action::Preview => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-preview", &k, |s: &mut State| s.preview = !s.preview)),
+            chat::Action::Mention | chat::Action::Attach => {}
+        }
     }
     items.push(el().grow(1.0).h(28.0));
     items

@@ -129,6 +129,8 @@ pub struct State {
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
+    /// Rendered-preview toggle for the shared composer.
+    preview: bool,
     peeked: Option<rich::Peek>,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
@@ -289,6 +291,7 @@ impl State {
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
+            preview: false,
             peeked: None,
             ctx: None,
             palette: None,
@@ -681,12 +684,19 @@ impl State {
             Pane::New => "new".into(),
             Pane::Gh(n) => format!("gh-{n}"),
             Pane::Issue(n) => format!("issue-{n}"),
-            _ => return,
+            _ => String::new(),
         };
+        if self.talk_key != key && !self.talk_key.is_empty() {
+            self.oc.chat.save_draft(&self.talk_key, &self.talk_draft.text);
+        }
+        if key.is_empty() {
+            return;
+        }
         if self.has_repo() {
             self.talk = convo::load(&self.talk_store(), &key);
         }
-        self.talk_key = key;
+        self.talk_key = key.clone();
+        self.talk_draft = TextEdit::new(self.oc.chat.load_draft(&key));
     }
 
     /// Folder of `branch`'s worktree, else the repo.
@@ -754,13 +764,92 @@ impl State {
         }
     }
 
+    pub(crate) fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+    }
+
+    /// Creates a dash task from a `+task` draft, without spawning the dash CLI.
+    pub(crate) fn create_task(&mut self, d: chat::TaskDraft) {
+        match dash::add_task(&d.title, &d.group, &d.kind, &d.tags) {
+            Ok(msg) => self.status = msg,
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Inserts text at the caret of the channel/PR composer.
+    fn insert_talk(&mut self, text: &str) {
+        let n = self.talk_draft.text.len();
+        self.talk_draft.set_caret(n);
+        self.talk_draft.insert(text);
+        self.talk_draft.focused = true;
+    }
+
+    /// Inserts text at the caret of the Agents composer.
+    pub(crate) fn insert_agents(&mut self, text: &str) {
+        let n = self.oc.edit.text.len();
+        self.oc.edit.set_caret(n);
+        self.oc.edit.insert(text);
+        self.oc.edit.focused = true;
+    }
+
+    /// Tidies, shortens or bullets the channel/PR draft in place.
+    fn assist_talk(&mut self, op: chat::AssistOp) {
+        let body = chat::assist(self.talk_draft.text.trim(), op);
+        self.talk_draft = TextEdit::new(&body);
+        self.talk_draft.focused = true;
+        self.status = format!("Assist: {body}");
+    }
+
+    /// Tidies, shortens or bullets the Agents draft in place.
+    pub(crate) fn assist_agents(&mut self, op: chat::AssistOp) {
+        let body = chat::assist(self.oc.edit.text.trim(), op);
+        self.oc.edit = TextEdit::new(&body);
+        self.oc.edit.focused = true;
+        self.status = format!("Assist: {body}");
+    }
+
     /// Posts the draft in the open PR's conversation and starts every agent it tags.
     fn send_talk(&mut self, pane: Pane) {
-        let body = self.talk_draft.text.trim().to_string();
-        if body.is_empty() || !self.has_repo() {
+        let plan = chat::compose_plan(&self.talk_draft.text, Self::now_secs(), "talk");
+        let (body, mode, at) = match plan {
+            chat::ComposeAction::Ignore => return,
+            chat::ComposeAction::CreateTask { draft } => {
+                self.create_task(draft);
+                return;
+            }
+            chat::ComposeAction::Assist { body, .. } => {
+                self.talk_draft = TextEdit::new(&body);
+                self.talk_draft.focused = true;
+                self.status = format!("Assist: {body}");
+                return;
+            }
+            chat::ComposeAction::Send { body, mode, at, .. } => (body, mode, at),
+        };
+        if !self.has_repo() {
             return;
         }
+        if mode == chat::SendMode::Later {
+            if let Some(at) = at {
+                self.oc.chat.scheduled.push(chat::Scheduled {
+                    body: body.clone(), at, mode, context: self.talk_key.clone(),
+                });
+                self.talk_draft.clear();
+                self.status = "Message scheduled".into();
+                return;
+            }
+        }
+        if mode == chat::SendMode::Continue {
+            self.status = "Sent — the thread continues".into();
+        }
         self.talk_draft.clear();
+        self.oc.chat.save_draft(&self.talk_key, "");
         let store = self.talk_store();
         let key = self.talk_key.clone();
         if body == "/clear" {
@@ -882,9 +971,34 @@ fn setup(s: &mut State, waker: Waker) {
     s.sync();
 }
 
+/// Sends messages whose `@later` time has arrived, then drops them from the queue.
+fn flush_scheduled(s: &mut State, now: i64, tx: &mut Tx) -> bool {
+    let due: Vec<chat::Scheduled> = s.oc.chat.scheduled.iter().filter(|m| m.at <= now).cloned().collect();
+    if due.is_empty() {
+        return false;
+    }
+    s.oc.chat.scheduled.retain(|m| m.at > now);
+    let (key, talk, edit) = (s.talk_key.clone(), s.talk_draft.text.clone(), s.oc.edit.text.clone());
+    for m in due {
+        if m.context == "agents" {
+            s.oc.edit = TextEdit::new(&m.body);
+            session_view::composer::ComposerHost::composer_send(s, tx);
+        } else if let Some(pane) = Pane::parse(&m.context) {
+            s.talk_key = m.context.clone();
+            s.talk_draft = TextEdit::new(&m.body);
+            s.send_talk(pane);
+        }
+    }
+    s.talk_key = key;
+    s.talk_draft = TextEdit::new(&talk);
+    s.oc.edit = TextEdit::new(&edit);
+    true
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
-    let mut changed = s.ws.poll();
+    let mut changed = flush_scheduled(s, now as i64, tx);
+    changed |= s.ws.poll();
     changed |= agents::poll(s, now, tx);
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
