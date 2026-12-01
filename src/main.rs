@@ -16,6 +16,7 @@ mod palette;
 mod theme;
 mod providers;
 mod rich;
+mod media;
 mod serve;
 mod session;
 mod space;
@@ -130,6 +131,10 @@ pub struct State {
     talk_key: String,
     talk_draft: TextEdit,
     peeked: Option<rich::Peek>,
+    /// The image open in the lightbox, with its gallery strip.
+    viewing: Option<media::Viewing>,
+    /// Zoom and pan of the open lightbox.
+    zoom: rune_kit::ImageZoom,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
     /// The Ctrl+K search, while open.
@@ -290,6 +295,8 @@ impl State {
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
             peeked: None,
+            viewing: None,
+            zoom: rune_kit::ImageZoom::new(),
             ctx: None,
             palette: None,
             theme: theme::Theme::default(),
@@ -877,7 +884,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.refresh_job.cancel();
     s.refresh();
     s.ov.setup(waker.clone(), false);
-    rich::setup(waker.clone());
+    media::setup(waker.clone());
     s.ws.set_waker(waker);
     s.sync();
 }
@@ -885,6 +892,7 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
     let mut changed = s.ws.poll();
+    changed |= media::poll(s, now, tx);
     changed |= agents::poll(s, now, tx);
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {

@@ -6,26 +6,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rune::{El, Image, ImageCache, Tx, Waker};
+use rune::{El, Tx};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Markdown, glyphs};
 
 use crate::State;
 
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"];
 const PEEK_LIMIT: usize = 256 * 1024;
 
 static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 thread_local! {
-    static CACHE: RefCell<Option<ImageCache>> = const { RefCell::new(None) };
-    static IMAGES: RefCell<HashMap<PathBuf, Image>> = RefCell::new(HashMap::new());
     /// Linkified message bodies, keyed by the body itself. Bounded so long sessions cannot grow forever.
     static LINKED: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-}
-
-/// Starts the image decoder; call once from the app's setup with its waker.
-pub fn setup(waker: Waker) {
-    CACHE.with(|c| *c.borrow_mut() = Some(ImageCache::new(waker)));
 }
 
 /// A file the right panel is showing, read when it was opened.
@@ -65,9 +57,7 @@ fn read_for_peek(path: &Path) -> Result<String, String> {
 }
 
 pub fn is_image(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+    crate::media::decodable_src(&path.to_string_lossy())
 }
 
 fn expand_home(raw: &str) -> PathBuf {
@@ -181,22 +171,10 @@ fn is_channel_tag(token: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn image_for(src: &str) -> Option<Image> {
-    let path = local_path(src)?;
-    // Cache first: a cache hit must not cost a filesystem stat on every frame.
-    if let Some(img) = IMAGES.with(|m| m.borrow().get(&path).cloned()) {
-        return Some(img);
-    }
-    if !path.is_file() {
-        return None;
-    }
-    let img = CACHE.with(|c| c.borrow().as_ref().map(|c| c.file(&path, 480.0, 2.0)))?;
-    IMAGES.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.len() >= 128 { m.clear(); }
-        m.insert(path, img.clone());
-    });
-    Some(img)
+/// A bounded thumbnail for a markdown image. The media store keys by stable source id, so a
+/// cache hit on scroll is one handle clone rather than a filesystem stat and a redecode.
+fn image_for(src: &str) -> Option<rune::Image> {
+    crate::media::thumb(src, crate::media::THUMB_MAX_PT).filter(|image| image.error().is_none())
 }
 
 pub fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
@@ -227,20 +205,60 @@ fn linked(body: &str) -> String {
 }
 
 pub fn markdown(body: &str, k: &Kit) -> El {
-    Markdown::new(linked(body))
+    let body = linked(body);
+    let key = crate::media::identity(&body);
+    let seen = RefCell::new(HashMap::<String, usize>::new());
+    Markdown::new(body)
         .hard_breaks(true)
         .selectable(true)
         .images(image_for)
-        .image_frame(|el, frame| {
+        .image_frame(move |el, frame| {
             let src = frame.src.to_string();
-            el.on_press(move |s: &mut State| {
-                if let Some(path) = local_path(&src) {
-                    s.peek(path);
-                }
-            })
+            let nth = {
+                let mut seen = seen.borrow_mut();
+                let n = seen.entry(src.clone()).or_insert(0);
+                *n += 1;
+                *n - 1
+            };
+            let id = format!("md:{}:{}:{}", key, crate::media::identity(&src), nth);
+            let label = if frame.alt.is_empty() { crate::media::name(&src) } else { frame.alt.to_string() };
+            let press_src = src.clone();
+            let peek_src = src.clone();
+            let held = crate::media::open_id().as_deref() == Some(id.as_str());
+            el.label(label)
+                .matched(id.clone())
+                .opacity(if held { 0.0 } else { 1.0 })
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    crate::media::open_image(s, &press_src, id.clone(), tx)
+                })
+                .on_secondary_press(move |s: &mut State, _, _: &mut Tx| {
+                    if let Some(path) = local_path(&peek_src) {
+                        s.peek(path);
+                    }
+                })
         })
         .on_link_tx(open_link)
         .build(k)
+}
+
+/// The decodable image sources a message body names, deduplicated, for its thread gallery.
+pub fn image_sources(body: &str) -> Vec<String> {
+    let body = linked(body);
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = body.as_str();
+    while let Some(i) = rest.find("![") {
+        rest = &rest[i + 2..];
+        let Some(close_alt) = rest.find(']') else { break };
+        rest = &rest[close_alt + 1..];
+        if !rest.starts_with('(') { continue; }
+        let Some(close) = rest.find(')') else { break };
+        let src = &rest[1..close];
+        if crate::media::decodable_src(src) && !out.iter().any(|s| s == src) {
+            out.push(src.to_string());
+        }
+        rest = &rest[close + 1..];
+    }
+    out
 }
 
 /// A copy button that shows while its `hover_group` ancestor is hovered.
@@ -293,6 +311,12 @@ mod tests {
     #[test]
     fn channel_tags_link_but_issue_numbers_do_not() {
         assert_eq!(linkify("see #lumo-rune, not #3087"), "see [#lumo-rune](lumo:channel/lumo-rune), not #3087");
+    }
+
+    #[test]
+    fn image_sources_collects_decodable_images() {
+        let body = "look /tmp/shot.png and ![alt](/tmp/other.png) and ![x](/tmp/notes.txt) and /tmp/shot.png";
+        assert_eq!(image_sources(body), vec!["/tmp/shot.png", "/tmp/other.png"]);
     }
 
     #[test]

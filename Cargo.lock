@@ -1853,6 +1853,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "lumo-rune"
 version = "0.1.0"
 dependencies = [
+ "image",
  "opencode-kit",
  "rune",
  "rune-kit",
@@ -1860,6 +1861,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "session-view",
+ "ureq",
 ]
 
 [[package]]
