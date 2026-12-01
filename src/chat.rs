@@ -66,6 +66,10 @@ pub struct Chat {
     pub history: Vec<String>,
     /// Index into history while walking it; None means the live draft is showing.
     pub hist_at: Option<usize>,
+    /// Shell commands, kept apart from prompts as opencode-rune keeps mode-specific history.
+    pub shell_history: Vec<String>,
+    /// Index into shell_history while walking it.
+    pub shell_hist_at: Option<usize>,
     pub suggestions: Option<Suggest>,
     pub children: HashMap<String, Vec<Child>>,
     pub commands_at: Option<Instant>,
@@ -286,19 +290,27 @@ impl Chat {
 
     /// Records a sent prompt: at most 100, never empty nor a repeat of the newest entry.
     pub fn remember(&mut self, text: &str) {
-        if text.trim().is_empty() {
-            return;
-        }
-        // While walking history the live draft sits in the last slot; drop it first.
         if self.hist_at.take().is_some() && !self.history.is_empty() {
             self.history.pop();
         }
-        if self.history.last().is_some_and(|last| last == text) {
+        Self::record(&mut self.history, text);
+    }
+
+    /// Records a sent shell command in its own history.
+    pub fn remember_shell(&mut self, text: &str) {
+        if self.shell_hist_at.take().is_some() && !self.shell_history.is_empty() {
+            self.shell_history.pop();
+        }
+        Self::record(&mut self.shell_history, text);
+    }
+
+    fn record(history: &mut Vec<String>, text: &str) {
+        if text.trim().is_empty() || history.last().is_some_and(|last| last == text) {
             return;
         }
-        self.history.push(text.to_owned());
-        if self.history.len() > 100 {
-            self.history.remove(0);
+        history.push(text.to_owned());
+        if history.len() > 100 {
+            history.remove(0);
         }
     }
 
@@ -308,15 +320,28 @@ impl Chat {
 
     /// Walks toward the newest entry, restoring the saved draft on the last press.
     pub fn history_down(&mut self, draft: &mut TextEdit) -> bool {
-        let Some(i) = self.hist_at else { return false };
-        let scratch = self.history.len() - 1;
+        Self::down(&mut self.history, &mut self.hist_at, draft)
+    }
+
+    /// Walks shell history only when the composer is in shell mode.
+    pub fn history_down_mode(&mut self, draft: &mut TextEdit, shell: bool) -> bool {
+        if shell {
+            Self::down(&mut self.shell_history, &mut self.shell_hist_at, draft)
+        } else {
+            Self::down(&mut self.history, &mut self.hist_at, draft)
+        }
+    }
+
+    fn down(history: &mut Vec<String>, at: &mut Option<usize>, draft: &mut TextEdit) -> bool {
+        let Some(i) = *at else { return false };
+        let scratch = history.len() - 1;
         if i + 1 < scratch {
-            self.hist_at = Some(i + 1);
-            Self::put(draft, &self.history[i + 1]);
+            *at = Some(i + 1);
+            Self::put(draft, &history[i + 1]);
             true
         } else {
-            let saved = self.history.pop().unwrap_or_default();
-            self.hist_at = None;
+            let saved = history.pop().unwrap_or_default();
+            *at = None;
             Self::put(draft, &saved);
             true
         }
@@ -324,15 +349,28 @@ impl Chat {
 
     /// Walks toward the oldest entry, saving the live draft on the first press.
     pub fn history_up(&mut self, draft: &mut TextEdit) -> bool {
-        match self.hist_at {
+        Self::up(&mut self.history, &mut self.hist_at, draft)
+    }
+
+    /// Walks shell history only when the composer is in shell mode.
+    pub fn history_up_mode(&mut self, draft: &mut TextEdit, shell: bool) -> bool {
+        if shell {
+            Self::up(&mut self.shell_history, &mut self.shell_hist_at, draft)
+        } else {
+            Self::up(&mut self.history, &mut self.hist_at, draft)
+        }
+    }
+
+    fn up(history: &mut Vec<String>, at: &mut Option<usize>, draft: &mut TextEdit) -> bool {
+        match *at {
             None => {
-                if self.history.is_empty() {
+                if history.is_empty() {
                     return false;
                 }
-                self.history.push(draft.text.clone());
-                let i = self.history.len() - 2;
-                self.hist_at = Some(i);
-                Self::put(draft, &self.history[i]);
+                history.push(draft.text.clone());
+                let i = history.len() - 2;
+                *at = Some(i);
+                Self::put(draft, &history[i]);
                 true
             }
             Some(i) => {
@@ -340,8 +378,8 @@ impl Chat {
                     return false;
                 }
                 let i = i - 1;
-                self.hist_at = Some(i);
-                Self::put(draft, &self.history[i]);
+                *at = Some(i);
+                Self::put(draft, &history[i]);
                 true
             }
         }
@@ -474,6 +512,22 @@ mod tests {
         assert!(!c.history_down(&mut d));
         assert_eq!(c.history, vec!["one", "two"]);
         assert!(!Chat::default().history_up(&mut d));
+    }
+
+    #[test]
+    fn shell_history_is_separate_from_prompts() {
+        let mut c = Chat::default();
+        c.remember("prompt");
+        c.remember_shell("git status");
+        assert_eq!(c.history, vec!["prompt"]);
+        assert_eq!(c.shell_history, vec!["git status"]);
+        let mut shell = TextEdit::new("");
+        assert!(c.history_up_mode(&mut shell, true));
+        assert_eq!(shell.text, "git status");
+        assert!(!c.history_up_mode(&mut shell, true));
+        let mut prompt = TextEdit::new("");
+        assert!(c.history_up_mode(&mut prompt, false));
+        assert_eq!(prompt.text, "prompt");
     }
 
     #[test]

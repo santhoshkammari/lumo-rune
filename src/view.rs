@@ -1347,6 +1347,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
     let root = rune_kit::root(base, overlays);
+    // In the Agents space, Ctrl+Shift+X toggles shell mode from any composer focus.
+    let root = if s.ws.space == crate::space::Space::Agents {
+        root.on_key_preview(|s: &mut State, e: &rune::KeyEvent, tx: &mut Tx| {
+            crate::agents::mode_key(s, e, tx)
+        })
+    } else {
+        root
+    };
     crate::prof_end("view", profile);
     root
 }
