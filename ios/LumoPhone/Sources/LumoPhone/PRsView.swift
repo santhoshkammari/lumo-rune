@@ -203,7 +203,7 @@ struct DropChip<Content: View>: View {
             }
             .foregroundStyle(on ? Slack.strong : Slack.muted)
             .padding(.horizontal, 12).frame(height: 34)
-            .glassEffect(on ? .regular.tint(Slack.chipOn) : .regular, in: .capsule)
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
     }
 }

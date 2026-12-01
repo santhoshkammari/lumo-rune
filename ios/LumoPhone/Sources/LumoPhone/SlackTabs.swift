@@ -153,7 +153,6 @@ struct ActivityView: View {
                         .font(.body.weight(.semibold)).padding(.horizontal, 18).frame(height: 44)
                 }
                 .buttonStyle(.glass)
-                .tint(unreadsOnly ? Slack.tabTint : nil)
                 .padding(.bottom, 14)
             }
             .slackCanvas()
@@ -291,12 +290,12 @@ struct SearchView: View {
                         .onSubmit { remember() }
                 }
                 .padding(.horizontal, 14).frame(height: 44)
-                .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)), in: .capsule)
+                .glassEffect(.regular, in: .capsule)
                 Button(action: close) {
                     Image(systemName: "xmark").font(.body.weight(.semibold)).foregroundStyle(.white).frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)).interactive(), in: .circle)
+                .glassEffect(.regular.interactive(), in: .circle)
                 .accessibilityLabel("Close search")
             }
         }

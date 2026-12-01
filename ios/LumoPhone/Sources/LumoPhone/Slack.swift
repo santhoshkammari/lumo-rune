@@ -68,7 +68,7 @@ struct HeaderTitle: View {
                 Button { preferences = true } label: { MeAvatar(size: 34) }
                     .buttonStyle(.plain)
                     .padding(6)
-                    .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)).interactive(), in: .circle)
+                    .glassEffect(.regular.interactive(), in: .circle)
                     .accessibilityLabel("You")
             }
             .frame(height: 48)
