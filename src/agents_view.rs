@@ -1,9 +1,17 @@
 //! The Agents space's views: opencode-rune's session timeline and composer in the center, and
 //! the sessions with their status in the right panel.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::agents::{Menu, Status};
+use crate::chat::{Child, Kind, Suggest};
+use rune::{Align, Side, Tx};
 use session_view::TimelineHost;
+
+/// Menu lists stay bounded so a paint never walks a huge catalogue.
+const MENU_CAP: usize = 60;
+const SUGGEST_CAP: usize = 8;
 
 fn status_color(st: Status, k: &Kit) -> Color {
     match st {
@@ -16,6 +24,49 @@ fn status_color(st: Status, k: &Kit) -> Color {
 
 fn folder(dir: &str) -> String {
     dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(dir).to_string()
+}
+
+/// The hint beside an @-context choice: what kind of thing will be inserted.
+fn kind_label(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Agent => "Agent",
+        Kind::Skill => "Skill",
+        Kind::Session => "Session",
+        Kind::File => "File",
+    }
+}
+
+/// A child session row with a real busy dot, used in both the menu and the sidebar.
+fn child_row(child: &Child, key: String, k: &Kit) -> El {
+    let id = child.id.clone();
+    let label = if child.title.is_empty() {
+        child.agent.clone()
+    } else {
+        child.title.clone()
+    };
+    let marker = if child.busy { dot(amber()) } else { el().size(8.0, 8.0) };
+    let title = text(short(&label, 40)).font(k.ty.ui).color(k.c.text_base)
+        .grow(1.0).min_w(0.0).truncate();
+    let agent = text(child.agent.clone()).font(k.ty.small).color(k.c.text_faint);
+
+    row().w_full().gap(10.0).px(10.0).py(6.0).center_y().radius(k.radius.sm)
+        .child(marker)
+        .child(title)
+        .child(agent)
+        .on_press(move |s: &mut State| s.oc.open_child(&id))
+        .key(key)
+}
+
+/// The children of one session, or the empty caption when it has none.
+fn children_list(children: &HashMap<String, Vec<Child>>, id: &str, k: &Kit) -> El {
+    let Some(kids) = children.get(id).filter(|kids| !kids.is_empty()) else {
+        return caption("No child sessions yet.", k).px(10.0).py(6.0);
+    };
+    let mut list = col().w_full().gap(1.0);
+    for child in kids.iter().take(MENU_CAP) {
+        list = list.child(child_row(child, format!("oc-child-menu-{}", child.id), k));
+    }
+    list
 }
 
 pub(super) fn center(s: &State, k: &Kit) -> El {
@@ -38,8 +89,52 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).fill(p.bg_base)
         .child(head)
         .child(col().w_full().grow(1.0).min_h(0.0).child(timeline))
-        .children(oc.menu.map(|m| col().w_full().items_center().child(menu_view(s, m, k))))
+        .children(suggestion_view(s, k))
         .child(session_view::composer::dock(s, p))
+}
+
+/// The inline picker shown while the draft starts with `/` or contains `@`.
+/// Empty hits render nothing, so the composer is never covered by a dead card.
+fn suggestion_view(s: &State, k: &Kit) -> Option<El> {
+    let oc = &s.oc;
+    let suggest = oc.chat.suggestions.as_ref()?;
+    let mut list = col().w_full().gap(1.0);
+    let mut count = 0;
+    let title;
+    match suggest {
+        Suggest::Slash { needle } => {
+            title = "Commands";
+            for cmd in oc.chat.command_hits(needle).into_iter().take(SUGGEST_CAP) {
+                let name = cmd.name.clone();
+                list = list.child(menu_row(format!("/{}", name), cmd.description.clone(), false,
+                    format!("oc-sug-cmd-{count}"), k, move |s: &mut State| s.oc.pick_command(&name)));
+                count += 1;
+            }
+        }
+        Suggest::At { needle, .. } => {
+            title = "Context";
+            for choice in oc.chat.choice_hits(needle).into_iter().take(SUGGEST_CAP) {
+                let owned = (*choice).clone();
+                let hint = kind_label(&choice.kind).to_string();
+                list = list.child(menu_row(choice.label.clone(), hint, false,
+                    format!("oc-sug-ctx-{count}"), k, move |s: &mut State| s.oc.pick_choice(&owned)));
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let card = col()
+        .w(340.0)
+        .padding(4.0)
+        .gap(1.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(caption(title, k).px(10.0).py(4.0))
+        .child(list.scroll(ScrollSpec::default()).max_h(240.0));
+    Some(row().w_full().px(28.0).child(card))
 }
 
 fn trigger(label: String, key: &str, k: &Kit, m: Menu) -> El {
@@ -71,31 +166,114 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// Opens the shell prompt with a leading ! mark.
+fn insert_shell(s: &mut State) {
+    s.oc.menu = None;
+    s.oc.edit.insert("!");
+    s.oc.edit.focused = true;
+}
 
-fn menu_row(label: String, hint: String, on: bool, key: String, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+fn menu_row_base(label: String, hint: String, on: bool, key: String, k: &Kit,
+    press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     let mut r = row().w_full().gap(10.0).px(10.0).py(6.0).center_y().radius(k.radius.sm)
         .child(text(label).font(k.ty.ui).color(k.c.text_base).grow(1.0).min_w(0.0).truncate())
         .child(text(hint).font(k.ty.small).color(k.c.text_faint))
-        .on_press(press).key(key);
+        .on_press_tx(press).key(key);
     if on {
         r = r.fill(k.c.layer_03);
     }
     r
 }
 
-/// The open composer menu, just above the box.
-fn menu_view(s: &State, m: Menu, k: &Kit) -> El {
+fn menu_row(
+    label: String,
+    hint: String,
+    on: bool,
+    key: String,
+    k: &Kit,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    menu_row_base(label, hint, on, key, k, move |s, _| press(s))
+}
+
+/// A row whose handler needs the UI transaction (the file picker does).
+fn menu_row_tx(label: String, hint: String, on: bool, key: String, k: &Kit,
+    press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    menu_row_base(label, hint, on, key, k, press)
+}
+
+/// Whether a model row matches the search text.
+fn model_matches(mr: &opencode_kit::model::ModelRef, name: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || name.to_lowercase().contains(needle)
+        || mr.provider.to_lowercase().contains(needle)
+}
+
+/// The rows of an open menu. Mounted inside a popover surface, not inline in the pane.
+fn menu_content(s: &State, m: Menu, k: &Kit) -> El {
     let oc = &s.oc;
-    let mut c = col().w(if m == Menu::Model { 420.0 } else { 240.0 }).padding(4.0).gap(1.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_base);
+    let mut c = col().w_full().padding(4.0).gap(1.0);
     match m {
         Menu::Plus => {
-            for (label, hint, insert) in [("Commands", "/", "/"), ("Context", "@", "@"), ("Shell command", "!", "!")] {
-                c = c.child(menu_row(label.into(), hint.into(), false, format!("oc-plus-{hint}"), k, move |s: &mut State| {
-                    s.oc.menu = None;
-                    s.oc.edit.insert(insert);
-                    s.oc.edit.focused = true;
-                }));
+            c = c.child(menu_row(
+                "Commands".into(), "/".into(), false, "oc-plus-commands".into(), k,
+                |s: &mut State| s.oc.toggle_menu(Menu::Slash),
+            ));
+
+            c = c.child(menu_row(
+                "Context".into(), "@".into(), false, "oc-plus-context".into(), k,
+                |s: &mut State| s.oc.toggle_menu(Menu::At),
+            ));
+
+            c = c.child(menu_row_tx(
+                "Attach file".into(), String::new(), false, "oc-plus-attach".into(), k,
+                |s: &mut State, tx: &mut Tx| s.oc.pick_attachment_files(tx),
+            ));
+
+            c = c.child(menu_row(
+                "Shell command".into(), "!".into(), false, "oc-plus-shell".into(), k,
+                |s: &mut State| insert_shell(s),
+            ));
+
+            c = c.child(menu_row(
+                "Child sessions".into(), String::new(), false, "oc-plus-children".into(), k,
+                |s: &mut State| s.oc.toggle_menu(Menu::Children),
+            ));
+        }
+        Menu::Slash => {
+            let needle = oc.slash_search.text.to_lowercase();
+            c = c.child(TextInput::new(&oc.slash_search).placeholder("Search commands")
+                .on_edit(|s: &mut State| &mut s.oc.slash_search).build(k).key("oc-slash-search"));
+            let mut list = col().w_full().gap(1.0);
+            for (i, cmd) in oc.chat.command_hits(&needle).into_iter().take(MENU_CAP).enumerate() {
+                let name = cmd.name.clone();
+                list = list.child(menu_row(format!("/{}", name), cmd.description.clone(), false,
+                    format!("oc-sug-cmd-{i}"), k, move |s: &mut State| s.oc.pick_command(&name)));
             }
+            c = c.child(list.scroll(ScrollSpec::default()).max_h(320.0));
+        }
+        Menu::At => {
+            let needle = oc.at_search.text.to_lowercase();
+            c = c.child(TextInput::new(&oc.at_search).placeholder("Search context")
+                .on_edit(|s: &mut State| &mut s.oc.at_search).build(k).key("oc-at-search"));
+            let mut list = col().w_full().gap(1.0);
+            for (i, choice) in oc.chat.choice_hits(&needle).into_iter().take(MENU_CAP).enumerate() {
+                let owned = (*choice).clone();
+                let hint = kind_label(&choice.kind).to_string();
+                list = list.child(menu_row(choice.label.clone(), hint, false,
+                    format!("oc-sug-ctx-{i}"), k, move |s: &mut State| s.oc.pick_choice(&owned)));
+            }
+            c = c.child(list.scroll(ScrollSpec::default()).max_h(320.0));
+        }
+        Menu::Children => {
+            if oc.current_parent().is_some() {
+                c = c.child(menu_row(
+                    "← Back to parent".into(), String::new(), false, "oc-child-back".into(), k,
+                    |s: &mut State| s.oc.open_parent(),
+                ));
+            }
+            let id = oc.active.clone().unwrap_or_default();
+            c = c.child(children_list(&oc.chat.children, &id, k));
         }
         Menu::Agent => {
             let cur = oc.current().map(|c| c.agent.clone()).unwrap_or_default();
@@ -118,14 +296,45 @@ fn menu_view(s: &State, m: Menu, k: &Kit) -> El {
             c = c.child(TextInput::new(&oc.model_search).placeholder("Search models").on_edit(|s: &mut State| &mut s.oc.model_search).build(k).key("oc-model-search"));
             let cur = oc.current().map(|c| c.model.clone()).unwrap_or_default();
             let mut list = col().w_full().gap(1.0);
-            for (i, (mr, name)) in oc.catalog.models.iter().filter(|(mr, n)| needle.is_empty() || n.to_lowercase().contains(&needle) || mr.provider.to_lowercase().contains(&needle)).enumerate().take(60) {
+            for (i, (mr, name)) in oc.catalog.models.iter()
+                .filter(|(mr, n)| model_matches(mr, n, &needle)).enumerate().take(MENU_CAP) {
                 let pick = mr.clone();
                 list = list.child(menu_row(name.clone(), mr.provider.clone(), mr.id == cur.id && mr.provider == cur.provider, format!("oc-m-{i}"), k, move |s: &mut State| s.oc.set_model(pick.clone())));
             }
             c = c.child(list.scroll(ScrollSpec::default()).max_h(320.0));
         }
     }
-    row().w_full().px(28.0).child(c)
+    c
+}
+
+/// The trigger each menu hangs from, matching the keys on the composer's toolbar buttons.
+fn menu_anchor(m: Menu) -> &'static str {
+    match m {
+        Menu::Model => "oc-model",
+        Menu::Agent => "oc-agent",
+        Menu::Effort => "oc-effort",
+        _ => "oc-plus",
+    }
+}
+
+/// The open menu as a popover above its trigger, with a scrim that dismisses outside presses.
+/// This mirrors opencode-rune's picker menus instead of floating a panel in the chat pane.
+pub(super) fn menu_layer(s: &State, p: &session_view::palette::Pal) -> Vec<El> {
+    let Some(m) = s.oc.menu else { return Vec::new(); };
+    let k = &s.kit;
+    let width = if m == Menu::Model { 420.0 } else { 300.0 };
+    let surface = session_view::popover::surface::<State>(
+        p, session_view::popover::MENU, "oc-menu", "Composer menu",
+    )
+    .w(width)
+    .child(menu_content(s, m, k));
+    vec![
+        session_view::popover::scrim::<State>("oc-menu-dismiss", |s: &mut State, _| s.oc.menu = None)
+            .press_on_down(),
+        session_view::popover::place(
+            &s.knobs(), surface, menu_anchor(m), Side::Top, Align::Start, 6.0,
+        ),
+    ]
 }
 
 pub(super) fn sessions(s: &State, k: &Kit) -> El {
@@ -169,6 +378,16 @@ pub(super) fn sessions(s: &State, k: &Kit) -> El {
             .child(text(rows.len().to_string()).font(k.ty.small).color(k.c.text_faint)));
         list = list.children(rows);
     }
+    if let Some(active) = oc.active.as_deref() {
+        if let Some(kids) = oc.chat.children.get(active).filter(|kids| !kids.is_empty()) {
+            list = list.child(row().w_full().px(10.0).pt(10.0).pb(4.0).gap(6.0).center_y()
+                .child(text("Subagents").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(text(kids.len().to_string()).font(k.ty.small).color(k.c.text_faint)));
+            for child in kids.iter().take(MENU_CAP) {
+                list = list.child(child_row(child, format!("oc-child-side-{}", child.id), k));
+            }
+        }
+    }
     if oc.list.is_empty() {
         list = list.child(caption(if oc.note.is_empty() { "No sessions yet." } else { &oc.note }, k).wrap());
     }
@@ -176,4 +395,17 @@ pub(super) fn sessions(s: &State, k: &Kit) -> El {
         .child(row().w_full().gap(6.0).center_y().child(text("Sessions").font(k.ty.ui_medium).color(k.c.text_base)).child(el().grow(1.0)).child(new))
         .child(search)
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_labels_are_short() {
+        assert_eq!(kind_label(&Kind::Agent), "Agent");
+        assert_eq!(kind_label(&Kind::Skill), "Skill");
+        assert_eq!(kind_label(&Kind::Session), "Session");
+        assert_eq!(kind_label(&Kind::File), "File");
+    }
 }

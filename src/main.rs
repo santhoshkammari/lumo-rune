@@ -4,6 +4,7 @@
 
 mod access;
 mod agents;
+mod chat;
 mod ai;
 mod convo;
 mod git;
