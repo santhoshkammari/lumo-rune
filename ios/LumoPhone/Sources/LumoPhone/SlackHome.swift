@@ -13,7 +13,6 @@ struct SlackHome: View {
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
     @AppStorage("home.open.dms") private var openDMs = true
-    @State private var scrolled = false
     @State private var composing = false
     @State private var addingAgent = false
     @State private var preferences = false
@@ -34,9 +33,6 @@ struct SlackHome: View {
                 }
             }
             .scrollIndicators(.hidden)
-            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > 30 } action: { _, now in
-                withAnimation(.snappy(duration: 0.2)) { scrolled = now }
-            }
             .overlay(alignment: .top) { floatingBar }
             .overlay(alignment: .bottomTrailing) { FloatingPlus { composing = true } }
             .slackCanvas()
@@ -94,7 +90,7 @@ struct SlackHome: View {
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
             .padding(.leading, 20).padding(.trailing, 7).frame(height: 48)
-            .glassEffect(.regular.tint((scrolled ? Color.black : Slack.aubergine).opacity(0.45)).interactive(), in: .capsule)
+            .glassEffect(.regular.interactive(), in: .capsule)
         }
         .padding(.horizontal, 14)
         .padding(.top, 4)
