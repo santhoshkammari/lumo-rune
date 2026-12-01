@@ -10,8 +10,6 @@ use crate::convo;
 use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
 
 pub const CHAT: &str = "chat";
-/// The Dash agent's conversation key (its OpenCode session is kept in the chat store).
-pub const DASH: &str = "dash";
 
 /// How the Dash notepad shows its text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +36,28 @@ fn notepad_path() -> std::path::PathBuf {
 
 fn tag_list(tags: &str) -> Vec<String> {
     tags.split([',', ' ']).filter(|t| !t.is_empty()).map(String::from).collect()
+}
+
+/// Splits a Dash composer draft into (title, group, kind, tags). `#office`/`#personal` picks the
+/// group, `#quick`/`#today`/`#anytime` the type, any other `#word` becomes a tag; the chips are
+/// the defaults. Only the tag words are removed from the title.
+fn parse_task(draft: &str, group: &str, kind: &str) -> (String, String, String, String) {
+    let (mut group, mut kind) = (group.to_string(), kind.to_string());
+    let (mut tags, mut words) = (Vec::new(), Vec::new());
+    for word in draft.split_whitespace() {
+        let Some(tag) = word.strip_prefix('#') else {
+            words.push(word);
+            continue;
+        };
+        let tag = tag.trim_matches(|c: char| c.is_ascii_punctuation());
+        match tag {
+            "office" | "personal" => group = tag.to_string(),
+            "quick" | "today" | "anytime" => kind = tag.to_string(),
+            "" => {}
+            _ => tags.push(tag),
+        }
+    }
+    (words.join(" "), group, kind, tags.join(","))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,7 +145,6 @@ pub struct Ws {
     pub task_edit: Option<TaskEdit>,
     /// The task whose "send to agent" picker is open.
     pub assign_for: Option<u32>,
-    pub dash_talk: Vec<convo::Note>,
     pub notes_open: bool,
     pub notes_view: NotesView,
     pub notes: TextEdit,
@@ -167,12 +186,7 @@ pub struct Ws {
     pub note: String,
 }
 
-/// The assistant chat's store: `~/.local/share/lumo/chat/`.
-const DASH_PERSONA: &str = "You are Dash, the agent that keeps the user's task list. The `dash` CLI is on PATH \
-(dash list --json, dash show ID, dash add TITLE -g office|personal -t quick|today|anytime --tags a,b, dash edit ID --title/-b/-g/-t/--add-tag/--remove-tag, \
-dash comment ID TEXT, dash archive ID -c REASON, dash restore ID). Every task has one group (office or personal) and one type \
-(quick, today or anytime); no priorities. Do what the user asks with dash, then reply in one to three plain lines: what changed, with task IDs.";
-
+/// The chat store: `~/.local/share/lumo/chat/`.
 pub fn chat_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/lumo/chat")
 }
@@ -211,7 +225,6 @@ impl Default for Ws {
             kind_filter: None,
             task_edit: None,
             assign_for: None,
-            dash_talk: convo::load(&chat_dir(), DASH),
             notes_open: false,
             notes_view: NotesView::Raw,
             notes: TextEdit::new(&std::fs::read_to_string(notepad_path()).unwrap_or_default()),
@@ -546,38 +559,19 @@ impl Ws {
         self.task_load.request(self.archive, work::tasks);
     }
 
-    /// The composer's + button: the draft becomes a task as written, with the chosen group and type.
+    /// Enter, or the + button, in the Dash composer: the draft becomes a task. The `dash` CLI
+    /// writes it; there is no agent in between.
     pub fn add_task(&mut self) {
-        let title = self.task_title.text.trim().to_string();
+        let draft = self.task_title.text.trim().to_string();
+        if draft.is_empty() {
+            return;
+        }
+        self.task_title.clear();
+        let (title, group, kind, tags) = parse_task(&draft, self.task_group, self.task_kind);
         if title.is_empty() {
             return;
         }
-        self.task_title.clear();
-        let (g, k) = (self.task_group, self.task_kind);
-        self.task_job.request(title, move |t| work::add_task(&t, g, k, ""));
-    }
-
-    /// Enter in the Dash composer: the draft goes to the Dash agent, which runs `dash` for you.
-    pub fn send_dash(&mut self) {
-        let body = self.task_title.text.trim().to_string();
-        if body.is_empty() {
-            return;
-        }
-        self.task_title.clear();
-        if body == "/clear" {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            convo::rename(&chat_dir(), DASH, &format!("dash-{stamp}"));
-            self.dash_talk.clear();
-            return;
-        }
-        match convo::add(&chat_dir(), DASH, work::HUMAN, &body) {
-            Ok(n) => self.dash_talk = n,
-            Err(e) => return self.note = e,
-        }
-        let me = Member { handle: "dash".into(), kind: "agent".into(), display: "Dash".into(), directory: work::WORKSPACE.into(),
-            persona: DASH_PERSONA.into(), ..Member::default() };
-        let context = format!("Defaults for new tasks: group {}, type {}.", self.task_group, self.task_kind);
-        self.spawn_talk(DASH.into(), me.handle.clone(), move || convo::ask(&chat_dir(), DASH, &me, std::path::Path::new(""), &context));
+        self.task_job.request(title, move |t| work::add_task(&t, &group, &kind, &tags));
     }
 
     pub fn edit_task(&mut self, id: u32) {
@@ -760,7 +754,7 @@ impl Ws {
         while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
             self.talking.retain(|x| *x != (key.clone(), handle.clone()));
             if let Err(e) = r {
-                if key == CHAT || key == DASH {
+                if key == CHAT {
                     let _ = convo::add(&chat_dir(), &key, &handle, &format!("⚠️ {e}"));
                 } else {
                     self.note = format!("@{handle}: {e}");
@@ -768,10 +762,6 @@ impl Ws {
             }
             if key == CHAT {
                 self.chat = convo::load(&chat_dir(), CHAT);
-            }
-            if key == DASH {
-                self.dash_talk = convo::load(&chat_dir(), DASH);
-                self.reload_tasks();
             }
             self.talk_done.push(key);
             changed = true;
@@ -837,5 +827,32 @@ impl Ws {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_task;
+
+    #[test]
+    fn a_plain_draft_uses_the_chips() {
+        assert_eq!(parse_task("fix the build", "office", "anytime"),
+            ("fix the build".into(), "office".into(), "anytime".into(), String::new()));
+    }
+
+    #[test]
+    fn hash_words_set_group_type_and_tags() {
+        assert_eq!(parse_task("#personal #today buy milk #errand #urgent", "office", "anytime"),
+            ("buy milk".into(), "personal".into(), "today".into(), "errand,urgent".into()));
+    }
+
+    #[test]
+    fn punctuation_after_a_tag_is_dropped() {
+        assert_eq!(parse_task("#quick, call the bank", "office", "anytime").2, "quick");
+    }
+
+    #[test]
+    fn only_tags_leaves_no_title() {
+        assert!(parse_task("#office #quick", "office", "anytime").0.is_empty());
     }
 }
