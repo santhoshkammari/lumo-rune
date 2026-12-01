@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use opencode_kit::model::Attachment;
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
+use opencode_search::SearchArena;
 use rune::TextEdit;
 use serde_json::Value;
 
@@ -20,6 +21,101 @@ pub const MAX_BYTES: usize = 20 << 20;
 pub struct Command {
     pub name: String,
     pub description: String,
+}
+
+/// The app's own slash commands, in Desktop's registration order.
+pub const BUILTIN_ORDER: [&str; 14] = [
+    "new", "undo", "redo", "compact", "fork", "export", "open",
+    "terminal", "mcp", "model", "connect", "reload", "agent", "btw",
+];
+
+/// One app slash command offered alongside the server's catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Builtin {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    /// Muted shortcut trails, in the words Desktop shows at a row's end.
+    pub keys: &'static [&'static str],
+    /// Takes words after `/name`: picking it fills `/name ` instead of running at once.
+    pub args: bool,
+}
+
+/// The 14 builtins Lumo offers, in [`BUILTIN_ORDER`].
+pub const BUILTINS: [Builtin; 14] = [
+    Builtin { id: "new", name: "new", title: "New session", description: "", keys: &[], args: false },
+    Builtin { id: "undo", name: "undo", title: "Undo", description: "Undo the last message", keys: &[], args: false },
+    Builtin { id: "redo", name: "redo", title: "Redo", description: "Redo the undone message", keys: &[], args: false },
+    Builtin { id: "compact", name: "compact", title: "Compact session", description: "Summarize and compact this session", keys: &[], args: false },
+    Builtin { id: "fork", name: "fork", title: "Fork session", description: "Fork this session", keys: &[], args: false },
+    Builtin { id: "export", name: "export", title: "Export session", description: "Export this session", keys: &[], args: true },
+    Builtin { id: "open", name: "open", title: "Open file", description: "Open a file in the editor", keys: &[], args: true },
+    Builtin { id: "terminal", name: "terminal", title: "Terminal", description: "", keys: &["Ctrl+`"], args: false },
+    Builtin { id: "mcp", name: "mcp", title: "Toggle MCPs", description: "Show the MCP servers", keys: &[], args: false },
+    Builtin { id: "model", name: "model", title: "Change model", description: "Pick a model for this session", keys: &["Ctrl+'"], args: false },
+    Builtin { id: "connect", name: "connect", title: "Connect", description: "Open an OpenCode server", keys: &[], args: false },
+    Builtin { id: "reload", name: "reload", title: "Reload", description: "Reload the session", keys: &[], args: false },
+    Builtin { id: "agent", name: "agent", title: "Switch agent", description: "Pick an agent for this session", keys: &["Ctrl+."], args: true },
+    Builtin { id: "btw", name: "btw", title: "Ask BTW", description: "Ask a quick question", keys: &[], args: true },
+];
+
+/// One row of the merged `/` popover: a server command or an app builtin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandItem {
+    pub id: String,
+    pub name: String,
+    /// A second fuzzy key, an app command's title; a server row matches its name twice.
+    pub title: String,
+    pub description: String,
+    pub keys: Vec<String>,
+    pub builtin: Option<&'static str>,
+    pub args: bool,
+}
+
+/// What picking a command row does: run a no-arg builtin now, or fill the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlashAction {
+    Run(&'static str),
+    Insert(String),
+}
+
+/// The highlighted row: the first while results reorder, until keys or the pointer choose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CommandActive {
+    #[default]
+    None,
+    First(String),
+    Chosen(String),
+}
+
+impl CommandActive {
+    pub fn clear(&mut self) {
+        *self = Self::None;
+    }
+
+    /// A chosen id holds while results keep it; otherwise the first row is lit.
+    pub fn resolve(&self, ids: &[String]) -> Option<String> {
+        if ids.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Chosen(id) if ids.iter().any(|x| x == id) => Some(id.clone()),
+            Self::First(id) if ids.iter().any(|x| x == id) => Some(id.clone()),
+            _ => ids.first().cloned(),
+        }
+    }
+
+    /// Moves the highlight with wraparound and marks it chosen.
+    pub fn step(&mut self, ids: &[String], down: bool) -> Option<String> {
+        let current = self.resolve(ids)?;
+        let at = ids.iter().position(|x| x == &current)?;
+        let len = ids.len();
+        let next = if down { (at + 1) % len } else { (at + len - 1) % len };
+        let id = ids[next].clone();
+        *self = Self::Chosen(id.clone());
+        Some(id)
+    }
 }
 
 /// What an @ choice stands for.
@@ -69,6 +165,10 @@ pub struct Chat {
     pub suggestions: Option<Suggest>,
     pub children: HashMap<String, Vec<Child>>,
     pub commands_at: Option<Instant>,
+    /// The directory the cached /api/command rows were fetched for.
+    pub commands_dir: Option<String>,
+    /// A `command.updated` event cleared the mark: fetch on the next open.
+    pub commands_dirty: bool,
     pub choices_at: Option<Instant>,
 }
 
@@ -163,6 +263,85 @@ impl Chat {
             .collect()
     }
 
+    /// Server rows first, then the app builtins in Desktop's order.
+    pub fn command_items(server: &[Command]) -> Vec<CommandItem> {
+        let mut items: Vec<CommandItem> = server.iter().map(|c| CommandItem {
+            id: c.name.clone(),
+            name: c.name.clone(),
+            title: c.name.clone(),
+            description: c.description.clone(),
+            keys: Vec::new(),
+            builtin: None,
+            args: false,
+        }).collect();
+        let mut own: Vec<CommandItem> = BUILTINS.iter().map(|b| CommandItem {
+            id: format!("builtin.{}", b.id),
+            name: b.name.to_owned(),
+            title: b.title.to_owned(),
+            description: b.description.to_owned(),
+            keys: b.keys.iter().map(|s| (*s).to_owned()).collect(),
+            builtin: Some(b.id),
+            args: b.args,
+        }).collect();
+        own.sort_by_key(|item| {
+            BUILTIN_ORDER.iter().position(|n| *n == item.name).unwrap_or(BUILTIN_ORDER.len())
+        });
+        items.extend(own);
+        items
+    }
+
+    /// Finds a builtin by the name after a `/`, case-insensitively.
+    pub fn builtin_by_name(name: &str) -> Option<&'static Builtin> {
+        BUILTINS.iter().find(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Fuzzy-ranks rows by name or title, best first; every row for an empty query.
+    /// Each key gets its own arena row (`2 * i`, `2 * i + 1`) so a match never gathers
+    /// letters from one into the other, and a row ranks by its better key.
+    pub fn rank_commands(items: &[CommandItem], query: &str) -> Vec<CommandItem> {
+        if query.is_empty() {
+            return items.to_vec();
+        }
+        let mut arena = SearchArena::default();
+        for item in items {
+            arena.push(&item.name);
+            arena.push(&item.title);
+        }
+        let mut seen = vec![false; items.len()];
+        arena
+            .query(query, items.len() * 2)
+            .into_iter()
+            .map(|row| row / 2)
+            .filter(|&i| !std::mem::replace(&mut seen[i], true))
+            .map(|i| items[i].clone())
+            .collect()
+    }
+
+    /// What picking `item` does: no-arg builtins run locally; arg and server rows
+    /// fill `/name ` (before the draft's words when picked from the commands menu).
+    pub fn pick_action(item: &CommandItem, menu: bool, draft: &str) -> SlashAction {
+        if let Some(id) = item.builtin.filter(|_| !item.args) {
+            return SlashAction::Run(id);
+        }
+        let words = draft.trim();
+        let text = if menu && !words.is_empty() {
+            format!("/{} {words}", item.name)
+        } else {
+            format!("/{} ", item.name)
+        };
+        SlashAction::Insert(text)
+    }
+
+    /// A `command.updated` event: drop the cached directory for a matching location,
+    /// or for every location when the event carried none.
+    pub fn invalidate_commands(&mut self, dir: Option<&str>) {
+        if dir.is_none() || self.commands_dir.as_deref() == dir {
+            self.commands_dir = None;
+            self.commands_dirty = true;
+            self.commands_at = None;
+        }
+    }
+
     /// @ choices: agents use name/agent, skills id/name, sessions sessionID/title.
     pub fn parse_choices(v: &serde_json::Value, kind: Kind) -> Vec<Choice> {
         list(v)
@@ -237,17 +416,6 @@ impl Chat {
             (None, Some((start, needle))) => Some(Suggest::At { start, needle }),
             (None, None) => None,
         };
-    }
-
-    fn starts(hay: &str, needle: &str) -> bool {
-        let h = hay.strip_prefix('/').unwrap_or(hay);
-        let n = needle.trim().trim_start_matches('/');
-        n.is_empty() || h.get(..n.len()).is_some_and(|p| p.eq_ignore_ascii_case(n))
-    }
-
-    /// Commands whose name begins with needle, case-insensitively, leading slash optional.
-    pub fn command_hits(&self, needle: &str) -> Vec<&Command> {
-        self.commands.iter().filter(|c| Self::starts(&c.name, needle)).collect()
     }
 
     /// Choices whose label contains needle, case-insensitively; an empty needle matches all.
@@ -425,14 +593,12 @@ mod tests {
     }
 
     #[test]
-    fn hits_ignore_case_and_slash() {
+    fn choice_hits_ignore_case_and_empty_matches_all() {
         let mut c = Chat::default();
-        c.commands = Chat::parse_commands(&serde_json::json!({"data":[{"name":"clear"}]}));
-        assert_eq!(c.command_hits("/CL").len(), 1);
-        assert!(c.command_hits("nope").is_empty());
         c.choices = Chat::parse_choices(&serde_json::json!({"data":[{"name":"Kiwi"}]}), Kind::Agent);
         assert_eq!(c.choice_hits("iw").len(), 1);
         assert_eq!(c.choice_hits("").len(), 1);
+        assert!(c.choice_hits("nope").is_empty());
     }
 
     #[test]
@@ -499,6 +665,92 @@ mod tests {
         let m = w.agents[0].mention.as_ref().unwrap();
         assert_eq!((m.start, m.end), (3, 8));
         assert_eq!(w.text, "😀 @kiwi");
+    }
+
+    #[test]
+    fn builtins_merge_after_server_in_desktop_order() {
+        let server = vec![Command { name: "init".into(), description: "Init".into() }];
+        let items = Chat::command_items(&server);
+        assert_eq!(items.len(), 15);
+        assert_eq!(items[0].name, "init");
+        assert_eq!(items[0].builtin, None);
+        let names: Vec<&str> = items[1..].iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec![
+            "new", "undo", "redo", "compact", "fork", "export", "open",
+            "terminal", "mcp", "model", "connect", "reload", "agent", "btw",
+        ]);
+        assert!(items[1..].iter().all(|i| i.id.starts_with("builtin.")));
+    }
+
+    #[test]
+    fn fuzzy_rank_matches_name_and_title_without_crossing_keys() {
+        let items = Chat::command_items(&[]);
+        // A subsequence of the name ranks its row first.
+        let hits = Chat::rank_commands(&items, "cmpt");
+        assert_eq!(hits[0].name, "compact");
+        // A contiguous match on an app command's title ranks it too.
+        let hits = Chat::rank_commands(&items, "toggle");
+        assert!(hits.iter().any(|i| i.name == "mcp"));
+        // No query yields every row, in list order.
+        assert_eq!(Chat::rank_commands(&items, "").len(), items.len());
+        // A single row's name and title are separate keys: a match never gathers
+        // letters across them.
+        let one = vec![CommandItem {
+            id: "builtin.mcp".into(), name: "mcp".into(), title: "Toggle MCPs".into(),
+            description: String::new(), keys: vec![], builtin: Some("mcp"), args: false,
+        }];
+        assert!(Chat::rank_commands(&one, "co").is_empty());
+    }
+
+    #[test]
+    fn pick_action_runs_no_arg_builtins_and_fills_arg_or_server_names() {
+        let items = Chat::command_items(&[]);
+        let new_item = items.iter().find(|i| i.name == "new").unwrap();
+        assert_eq!(Chat::pick_action(new_item, false, ""), SlashAction::Run("new"));
+        let agent_item = items.iter().find(|i| i.name == "agent").unwrap();
+        assert_eq!(Chat::pick_action(agent_item, false, ""), SlashAction::Insert("/agent ".into()));
+        let server = CommandItem {
+            id: "init".into(), name: "init".into(), title: "init".into(),
+            description: String::new(), keys: vec![], builtin: None, args: false,
+        };
+        assert_eq!(Chat::pick_action(&server, false, ""), SlashAction::Insert("/init ".into()));
+        // The menu picks a command over a written draft: name before the words.
+        assert_eq!(Chat::pick_action(&server, true, "hi there"), SlashAction::Insert("/init hi there".into()));
+    }
+
+    #[test]
+    fn invalidation_clears_only_the_matching_directory() {
+        let mut c = Chat::default();
+        c.commands_dir = Some("/a".into());
+        c.commands_at = Some(Instant::now());
+        c.invalidate_commands(Some("/b"));
+        assert_eq!(c.commands_dir.as_deref(), Some("/a"));
+        assert!(!c.commands_dirty);
+        c.invalidate_commands(Some("/a"));
+        assert_eq!(c.commands_dir, None);
+        assert!(c.commands_dirty);
+        c.commands_dir = Some("/a".into());
+        c.commands_dirty = false;
+        c.invalidate_commands(None);
+        assert!(c.commands_dirty);
+    }
+
+    #[test]
+    fn command_active_follows_first_then_chosen_and_wraps() {
+        let ids = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut active = CommandActive::default();
+        assert_eq!(active.resolve(&ids).as_deref(), Some("a"));
+        active.step(&ids, true);
+        assert_eq!(active, CommandActive::Chosen("b".into()));
+        assert_eq!(active.resolve(&ids).as_deref(), Some("b"));
+        active.step(&ids, false);
+        assert_eq!(active.resolve(&ids).as_deref(), Some("a"));
+        active.step(&ids, false);
+        assert_eq!(active.resolve(&ids).as_deref(), Some("c"));
+        active = CommandActive::Chosen("gone".into());
+        assert_eq!(active.resolve(&ids).as_deref(), Some("a"));
+        active = CommandActive::First("b".into());
+        assert_eq!(active.resolve(&ids).as_deref(), Some("b"));
     }
 
     #[test]
