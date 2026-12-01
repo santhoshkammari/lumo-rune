@@ -54,22 +54,21 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
     };
     let id = work::post(channel, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
     if !work::board_service_up() {
-        // Same chain as the desktop composer: record when each turn began, then wake the
-        // agents a reply tags. Without the turn-start record, chained agents never fire.
-        let deps = work::TurnDeps::production();
-        let mut started = std::collections::HashMap::new();
-        let mut running = Vec::new();
-        let targets = work::targets(&board, &ch, &body);
-        for handle in &targets {
-            work::mark_turn_start(&mut started, &deps.board_db, handle, channel);
-            running.push((handle.clone(), channel));
-        }
-        for handle in targets {
-            let (deps, started, running) = (deps.clone(), started.clone(), running.clone());
-            std::thread::spawn(move || work::run_turn_chain(handle, channel, deps, started, running));
-        }
+        // Same chain as the desktop composer: wake the agents the message addresses, then the
+        // agents their replies tag.
+        work::start_turns(&work::targets(&board, &ch, &body), channel, &work::TurnDeps::production());
     }
     Ok(Response::ok(json!({ "id": id })))
+}
+
+/// The agents with a turn running in this channel right now (from the cross-process turn locks),
+/// so the phone shows "X is working" only while it is true.
+pub fn working(channel: i64) -> Response {
+    let board = work::load_board(None);
+    let list: Vec<&str> = board.members.iter()
+        .filter(|m| m.kind == "agent" && work::turn_busy(&m.handle, channel))
+        .map(|m| m.handle.as_str()).collect();
+    Response::ok(json!(list))
 }
 
 pub fn clear(channel: i64) -> Response {
