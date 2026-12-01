@@ -144,10 +144,6 @@ fn items(s: &State, target: &Target, open_sub: Option<&'static str>) -> Vec<Menu
             let open = s.prs.iter().any(|p| p.id == id && p.status == prs::Status::Open);
             let mut v = vec![
                 act("Open", &glyphs::FOLDER_OPEN, move |s| s.open_tab(Pane::Pr(id))),
-                act("AI review", &glyphs::SPARKLE, move |s| {
-                    s.open_tab(Pane::Pr(id));
-                    s.review_pr(id);
-                }),
                 act("Open thread", &glyphs::CURSOR_TEXT, move |s| {
                     s.open_tab(Pane::Pr(id));
                     s.pr_thread = true;

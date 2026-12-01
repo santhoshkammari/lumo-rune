@@ -33,11 +33,10 @@ fn stale(path: &Path) -> bool {
 /// Best-effort refresh: the script writes the cache itself. Missing script or a failed call
 /// leaves the existing cache in place.
 fn refresh() {
-    let workspace = std::env::var("LUMO_WORKSPACE")
-        .unwrap_or_else(|_| "/home/ntlpt24/Master/Projects/workspace".into());
+    let workspace = crate::work::workspace();
     let Some(script) = ["workflows", "skills"].iter()
-        .map(|dir| format!("{workspace}/opencode/{dir}/ai-usage/usage.py"))
-        .find(|path| Path::new(path).is_file())
+        .map(|dir| workspace.join(format!("opencode/{dir}/ai-usage/usage.py")))
+        .find(|path| path.is_file())
     else { return };
     let python = std::env::var("LUMO_PYTHON").unwrap_or_else(|_| "python3".into());
     let mut cmd = Command::new(python);
