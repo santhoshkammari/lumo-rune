@@ -153,8 +153,20 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
     let k = &s.kit;
     let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Add")
         .on_press(|s: &mut State| s.oc.toggle_menu(Menu::Plus)).build(&k).key("oc-plus");
+    let shell = s.oc.shell_mode();
+    let mode = Button::new(if shell { "Shell" } else { "Prompt" })
+        .variant(if shell { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+        .control_size(ControlSize::Small)
+        .help(if shell { "Prompt mode (Ctrl+Shift+X)" } else { "Shell mode (Ctrl+Shift+X)" })
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.oc.toggle_mode();
+            tx.focus("prompt", false);
+            tx.instant();
+        })
+        .build(k).key("oc-mode-toggle");
     let mut items = vec![
         plus,
+        mode,
         trigger(s.oc.agent_name(), "oc-agent", &k, Menu::Agent),
         trigger(short(&s.oc.model_label(), 60), "oc-model", &k, Menu::Model),
     ];
@@ -171,11 +183,11 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// Opens the shell prompt with a leading ! mark.
-fn insert_shell(s: &mut State) {
+/// Switches the composer to shell mode instead of inserting a literal ! mark.
+fn enter_shell(s: &mut State, tx: &mut Tx) {
     s.oc.menu = None;
-    s.oc.edit.insert("!");
-    s.oc.edit.focused = true;
+    s.oc.enter_shell();
+    tx.focus("prompt", false);
 }
 
 fn menu_row_base(label: String, hint: String, on: bool, key: String, k: &Kit,
@@ -235,9 +247,13 @@ fn menu_content(s: &State, m: Menu, k: &Kit) -> El {
                 |s: &mut State, tx: &mut Tx| s.oc.pick_attachment_files(tx),
             ));
 
-            c = c.child(menu_row(
-                "Shell command".into(), "!".into(), false, "oc-plus-shell".into(), k,
-                |s: &mut State| insert_shell(s),
+            let shell = oc.shell_mode();
+            c = c.child(menu_row_tx(
+                if shell { "Exit shell mode".into() } else { "Shell command".into() },
+                if shell { "Esc".into() } else { "!".into() }, false, "oc-plus-shell".into(), k,
+                |s: &mut State, tx: &mut Tx| {
+                    if s.oc.shell_mode() { s.oc.exit_shell() } else { enter_shell(s, tx) }
+                },
             ));
 
             c = c.child(menu_row(

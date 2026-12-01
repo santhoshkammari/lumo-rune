@@ -6,6 +6,7 @@ mod access;
 mod agents;
 mod chat;
 mod uploads;
+mod composer_mode;
 mod convo;
 mod git;
 mod fuel;

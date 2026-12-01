@@ -21,6 +21,7 @@ use session_view::TimelineHost;
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
 use crate::uploads;
+use crate::composer_mode::{self, Effect, Event, Mode};
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -167,6 +168,8 @@ pub struct Oc {
     list_load: Latest<Listing>,
     list_at: Instant,
     pub active: Option<String>,
+    /// Each session's composer mode, so switching drafts restores its prompt or shell state.
+    modes: HashMap<String, Mode>,
     pub talk: RefCell<Option<Transcript>>,
     talk_fp: TalkFp,
     talk_load: Latest<Result<Transcript, String>>,
@@ -219,6 +222,7 @@ impl Default for Oc {
             list_load: Latest::default(),
             list_at: long_ago,
             active: None,
+            modes: HashMap::new(),
             talk: RefCell::new(None),
             talk_fp: TalkFp::default(),
             talk_load: Latest::default(),
@@ -729,6 +733,56 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.list.iter().find(|s| s.id == id)
     }
 
+    /// The active draft's mode: a send syncs it back to Normal, another draft brings its own.
+    pub fn mode(&self) -> Mode {
+        self.active.as_deref().and_then(|id| self.modes.get(id)).copied().unwrap_or_default()
+    }
+
+    pub fn shell_mode(&self) -> bool {
+        self.mode() == Mode::Shell
+    }
+
+    /// Runs one step of the mode machine, applying its effects to the draft and popovers.
+    pub fn mode_step(&mut self, event: Event) -> bool {
+        let mut mode = self.mode();
+        let step = composer_mode::step(&mut mode, event);
+        if let Some(id) = self.active.clone() {
+            self.modes.insert(id, mode);
+        }
+        for effect in step.effects {
+            match effect {
+                Effect::ClosePopovers => {
+                    self.menu = None;
+                    self.chat.suggestions = None;
+                    self.suggestion_sel = 0;
+                }
+                Effect::ClearDraft => {
+                    let focused = self.edit.focused;
+                    self.edit = TextEdit::new("");
+                    self.edit.focused = focused;
+                    self.chat.hist_at = None;
+                    self.chat.shell_hist_at = None;
+                }
+            }
+        }
+        step.handled
+    }
+
+    pub fn toggle_mode(&mut self) {
+        let event = if self.shell_mode() { Event::Normal } else { Event::Shell };
+        self.mode_step(event);
+        self.edit.focused = true;
+    }
+
+    pub fn enter_shell(&mut self) {
+        self.mode_step(Event::Shell);
+        self.edit.focused = true;
+    }
+
+    pub fn exit_shell(&mut self) {
+        self.mode_step(Event::Normal);
+    }
+
     fn busy(&self) -> bool {
         self.current().is_some_and(working) || self.talk.borrow().as_ref().is_some_and(|t| t.busy())
     }
@@ -1106,8 +1160,46 @@ fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
     }
 }
 
+/// Ctrl+Shift+X, the prompt/shell toggle from opencode-rune's keymap.
+pub fn is_mode_toggle(e: &KeyEvent) -> bool {
+    e.mods.ctrl && e.mods.shift && !e.mods.alt && !e.mods.cmd && e.is_command('x')
+}
+
+/// Escape and Backspace-on-empty leave shell mode when no popover is open.
+fn shell_key(s: &mut State, e: &KeyEvent) -> bool {
+    if !s.oc.shell_mode() || s.oc.chat.suggestions.is_some() {
+        return false;
+    }
+    let event = match e.key {
+        Key::Escape => Some(Event::Escape),
+        Key::Backspace if s.oc.edit.text.is_empty() => Some(Event::Backspace { empty: true }),
+        _ => None,
+    };
+    event.is_some_and(|event| s.oc.mode_step(event))
+}
+
+/// Handles a mode key from the app-level handler or a composer key preview.
+pub fn mode_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.palette.is_some() || !is_mode_toggle(e) {
+        return false;
+    }
+    s.oc.toggle_mode();
+    tx.focus("prompt", false);
+    tx.instant();
+    true
+}
+
+/// The shell branch sends the command verbatim: no @ mentions, slash commands or files.
+fn shell_send_text(text: &str, _choices: &[Choice]) -> String {
+    text.trim().to_owned()
+}
+
 /// The opencode-rune shortcuts that apply here: Ctrl+N new session, Ctrl+. agent, Esc / Ctrl+G stop.
 pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
+    if is_mode_toggle(e) && s.palette.is_none() {
+        s.oc.toggle_mode();
+        return true;
+    }
     if e.mods.ctrl && e.is_command('n') {
         let dir = if s.has_repo() { s.active.display().to_string() } else { std::env::var("HOME").unwrap_or_default() };
         s.oc.new_session(dir);
@@ -1123,6 +1215,9 @@ pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
     }
     if e.key == Key::Escape && s.oc.chat.suggestions.is_some() {
         s.oc.chat.suggestions = None;
+        return true;
+    }
+    if shell_key(s, e) {
         return true;
     }
     if e.mods.ctrl && e.is_command('\'') {
@@ -1210,7 +1305,14 @@ impl ComposerHost for State {
         self.oc.busy()
     }
     fn composer_placeholder(&self) -> String {
-        "Add follow-up, / for commands, @ for context...".into()
+        if self.oc.shell_mode() {
+            "Run a shell command, e.g. git status".into()
+        } else {
+            "Add follow-up, / for commands, @ for context...".into()
+        }
+    }
+    fn composer_shell_mode(&self) -> bool {
+        self.oc.shell_mode()
     }
     fn composer_toolbar_items(&self, _p: &session_view::palette::Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
         crate::view::agent_toolbar(self)
@@ -1258,7 +1360,17 @@ impl ComposerHost for State {
         })
     }
     fn composer_on_change(&mut self, _tx: &mut Tx) {
+        if self.oc.shell_mode() {
+            // Shell commands never open the / or @ lists.
+            self.oc.chat.suggestions = None;
+            self.oc.suggestion_sel = 0;
+            return;
+        }
         let (text, caret) = { let e = &self.oc.edit; (e.text.clone(), e.range().1) };
+        if text == "!" && self.oc.edit.preedit().is_none()
+            && self.oc.mode_step(Event::Input { bang: true }) {
+            return;
+        }
         self.oc.chat.update_suggestions(&text, caret);
         self.oc.suggestion_sel = 0;
     }
@@ -1280,6 +1392,23 @@ impl ComposerHost for State {
         if !self.oc.uploads.is_empty() {
             self.oc.note = "Wait for file uploads to finish before sending".into();
             tx.instant();
+            return;
+        }
+        if self.oc.shell_mode() {
+            // The server runs shell commands in the session's directory; the draft keeps its
+            // files for the next prompt and its text is never run through wire().
+            let command = shell_send_text(&text, &self.oc.chat.choices);
+            let mid = message_id();
+            self.oc.chat.remember_shell(&command);
+            let focused = self.oc.edit.focused;
+            self.oc.edit = TextEdit::new("");
+            self.oc.edit.focused = focused;
+            self.oc.mode_step(Event::Synced(Mode::Normal));
+            self.oc.sent.request((server, id.clone(), mid.clone(), command), |(server, id, mid, command)| {
+                server.shell(&id, Some(&mid), &command).map_err(err)
+            });
+            self.oc.talk_at = Instant::now() - Duration::from_secs(4);
+            land(self, &id, &mid, "prompt", tx);
             return;
         }
         if text == "/clear" {
@@ -1341,6 +1470,13 @@ impl ComposerHost for State {
         if session_view::dock::shown(self).is_some() && session_view::dock::question::key(self, ev, tx) {
             return true;
         }
+        if mode_key(self, ev, tx) {
+            return true;
+        }
+        if shell_key(self, ev) {
+            tx.instant();
+            return true;
+        }
         if self.oc.busy() && is_stop_shortcut(ev) {
             self.composer_stop(tx);
             return true;
@@ -1365,12 +1501,14 @@ impl ComposerHost for State {
                 return true;
             }
         }
-        if ev.key == Key::Up && self.oc.edit.range().0 == 0 && self.oc.chat.history_up(&mut self.oc.edit) {
+        let shell = self.oc.shell_mode();
+        if ev.key == Key::Up && self.oc.edit.range().0 == 0
+            && self.oc.chat.history_up_mode(&mut self.oc.edit, shell) {
             tx.instant();
             return true;
         }
         let caret_end = self.oc.edit.range().1 == self.oc.edit.text.len();
-        if ev.key == Key::Down && caret_end && self.oc.chat.history_down(&mut self.oc.edit) {
+        if ev.key == Key::Down && caret_end && self.oc.chat.history_down_mode(&mut self.oc.edit, shell) {
             tx.instant();
             return true;
         }
@@ -1665,5 +1803,65 @@ mod tests {
             auto_focus_composer(true, false),
         );
         assert!(!oc.edit.focused);
+    }
+    use crate::composer_mode::{Event, Mode};
+
+    fn oc_with_session(id: &str) -> Oc {
+        let mut oc = Oc::default();
+        oc.active = Some(id.to_string());
+        oc.edit.focused = true;
+        oc
+    }
+
+    #[test]
+    fn bang_clears_the_draft_and_closes_popovers() {
+        let mut oc = oc_with_session("s1");
+        oc.edit = TextEdit::new("!");
+        oc.edit.focused = true;
+        oc.menu = Some(Menu::Plus);
+        oc.chat.suggestions = Some(Suggest::Slash { needle: "ki".into() });
+        assert!(oc.mode_step(Event::Input { bang: true }));
+        assert_eq!(oc.mode(), Mode::Shell);
+        assert_eq!(oc.edit.text, "");
+        assert!(oc.edit.focused);
+        assert!(oc.menu.is_none() && oc.chat.suggestions.is_none());
+    }
+
+    #[test]
+    fn escape_and_backspace_on_empty_leave_shell() {
+        let mut oc = oc_with_session("s1");
+        oc.toggle_mode();
+        assert_eq!(oc.mode(), Mode::Shell);
+        assert!(oc.mode_step(Event::Escape));
+        assert_eq!(oc.mode(), Mode::Normal);
+        oc.toggle_mode();
+        assert!(oc.mode_step(Event::Backspace { empty: true }));
+        assert_eq!(oc.mode(), Mode::Normal);
+        oc.toggle_mode();
+        oc.edit = TextEdit::new("git status");
+        assert!(!oc.mode_step(Event::Backspace { empty: false }));
+        assert_eq!(oc.mode(), Mode::Shell);
+    }
+
+    #[test]
+    fn mode_is_per_session_and_synced_on_send() {
+        let mut oc = oc_with_session("s1");
+        oc.toggle_mode();
+        oc.active = Some("s2".to_string());
+        assert_eq!(oc.mode(), Mode::Normal);
+        oc.active = Some("s1".to_string());
+        assert_eq!(oc.mode(), Mode::Shell);
+        oc.mode_step(Event::Synced(Mode::Normal));
+        assert_eq!(oc.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn shell_text_is_sent_verbatim() {
+        let choices = vec![chat::Choice {
+            id: "ses_1".into(), label: "My chat".into(), kind: chat::Kind::Session,
+        }];
+        let wire = chat::wire("echo @My chat", &choices);
+        assert_eq!(wire.text, "echo @session:ses_1");
+        assert_eq!(shell_send_text("echo @My chat", &choices), "echo @My chat");
     }
 }
