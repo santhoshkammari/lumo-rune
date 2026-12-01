@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use opencode_kit::client::PathAttachment;
+use crate::suggest::{self, Event as SuggestEvent, Popover, Shown};
+
 use opencode_kit::model::Attachment;
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use opencode_search::SearchArena;
@@ -207,6 +209,9 @@ pub struct Chat {
     pub search: Option<HistorySearch>,
 
     pub suggestions: Option<Suggest>,
+    /// The suggestion state machine: one open segment, its highlight and shown rows.
+    pub popover: Popover,
+    pub shown: Shown<Choice>,
     pub children: HashMap<String, Vec<Child>>,
     pub commands_at: Option<Instant>,
     /// The directory the cached /api/command rows were fetched for.
@@ -446,6 +451,18 @@ impl Chat {
             caret -= 1;
         }
         let before = &text[..caret];
+        // Drive the machine with the caret rules: a closed `@` query is one run of
+        // non-whitespace, an already-open one keeps single spaces for multi-word titles.
+        let context = suggest::mention_trigger(before, false).map(|(_, q)| q);
+        let context_open = suggest::mention_trigger(before, true).map(|(_, q)| q);
+        let command = Self::slash(before)
+            .filter(|(name, args)| !name.is_empty() && args.is_empty())
+            .map(|(name, _)| name);
+        suggest::step(
+            &mut self.popover,
+            SuggestEvent::Input { context, context_open, command: command.as_deref() },
+        );
+
         let slash = Self::query(before, '/');
         let at = Self::query(before, '@');
         self.suggestions = match (slash, at) {
@@ -461,6 +478,38 @@ impl Chat {
             (None, None) => None,
         };
     }
+
+    /// Feeds the ranked row ids to the machine so the First/Chosen highlight follows them.
+    pub fn feed_results(&mut self, ids: &[String]) {
+        suggest::step(&mut self.popover, SuggestEvent::Results(ids));
+    }
+
+    /// Points at a row, making it the Chosen highlight.
+    pub fn point(&mut self, id: &str) {
+        suggest::step(&mut self.popover, SuggestEvent::Pointed(id));
+    }
+
+    /// The highlighted row id, if a list is open.
+    pub fn active_id(&self) -> Option<&str> {
+        self.popover.active()
+    }
+
+    /// Closes any open segment without a take-back.
+    pub fn close_popover(&mut self) {
+        suggest::step(&mut self.popover, SuggestEvent::Close);
+    }
+
+    fn starts(hay: &str, needle: &str) -> bool {
+        let h = hay.strip_prefix('/').unwrap_or(hay);
+        let n = needle.trim().trim_start_matches('/');
+        n.is_empty() || h.get(..n.len()).is_some_and(|p| p.eq_ignore_ascii_case(n))
+    }
+
+    /// Commands whose name begins with needle, case-insensitively, leading slash optional.
+    pub fn command_hits(&self, needle: &str) -> Vec<&Command> {
+        self.commands.iter().filter(|c| Self::starts(&c.name, needle)).collect()
+    }
+
 
     /// Choices whose label contains needle, case-insensitively; an empty needle matches all.
     pub fn choice_hits(&self, needle: &str) -> Vec<&Choice> {
@@ -819,6 +868,35 @@ mod tests {
         // The caret, not the whole draft, decides what is before the sigil.
         c.update_suggestions("hi @ki there", 6);
         assert_eq!(c.suggestions, Some(Suggest::At { start: 3, needle: "ki".into() }));
+    }
+
+    #[test]
+    fn suggestions_drive_the_popover_with_caret_rules() {
+        let mut c = Chat::default();
+        // A closed query cannot contain a space; the list stays shut.
+        c.update_suggestions("hi @my chat", 11);
+        assert!(!c.popover.is_open());
+
+        // Open with one word, then a single space keeps it open for a second word.
+        c.update_suggestions("hi @my", 6);
+        assert_eq!(c.popover.context().unwrap().query, "my");
+        c.update_suggestions("hi @my c", 8);
+        assert_eq!(c.popover.context().unwrap().query, "my c");
+
+        // Typing a plain word closes the list; a leading slash opens inline commands.
+        c.update_suggestions("plain", 5);
+        assert!(!c.popover.is_open());
+        c.update_suggestions("/cl", 3);
+        assert_eq!(c.popover.commands().unwrap().query, "cl");
+
+        // Results set the First highlight, and pointing makes it Chosen.
+        let rows = vec!["a".into(), "b".into()];
+        c.feed_results(&rows);
+        assert_eq!(c.active_id(), Some("a"));
+        c.point("b");
+        assert_eq!(c.active_id(), Some("b"));
+        c.close_popover();
+        assert_eq!(c.active_id(), None);
     }
 
     #[test]
