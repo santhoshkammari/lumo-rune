@@ -153,7 +153,12 @@ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
               AND m.id > COALESCE((SELECT last_read FROM reads WHERE handle = ?1 AND channel_id = c.id), 0))
          FROM channels c WHERE c.archived_at IS NULL ORDER BY c.kind, c.name")?;
     let channels = st.query_map([HUMAN], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, topic: r.get(2)?, dm: r.get(3)?, unread: r.get(4)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter().filter(|ch| {
+            if !ch.dm { return true; }
+            let handle = ch.name.strip_prefix("dm-").unwrap_or("");
+            members.iter().any(|m| m.kind == "agent" && m.handle == handle)
+        }).collect();
     let mut messages = vec![];
     if let Some(ch) = channel {
         let mut st = c.prepare(
@@ -279,7 +284,11 @@ pub fn delete_agent(handle: &str) -> Result<(), String> {
     if n == 0 {
         return Err(format!("no agent @{handle}"));
     }
-    c.execute("UPDATE channels SET archived_at = ?2 WHERE name = ?1", params![format!("dm-{handle}"), now()]).map_err(|e| e.to_string())?;
+    let dm = format!("dm-{handle}");
+    if let Ok(dm_id) = c.query_row("SELECT id FROM channels WHERE name = ?1", [&dm], |r| r.get::<_, i64>(0)) {
+        let _ = c.execute("DELETE FROM channel_members WHERE channel_id = ?1", [dm_id]);
+    }
+    c.execute("UPDATE channels SET archived_at = ?2 WHERE name = ?1", params![dm, now()]).map_err(|e| e.to_string())?;
     crate::access::remove(handle);
     Ok(())
 }
