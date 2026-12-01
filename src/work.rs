@@ -383,6 +383,11 @@ pub fn board_service_up() -> bool {
 /// Who a new human message wakes: its tagged agents, else the DM's agent, else Kiwi.
 pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
     let agents: Vec<&str> = board.members.iter().filter(|m| m.kind == "agent").map(|m| m.handle.as_str()).collect();
+    addressed(&agents, channel.dm.then_some(channel.name.as_str()), body)
+}
+
+/// [`targets`] over plain values: `dm` is the DM channel's name ("dm-kiwi") when it is one.
+pub fn addressed(agents: &[&str], dm: Option<&str>, body: &str) -> Vec<String> {
     let tagged = mentions(body);
     if tagged.iter().any(|t| matches!(t.as_str(), "all" | "agents" | "here")) {
         return agents.iter().map(|s| s.to_string()).collect();
@@ -391,11 +396,27 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
     if !named.is_empty() {
         return named;
     }
-    if channel.dm {
-        let h = channel.name.trim_start_matches("dm-");
+    if let Some(name) = dm {
+        let h = name.trim_start_matches("dm-");
         return agents.iter().filter(|a| **a == h).map(|s| s.to_string()).collect();
     }
     agents.iter().filter(|a| **a == "kiwi").map(|s| s.to_string()).collect()
+}
+
+/// True when the human addressed `handle` in `channel` after message `since` (the newest id
+/// when its turn began). Such a message arrived mid-turn, when a new turn would have been refused
+/// as busy, so the agent needs another turn to answer it.
+pub fn addressed_since(db: &Path, handle: &str, channel: i64, since: i64) -> bool {
+    let Ok(c) = open_at(db) else { return false };
+    let Ok(name) = c.query_row("SELECT name FROM channels WHERE id = ?1", [channel], |r| r.get::<_, String>(0)) else { return false };
+    let dm = name.starts_with("dm-").then_some(name.as_str());
+    let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
+        .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let agents: Vec<&str> = agents.iter().map(String::as_str).collect();
+    let bodies: Vec<String> = c.prepare("SELECT body FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3")
+        .and_then(|mut st| st.query_map(params![channel, HUMAN, since], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
+        .unwrap_or_default();
+    bodies.iter().any(|b| b.trim() != "/clear" && addressed(&agents, dm, b).iter().any(|a| a == handle))
 }
 
 /// Agent messages after the last human message in a channel; past this, agents tagging each
@@ -429,7 +450,9 @@ pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64
     let Ok(c) = open_at(db) else { return vec![] };
     let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
         .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
-    let channels: Vec<i64> = c.prepare("SELECT DISTINCT channel_id FROM messages WHERE created_at > ?1")
+    // DMs are private to their agent: an agent naming a teammate there (often as an example in
+    // prose) must not pull that teammate in. lumo_dispatch still reaches anyone on purpose.
+    let channels: Vec<i64> = c.prepare("SELECT DISTINCT m.channel_id FROM messages m JOIN channels ch ON ch.id = m.channel_id WHERE m.created_at > ?1 AND ch.name NOT LIKE 'dm-%'")
         .and_then(|mut st| st.query_map([now() - 1800.0], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
     let mut out = vec![];
     for ch in channels {
@@ -564,10 +587,18 @@ pub fn run_turn_chain(
     }
     running.push((handle.clone(), channel));
     started.entry((handle.clone(), channel)).or_insert_with(|| last_message_id_at(&deps.board_db, channel));
+    let since = started.get(&(handle.clone(), channel)).copied().unwrap_or(0);
     let result = run_agent(&handle, channel, &deps);
     running.retain(|x| *x != (handle.clone(), channel));
     match result {
         Ok(_) => {
+            if addressed_since(&deps.board_db, &handle, channel, since) {
+                // The reply above is newer than `since`; restart the count from it.
+                let mut again = started.clone();
+                mark_turn_start(&mut again, &deps.board_db, &handle, channel);
+                let (h, d, r) = (handle.clone(), deps.clone(), running.clone());
+                std::thread::spawn(move || run_turn_chain(h, channel, d, again, r));
+            }
             for (next, ch) in wake_after_turn(&deps.board_db, &started, &running) {
                 let (deps, started, running) = (deps.clone(), started.clone(), running.clone());
                 std::thread::spawn(move || run_turn_chain(next, ch, deps, started, running));
@@ -578,6 +609,21 @@ pub fn run_turn_chain(
         }
         Err(_) => {}
     }
+}
+
+/// Starts one turn chain per target on background threads, as the phone API does after a human
+/// message. Each chain treats the other targets as running (so they do not wake each other twice)
+/// but never itself: a chain whose own handle is already in `running` does nothing.
+pub fn start_turns(targets: &[String], channel: i64, deps: &TurnDeps) -> Vec<std::thread::JoinHandle<()>> {
+    let mut started = HashMap::new();
+    for handle in targets {
+        mark_turn_start(&mut started, &deps.board_db, handle, channel);
+    }
+    targets.iter().map(|handle| {
+        let running: Vec<(String, i64)> = targets.iter().filter(|t| *t != handle).map(|t| (t.clone(), channel)).collect();
+        let (handle, deps, started) = (handle.clone(), deps.clone(), started.clone());
+        std::thread::spawn(move || run_turn_chain(handle, channel, deps, started, running))
+    }).collect()
 }
 
 /// One agent turn: the channel's messages since the agent last spoke go to its OpenCode session
@@ -824,11 +870,10 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// First turn end-to-end against a scratch board.db and a stub opencode: the session id is
-    /// pre-bound, the turn passes it with `--session`, and the prompt names the lumo_create_agent tool.
-    #[test]
-    fn first_turn_binds_a_session() {
-        let dir = std::env::temp_dir().join(format!("lumo-run-agent-{}", std::process::id()));
+    /// A scratch board.db with #general (santhosh + testbot) and a stub opencode that replies
+    /// "hello from the fake agent" and records its argv in argv.txt.
+    fn scratch_board(name: &str) -> (PathBuf, TurnDeps) {
+        let dir = std::env::temp_dir().join(format!("lumo-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("scratch.db");
@@ -872,6 +917,70 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
         conn.close().unwrap();
 
         let deps = TurnDeps { board_db: db.clone(), opencode: bin.clone(), workspace: dir.clone() };
+        (dir, deps)
+    }
+
+    /// A message sent mid-turn is answered by another turn only when it addresses that agent.
+    #[test]
+    fn addressed_since_finds_mid_turn_messages() {
+        let (dir, deps) = scratch_board("addressed-since");
+        let db = &deps.board_db;
+        let first = post_at(db, 1, HUMAN, "hi @testbot").unwrap();
+        assert!(!addressed_since(db, "testbot", 1, first), "nothing after the turn began");
+        post_at(db, 1, HUMAN, "no tag goes to kiwi").unwrap();
+        assert!(!addressed_since(db, "testbot", 1, first));
+        post_at(db, 1, "testbot", "@testbot talking to myself").unwrap();
+        assert!(!addressed_since(db, "testbot", 1, first), "only the human's messages count");
+        post_at(db, 1, HUMAN, "and @testbot one more").unwrap();
+        assert!(addressed_since(db, "testbot", 1, first));
+        assert_eq!(addressed(&["kiwi", "rbi"], Some("dm-rbi"), "hello"), vec!["rbi"]);
+        assert_eq!(addressed(&["kiwi", "rbi"], None, "hello"), vec!["kiwi"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent naming a teammate inside a DM does not wake it; in a channel it does.
+    #[test]
+    fn dm_mentions_do_not_wake_other_agents() {
+        let (dir, deps) = scratch_board("dm-wakes");
+        // Its own agent: turn locks live in /tmp, and the other tests run testbot in channel 1.
+        let db = &deps.board_db;
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (3, 'dm-kiwi', 'dm', 'santhosh', 1.0)", []).unwrap();
+        conn.execute("INSERT INTO members (handle, kind, display, created_at) VALUES ('kiwi', 'agent', 'Kiwi', 1.0), ('wakebot', 'agent', 'WakeBot', 1.0)", []).unwrap();
+        drop(conn);
+        for ch in [1, 3] {
+            post_at(db, ch, HUMAN, "how does dispatch work?").unwrap();
+            post_at(db, ch, "kiwi", "say @wakebot should look at it").unwrap();
+        }
+        let wakes = pending_wakes(db, &HashMap::new(), &[]);
+        assert_eq!(wakes, vec![("wakebot".to_string(), 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The phone API's path: a human message must actually run the addressed agent's turn.
+    #[test]
+    fn start_turns_runs_the_target() {
+        let (dir, deps) = scratch_board("start-turns");
+        // Its own channel: turn locks live in /tmp, shared with the other turn test.
+        let conn = rusqlite::Connection::open(&deps.board_db).unwrap();
+        conn.execute("INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (2, 'phone', 'channel', 'santhosh', 1.0)", []).unwrap();
+        drop(conn);
+        post_at(&deps.board_db, 2, HUMAN, "hi @testbot").unwrap();
+        for t in start_turns(&["testbot".to_string()], 2, &deps) {
+            t.join().unwrap();
+        }
+        let conn = rusqlite::Connection::open(&deps.board_db).unwrap();
+        let body: String = conn.query_row("SELECT body FROM messages WHERE author = 'testbot'", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "hello from the fake agent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// First turn end-to-end against a scratch board.db and a stub opencode: the session id is
+    /// pre-bound, the turn passes it with `--session`, and the prompt names the lumo_create_agent tool.
+    #[test]
+    fn first_turn_binds_a_session() {
+        let (dir, deps) = scratch_board("run-agent");
+        let (db, args) = (deps.board_db.clone(), dir.join("argv.txt"));
         let reply = run_agent("testbot", 1, &deps).unwrap();
         assert_eq!(reply, "hello from the fake agent");
 
@@ -1092,7 +1201,9 @@ mod more_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("board.db");
         rusqlite::Connection::open(&db).unwrap().execute_batch(
-            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+             INSERT INTO channels (id, name) VALUES (1, 'general');
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL);
              CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', hidden INTEGER DEFAULT 0);
              INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('kiwi', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
