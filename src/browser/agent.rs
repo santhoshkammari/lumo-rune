@@ -20,9 +20,12 @@ const MISSING_ENGINE: &str = concat!(
     "the browser engine is not installed and cannot be downloaded here; ",
     "run scripts/install.sh once",
 );
-const LOAD_TIMEOUT: Duration = Duration::from_secs(25);
-const CDP_TIMEOUT: Duration = Duration::from_secs(15);
-const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+// Agent commands run on the frame thread, so a slow page must not hold the UI past the
+// OS's "not responding" threshold. A page that never settles (bot checks, stuck loads) is
+// read as-is when the timeout hits instead of freezing the app.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(3);
+const CDP_TIMEOUT: Duration = Duration::from_secs(4);
+const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
 const SETTLE: Duration = Duration::from_millis(250);
 const MAX_SNAPSHOT_CHARS: usize = 20_000;
