@@ -461,7 +461,11 @@ pub fn update_agent(db: &Path, handle: &str, fields: &Value) -> Result<String, S
             }
             "hidden" => {
                 let hidden = value.as_bool().ok_or("hidden must be true or false")?;
-                c.execute("UPDATE members SET hidden = ?1 WHERE handle = ?2", params![hidden as i64, m.handle]).map_err(|e| e.to_string())?;
+                if hidden {
+                    work::delete_agent(&m.handle)?;
+                } else {
+                    work::save_agent(&m)?;
+                }
             }
             k if EDITABLE.contains(&k) => {
                 let v = value.as_str().ok_or(format!("{k} must be a string"))?;
