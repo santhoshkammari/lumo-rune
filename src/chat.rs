@@ -331,8 +331,7 @@ pub fn wire<S: AsRef<str>>(text: &str, pills: &[(std::ops::Range<usize>, S)], di
         let mention = Some(Mention { start, end: units, text: content.clone() });
         if kind != "session" && let Some(k) = mention_kind_of(id) {
             let from = out.text.len() - content.len();
-            out.marks.push(UserMention { range: from..out.text.len(), kind: k });
-        }
+            out.marks.push(UserMention { range: from..out.text.len(), kind: k });        }
         match kind {
             "agent" => out.agents.push(AgentInput { name: value.to_owned(), mention }),
             "skill" => out.skills.push(SkillInput {
@@ -1140,7 +1139,6 @@ fn wire_reads_pill_ranges_not_labels_in_prose() {
         let w = wire("hi @build and @build", &pills, "/work", |_| String::new());
         assert_eq!(w.display, "hi @build and @build");
         assert_eq!(w.text, "hi @build and @build");
-
         assert_eq!(w.agents.len(), 1);
         assert_eq!(w.agents[0].name, "build");
         let m = w.agents[0].mention.as_ref().unwrap();
@@ -1470,6 +1468,5 @@ fn echo_marks_the_typed_pills_for_the_local_bubble() {
         c.history_search_cancel();
         assert!(c.search.is_none());
         assert_eq!(d.text, "normal prompt");
-
     }
 }
