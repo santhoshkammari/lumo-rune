@@ -142,17 +142,29 @@ fn suggestion_view(s: &State, k: &Kit) -> Option<El> {
     Some(row().w_full().px(28.0).child(card))
 }
 
-fn trigger(label: String, key: &str, k: &Kit, m: Menu) -> El {
-    Button::new(label.clone()).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label_with(move |ty, ink| row().gap(4.0).center_y().child(text(label).font(ty).color(ink)).child(icon(&glyphs::CHEVRON_DOWN, 12.0).color(ink)))
-        .on_press(move |s: &mut State| s.oc.toggle_menu(m)).build(k).key(key.to_string())
+/// Upstream's ghost toolbar button: a hover/press surface, a chevron that brightens while its
+/// menu is open, an open fill and an inset keyboard ring.
+fn trigger(label: String, key: &str, k: &Kit, m: Menu, open: bool, p: &session_view::palette::Pal) -> El {
+    session_view::composer::ghost_with(
+        p,
+        key,
+        text(label).font(k.ty.ui).color(if open { k.c.text_base } else { k.c.text_muted }).truncate_fade(),
+        true,
+        open,
+    )
+    .fill(if open { p.hover } else { Color::TRANSPARENT })
+    .on_press(move |s: &mut State| s.oc.toggle_menu(m))
 }
 
 /// The composer's toolbar, as in opencode-rune: the + menu, the agent, and provider / model.
 pub fn agent_toolbar(s: &State) -> Vec<El> {
     let k = &s.kit;
-    let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Add")
-        .on_press(|s: &mut State| s.oc.toggle_menu(Menu::Plus)).build(&k).key("oc-plus");
+    let p = session_view::palette::pal(true);
+    // Upstream's attach button opens the same picker the existing + menu entry uses.
+    let plus = session_view::composer::attach_button::<crate::State>(&p);
+    let open = |m: Menu| s.oc.menu == Some(m);
+    // The chevron keeps the existing + menu (commands, context, attach, shell, children).
+    let plus_menu = trigger("More".into(), "oc-plus", k, Menu::Plus, open(Menu::Plus), &p);
     let shell = s.oc.shell_mode();
     let mode = Button::new(if shell { "Shell" } else { "Prompt" })
         .variant(if shell { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
@@ -166,13 +178,32 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
         .build(k).key("oc-mode-toggle");
     let mut items = vec![
         plus,
+        plus_menu,
         mode,
-        trigger(s.oc.agent_name(), "oc-agent", &k, Menu::Agent),
-        trigger(short(&s.oc.model_label(), 60), "oc-model", &k, Menu::Model),
+        trigger(s.oc.agent_name(), "oc-agent", k, Menu::Agent, open(Menu::Agent), &p),
+        trigger(short(&s.oc.model_label(), 60), "oc-model", k, Menu::Model, open(Menu::Model), &p),
+
     ];
+    let model_label = s.oc.model_label();
+    let (provider, model) = crate::composer_chrome::model_parts(&model_label);
+    if let Some(model) = model {
+        items.push(trigger(provider.to_string(), "oc-provider", k, Menu::Model, open(Menu::Model), &p));
+        items.push(session_view::composer::slash(&p, 6.0));
+        items.push(trigger(short(model, 60), "oc-model", k, Menu::Model, open(Menu::Model), &p));
+    } else {
+        items.push(trigger(short(provider, 60), "oc-model", k, Menu::Model, open(Menu::Model), &p));
+    }
     let (efforts, cur) = s.oc.efforts();
     if !efforts.is_empty() {
-        items.push(trigger(if cur.is_empty() { "Default".into() } else { capital(&cur) }, "oc-effort", &k, Menu::Effort));
+        items.push(trigger(if cur.is_empty() { "Default".into() } else { capital(&cur) }, "oc-effort", k, Menu::Effort, open(Menu::Effort), &p));
+    }
+    // A queued prompt while a session runs gets upstream's chevron affordance.
+    let ready = !s.oc.edit.text.trim().is_empty() || !s.oc.chat.files.is_empty();
+    let busy = session_view::composer::ComposerHost::composer_busy(s);
+    if crate::composer_chrome::queue_chevron(busy, ready) {
+        items.push(session_view::composer::ghost_with(&p, "oc-queue",
+            icon(&glyphs::CHEVRON_DOWN, 12.0).color(p.icon), false, false)
+            .help("Prompt queued while the session runs"));
     }
     items.push(el().grow(1.0).h(28.0));
     items
