@@ -26,6 +26,25 @@ pub fn add_task(req: &Request) -> Result<Response, Response> {
     Ok(Response::from_result(work::add_task(&title, &group, &kind, &req.param("tags").unwrap_or_default()).map(|out| json!({ "output": out.trim() }))))
 }
 
+/// Same as the desktop's task editor: title, description, group, when and the full tag list.
+pub fn edit_task(id: u32, req: &Request) -> Result<Response, Response> {
+    let title = req.required("title")?.trim().to_string();
+    let pick = |v: Option<String>, all: &[&'static str]| -> Result<&'static str, Response> {
+        match v { None => Ok(""), Some(v) => all.iter().copied().find(|x| *x == v).ok_or_else(|| Response::error(400, format!("{v}: expected {}", all.join("|")))) }
+    };
+    let group = pick(req.param("group"), &["office", "personal"])?;
+    let kind = pick(req.param("kind"), &["quick", "today", "anytime"])?;
+    let split = |s: &str| s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+    let old = [false, true].into_iter().filter_map(|a| work::tasks(a).ok()).flatten().find(|t| t.id == id).map(|t| split(&t.tags)).unwrap_or_default();
+    let new = split(&req.param("tags").unwrap_or_default());
+    let change = work::TaskChange {
+        title, body: req.param("body").unwrap_or_default(), group, kind,
+        add_tags: new.iter().filter(|t| !old.contains(t)).cloned().collect(),
+        remove_tags: old.iter().filter(|t| !new.contains(t)).cloned().collect(),
+    };
+    Ok(Response::from_result(work::edit_task(id, &change).map(|out| json!({ "output": out }))))
+}
+
 pub fn archive_task(id: u32) -> Response {
     Response::from_result(work::archive_task(id).map(|_| json!({ "ok": true })))
 }
