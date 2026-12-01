@@ -10,7 +10,7 @@ mod composer_mode;
 mod chat_keys;
 mod mentions;
 mod session_chips;
-mod convo;
+mod selection;mod convo;
 mod composer_chrome;
 mod git;
 mod fuel;
@@ -1117,8 +1117,7 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    if s.ws.space == space::Space::Agents && agents::on_key(s, e, tx) {
-        return true;
+    if s.ws.space == space::Space::Agents && agents::on_key(s, e, tx) {        return true;
     }
     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }

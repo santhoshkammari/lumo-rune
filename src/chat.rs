@@ -365,13 +365,22 @@ pub fn echo<S: AsRef<str>>(text: &str, pills: &[(std::ops::Range<usize>, S)]) ->
     })).collect();
     found.sort_by_key(|m| m.range.start);
     found.dedup_by_key(|m| m.range.start);
-    found
-}
+    found}
 
 /// First field present in a JSON row, in the given priority order.
 #[allow(dead_code)]
 fn first_text<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| text(v, key))
+}
+
+/// A file's lines sent as context without a mention: `file://<path>?start=<a>&end=<b>`.
+pub fn context_input(directory: &str, path: &str, start: u32, end: u32) -> FileInput {
+    FileInput {
+        uri: format!("file://{}?start={start}&end={end}", encode_path(&absolute(directory, path))),
+        name: basename(path).to_owned(),
+        mime: Some("text/plain".into()),
+        ..Default::default()
+    }
 }
 
 impl Chat {
