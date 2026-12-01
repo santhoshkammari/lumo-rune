@@ -1,0 +1,599 @@
+import SwiftUI
+
+/// What every Slack-style conversation shares: the header, day separators, grouped rows, a
+/// "working…" line while an agent replies, and the composer pinned under it. New messages scroll
+/// into view; a tap on the messages or a drag down puts the keyboard away.
+struct SlackThread<Header: View>: View {
+    let messages: [BoardMessage]
+    let loaded: Bool
+    var waiting: String?
+    let placeholder: String
+    var inChannel: Set<String> = []
+    var error: String?
+    @Binding var draft: String
+    var focused: FocusState<Bool>.Binding
+    let send: (String) -> Void
+    @ViewBuilder var header: () -> Header
+    @State private var scroll = ScrollPosition(edge: .bottom)
+
+    var body: some View {
+        let days = Slackish.daySeparators(messages.map(\.at))
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                header()
+                if !loaded {
+                    ProgressView().frame(maxWidth: .infinity).padding(24)
+                } else if messages.isEmpty {
+                    Text("No messages yet. Say hello 👋").font(.callout).foregroundStyle(Slack.muted).padding(16)
+                }
+                ForEach(Array(messages.enumerated()), id: \.element.id) { i, m in
+                    if let label = days[i] { DaySeparator(label: label) }
+                    let prev = i > 0 ? messages[i - 1] : nil
+                    SlackMessageRow(message: m, compact: days[i] == nil
+                        && Slackish.continues(prevAuthor: prev?.author, prevAt: prev?.at ?? 0, author: m.author, at: m.at))
+                        .opacity(m.id < 0 ? 0.6 : 1)
+                }
+                if let waiting { WorkingRow(handle: waiting) }
+                Color.clear.frame(height: 10)
+            }
+        }
+        .scrollPosition($scroll)
+        .defaultScrollAnchor(.bottom)
+        .defaultScrollAnchor(.bottom, for: .sizeChanges)
+        .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(TapGesture().onEnded { focused.wrappedValue = false })
+        .onChange(of: messages.last?.id) { _, _ in
+            withAnimation(.snappy(duration: 0.2)) { scroll.scrollTo(edge: .bottom) }
+        }
+        .onChange(of: focused.wrappedValue) { _, on in
+            if on { withAnimation(.snappy(duration: 0.2)) { scroll.scrollTo(edge: .bottom) } }
+        }
+        .slackCanvas()
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 6) {
+                if let error { ErrorPill(text: error) }
+                SlackComposer(placeholder: placeholder, draft: $draft, focused: focused, inChannel: inChannel, send: send)
+            }
+        }
+    }
+}
+
+/// "rbi is working…" under the last message while an agent replies.
+struct WorkingRow: View {
+    @Environment(AppModel.self) private var model
+    let handle: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            PersonAvatar(handle: handle, size: 26)
+            Text("\(handle == "lumo" ? "Lumo" : model.member(handle)?.display ?? handle) is working")
+                .font(.subheadline).foregroundStyle(Slack.muted)
+            Image(systemName: "ellipsis").font(.subheadline.weight(.bold)).foregroundStyle(Slack.muted)
+                .symbolEffect(.variableColor.iterative, options: .repeating)
+        }
+        .padding(.horizontal, 16).padding(.top, 12)
+        .transition(.opacity)
+    }
+}
+
+/// The glass capsule in a conversation's nav bar: icon, bold name, grey subtitle.
+struct NavCapsule<Icon: View>: View {
+    let title: String
+    let subtitle: String
+    let tap: () -> Void
+    @ViewBuilder var icon: () -> Icon
+
+    var body: some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                icon()
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title).font(.subheadline.weight(.bold)).lineLimit(1)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(.trailing, 8)
+            // A fixed width: toolbar items get their ideal size, and maxWidth alone collapses to the icon.
+            .frame(width: 200, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A channel or DM. Uses the system back button, so the edge swipe (and iOS 26's full-screen
+/// swipe) goes back.
+struct ChannelScreen: View {
+    @Environment(AppModel.self) private var model
+    let channel: Channel
+    @State private var messages: [BoardMessage] = []
+    @State private var loaded = false
+    @State private var error: String?
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    @AppStorage("channel.tipHidden") private var tipHidden = false
+    @State private var note = ""
+    @State private var describing = false
+    @State private var noteDraft = ""
+    @State private var details = false
+    @State private var huddle = false
+    /// Agents the server says are mid-turn here; nil on servers without the endpoint.
+    @State private var working: [String]?
+
+    private var authors: Set<String> { Set(messages.map(\.author)) }
+    private var who: Member? { channel.dm ? model.member(channel.title) : nil }
+    private var title: String { channel.dm ? (who.map { $0.display.isEmpty ? $0.handle : $0.display } ?? channel.title) : channel.name }
+    private var memberCount: Int { channel.dm ? 2 : max(1, authors.union([model.meHandle]).count) }
+    private var waiting: String? {
+        if let first = working?.first { return first }
+        let last = messages.last
+        let guess = Slackish.awaitedReply(lastAuthor: last?.author, lastBody: last?.body ?? "", lastAt: last?.at ?? 0, me: model.meHandle,
+                                          dmWith: channel.dm ? channel.title : nil, agents: model.agents.map(\.handle))
+        // With server truth, only guess for the few seconds before the turn's lock shows up.
+        guard working != nil else { return guess }
+        return Date().timeIntervalSince1970 - (last?.at ?? 0) < 8 ? guess : nil
+    }
+
+    var body: some View {
+        SlackThread(messages: messages, loaded: loaded, waiting: waiting,
+                    placeholder: channel.dm ? "Message \(title)" : "Message #\(channel.name)",
+                    inChannel: channel.dm ? [] : authors, error: error, draft: $draft, focused: $focused) { text in
+            Task { await send(text) }
+        } header: {
+            welcome
+        }
+        .toolbar(focused ? .hidden : .visible, for: .tabBar)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                NavCapsule(title: title, subtitle: subtitle, tap: { details = true }) {
+                    if channel.dm {
+                        PersonAvatar(handle: channel.title, size: 26)
+                    } else {
+                        Image(systemName: "number").font(.system(size: 19, weight: .medium))
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Details", systemImage: "list.star") { details = true }
+                Button("New session", systemImage: "headphones") { huddle = true }
+            }
+        }
+        .alert("Add description", isPresented: $describing) {
+            TextField("What's this channel about?", text: $noteDraft)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                note = noteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                UserDefaults.standard.set(note, forKey: noteKey)
+            }
+        } message: { Text("Saved on this phone.") }
+        .sheet(isPresented: $details) { ChannelDetails(channel: channel, messages: messages, title: title) { Task { await load() } } }
+        .sheet(isPresented: $huddle) { NewSessionView { _ in huddle = false } }
+        .onAppear { note = UserDefaults.standard.string(forKey: noteKey) ?? "" }
+        .task {
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(for: .seconds(waiting == nil ? 4 : 2))
+            }
+        }
+    }
+
+    private var noteKey: String { "channel.note.\(channel.id)" }
+
+    private var subtitle: String {
+        guard channel.dm else { return Slackish.channelSubtitle(members: memberCount, tabs: 2) }
+        guard let who else { return "Direct message" }
+        return who.kind == "agent" ? "Agent" + (who.model.isEmpty ? "" : " • \(who.model)") : "Direct message"
+    }
+
+    // MARK: Header
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if channel.dm {
+                PersonAvatar(handle: channel.title, size: 72)
+                HStack(spacing: 8) {
+                    Text(title).font(.title.weight(.heavy)).foregroundStyle(Slack.strong)
+                    if who?.kind == "agent" { TypeBadge(text: "Agent") }
+                }
+                Text(who.map { $0.persona.isEmpty ? "This is your private conversation with @\($0.handle)." : $0.persona }
+                     ?? "This conversation is just between you and @\(channel.title).")
+                    .font(.body).foregroundStyle(Slack.muted).lineLimit(6)
+            } else {
+                Text("Welcome!").font(.title.weight(.heavy)).foregroundStyle(Slack.strong)
+                Text(description).font(.body).foregroundStyle(Slack.muted)
+                HStack(spacing: 12) {
+                    OutlineTile(symbol: "pencil", title: note.isEmpty ? "Add description" : "Edit description") { noteDraft = note; describing = true }
+                    OutlineTile(symbol: "person.badge.plus", title: "Add people") {
+                        draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ") + "@"
+                        focused = true
+                    }
+                }
+                if !tipHidden {
+                    TagBanner(tag: "TIP", text: "Agents here reply when you @mention them.", link: "See who's here",
+                              linkAction: { details = true }) { withAnimation { tipHidden = true } }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 20)
+        .padding(.bottom, 8)
+    }
+
+    private var description: String {
+        if !note.isEmpty { return note }
+        if !channel.topic.isEmpty { return channel.topic }
+        return "This is the start of #\(channel.name). Send updates, ask agents for work, and keep everyone in the loop."
+    }
+
+    // MARK: Data
+
+    private func load() async {
+        do {
+            let list: [BoardMessage] = try await model.lumo.get("/api/channels/\(channel.id)/messages")
+            if list != messages { messages = list }
+            let busy: [String]? = try? await model.lumo.get("/api/channels/\(channel.id)/working")
+            if busy != working { working = busy }
+            loaded = true
+            if error != nil { error = nil }
+        } catch {
+            loaded = true
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// Shows the message at once (faded until the server has it), then reloads.
+    private func send(_ text: String) async {
+        let pending = BoardMessage(id: -Int.random(in: 1...1_000_000), author: model.meHandle, body: text,
+                                   at: Date().timeIntervalSince1970, replies: 0)
+        if !text.hasPrefix("/") { messages.append(pending) }
+        do {
+            let _: Done = try await model.lumo.post("/api/channels/\(channel.id)/messages", ["body": text])
+            await load()
+        } catch {
+            messages.removeAll { $0.id == pending.id }
+            if draft.isEmpty { draft = text }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+/// Lumo's own chat (the desktop's home assistant), in the same Slack thread as channels.
+struct LumoChatScreen: View {
+    @Environment(AppModel.self) private var model
+    @State private var messages: [BoardMessage] = []
+    @State private var loaded = false
+    @State private var error: String?
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    @State private var confirmNew = false
+
+    private var waiting: String? {
+        let last = messages.last
+        return Slackish.awaitedReply(lastAuthor: last?.author, lastBody: last?.body ?? "", lastAt: last?.at ?? 0,
+                                     me: Theme.human, dmWith: "lumo", agents: ["lumo"])
+    }
+
+    var body: some View {
+        SlackThread(messages: messages, loaded: loaded, waiting: waiting, placeholder: "Message Lumo",
+                    error: error, draft: $draft, focused: $focused) { text in
+            Task { await send(text) }
+        } header: {
+            VStack(alignment: .leading, spacing: 12) {
+                LumoMark(size: 72)
+                HStack(spacing: 8) {
+                    Text("Lumo").font(.title.weight(.heavy)).foregroundStyle(Slack.strong)
+                    TypeBadge(text: "App")
+                }
+                Text("Your home assistant. It runs in your workspace on the laptop and can read your notes, tasks and projects.")
+                    .font(.body).foregroundStyle(Slack.muted)
+            }
+            .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
+        }
+        .toolbar(focused ? .hidden : .visible, for: .tabBar)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                NavCapsule(title: "Lumo", subtitle: waiting == nil ? "App" : "Working…", tap: {}) { LumoMark(size: 26) }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("New chat", systemImage: "square.and.pencil") { confirmNew = true }
+            }
+        }
+        .confirmationDialog("Start a new chat?", isPresented: $confirmNew, titleVisibility: .visible) {
+            Button("New chat") {
+                Task {
+                    try? await model.lumo.run("/api/chat/new")
+                    messages = []
+                    await load()
+                }
+            }
+        } message: { Text("This chat is kept on the laptop; Lumo starts fresh.") }
+        .task {
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(for: .seconds(waiting == nil ? 5 : 2))
+            }
+        }
+    }
+
+    private func load() async {
+        do {
+            let notes: [Note] = try await model.lumo.get("/api/chat")
+            let list = notes.enumerated().map { BoardMessage(id: $0.offset, author: $0.element.author, body: $0.element.body, at: $0.element.at ?? 0, replies: 0) }
+            if list != messages { messages = list }
+            loaded = true
+            if error != nil { error = nil }
+        } catch {
+            loaded = true
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func send(_ text: String) async {
+        let pending = BoardMessage(id: -1, author: Theme.human, body: text, at: Date().timeIntervalSince1970, replies: 0)
+        messages.append(pending)
+        do {
+            let _: [Note] = try await model.lumo.post("/api/chat", ["body": text])
+            await load()
+        } catch {
+            messages.removeAll { $0.id == pending.id }
+            if draft.isEmpty { draft = text }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+// MARK: Composer
+
+/// Slack's composer. Collapsed: a capsule with "+", placeholder and mic. Focused: a box with the
+/// text on top and + / Aa / emoji / @ / slash tools under it, and a send button that turns green.
+struct SlackComposer: View {
+    @Environment(AppModel.self) private var model
+    let placeholder: String
+    @Binding var draft: String
+    var focused: FocusState<Bool>.Binding
+    var inChannel: Set<String> = []
+    let send: (String) -> Void
+    @State private var tray: Tray?
+
+    enum Tray { case format, emoji }
+
+    static let emoji = ["👍", "🙏", "✅", "👀", "🎉", "🔥", "🚀", "❤️", "😂", "🤔", "⚠️", "🐛"]
+    static let commands = [("clear", "Clear this conversation's history")]
+
+    private var expanded: Bool { focused.wrappedValue || !draft.isEmpty }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            suggestions
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    if !expanded { plusMenu }
+                    TextField(placeholder, text: $draft, axis: .vertical)
+                        .lineLimit(1...8)
+                        .focused(focused)
+                        .font(.body)
+                        .padding(.leading, expanded ? 6 : 0)
+                    if !expanded {
+                        Button { focused.wrappedValue = true } label: {
+                            Image(systemName: "mic").font(.system(size: 19)).foregroundStyle(Slack.muted).frame(width: 34, height: 34)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dictate")
+                    }
+                }
+                if expanded {
+                    if let tray { trayView(tray) }
+                    tools
+                }
+            }
+            .padding(.horizontal, expanded ? 12 : 6)
+            .padding(.vertical, expanded ? 12 : 6)
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: expanded ? 24 : 30))
+        }
+        .padding(.horizontal, expanded ? 8 : 16)
+        .padding(.bottom, 6)
+        .animation(.snappy(duration: 0.18), value: expanded)
+        .animation(.snappy(duration: 0.18), value: tray)
+    }
+
+    private var plusMenu: some View {
+        Menu {
+            Button("Mention someone", systemImage: "at") { insert("@") }
+            Button("Code block", systemImage: "chevron.left.forwardslash.chevron.right") { draft = Slackish.apply(.codeBlock, to: draft) }
+            Button("Slash command", systemImage: "slash.circle") { draft = "/"; focused.wrappedValue = true }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 19, weight: .regular)).foregroundStyle(Slack.strong)
+                .frame(width: 38, height: 38)
+                .background(Slack.line, in: .circle)
+        }
+        .accessibilityLabel("Add")
+    }
+
+    private var tools: some View {
+        HStack(spacing: 22) {
+            plusMenu
+            toolButton("textformat", "Formatting", on: tray == .format) { tray = tray == .format ? nil : .format }
+            toolButton("face.smiling", "Emoji", on: tray == .emoji) { tray = tray == .emoji ? nil : .emoji }
+            toolButton("at", "Mention", on: false) { insert("@") }
+            toolButton("square.slash", "Slash command", on: false) { if draft.isEmpty { draft = "/" } }
+                .opacity(draft.isEmpty ? 1 : 0.4)
+            Spacer()
+            Button {
+                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard Slackish.canSend(text) else { return }
+                draft = ""
+                tray = nil
+                send(text)
+            } label: {
+                let ready = Slackish.canSend(draft)
+                Image(systemName: "paperplane.fill").font(.system(size: 17, weight: .semibold))
+                    .rotationEffect(.degrees(45)).offset(x: -1)
+                    .foregroundStyle(ready ? .white : Slack.muted.opacity(0.6))
+                    .frame(width: 40, height: 40)
+                    .background(ready ? Slack.send : .clear, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .disabled(!Slackish.canSend(draft))
+            .accessibilityLabel("Send")
+        }
+    }
+
+    private func toolButton(_ symbol: String, _ label: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Image(systemName: symbol).font(.system(size: 21)).foregroundStyle(on ? Slack.strong : Slack.muted).frame(width: 30, height: 34)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder private func trayView(_ t: Tray) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                switch t {
+                case .format:
+                    ForEach([(Slackish.Format.bold, "bold"), (.italic, "italic"), (.strike, "strikethrough"), (.code, "chevron.left.forwardslash.chevron.right"),
+                             (.codeBlock, "curlybraces"), (.quote, "text.quote")], id: \.0) { f, symbol in
+                        Button { draft = Slackish.apply(f, to: draft) } label: {
+                            Image(systemName: symbol).frame(width: 36, height: 32).background(Slack.line, in: .rect(cornerRadius: 8))
+                        }
+                    }
+                case .emoji:
+                    ForEach(Self.emoji, id: \.self) { e in
+                        Button { draft += e } label: { Text(e).font(.title2).frame(width: 38, height: 34) }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Slack.strong)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    /// @mention list or slash commands above the composer.
+    @ViewBuilder private var suggestions: some View {
+        if let q = Slackish.mentionQuery(draft) {
+            let handles = Slackish.mentionMatches(q, handles: model.people.map { ($0.handle, $0.display) })
+            if !handles.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(handles.prefix(6), id: \.self) { h in
+                        Button { draft = Slackish.completeMention(draft, handle: h) } label: { mentionRow(h) }
+                            .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                .padding(.horizontal, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        } else if let q = Slackish.slashQuery(draft) {
+            let list = Self.commands.filter { q.isEmpty || $0.0.hasPrefix(q) }
+            if !list.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(list, id: \.0) { cmd, help in
+                        Button { draft = "/\(cmd)" } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "square.slash").font(.title3).foregroundStyle(Slack.muted).frame(width: 30)
+                                Text("/\(cmd)").font(.body.weight(.bold))
+                                Text(help).font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16).frame(height: 46).contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                .padding(.horizontal, 8)
+            }
+        }
+    }
+
+    private func mentionRow(_ h: String) -> some View {
+        let m = model.member(h)
+        let isMe = h == model.meHandle
+        return HStack(spacing: 12) {
+            PersonAvatar(handle: h, size: 30)
+            Text(m.map { $0.display.isEmpty ? $0.handle : $0.display } ?? h).font(.body.weight(.bold)).foregroundStyle(Slack.strong).lineLimit(1)
+            if m?.kind == "agent" { TypeBadge(text: "Agent") }
+            Text(isMe ? "you" : "@\(h)").font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
+            Spacer(minLength: 4)
+            if !inChannel.isEmpty && !inChannel.contains(h) && !isMe {
+                Text("Not in channel").font(.subheadline).foregroundStyle(Slack.muted)
+            }
+        }
+        .padding(.horizontal, 16).frame(height: 48).contentShape(.rect)
+    }
+
+    private func insert(_ s: String) {
+        let sep = draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") ? "" : " "
+        draft += sep + s
+        focused.wrappedValue = true
+    }
+}
+
+// MARK: Details
+
+/// The channel's summary: topic, members, counts, and clearing the history.
+struct ChannelDetails: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let channel: Channel
+    let messages: [BoardMessage]
+    let title: String
+    var cleared: () -> Void = {}
+    @State private var confirming = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(channel.dm ? title : "#\(channel.name)").font(.title2.weight(.heavy))
+                        if !channel.topic.isEmpty { Text(channel.topic).foregroundStyle(.secondary) }
+                        Text("\(Slackish.plural(messages.count, "message")) • \(Slackish.plural(Set(messages.map(\.author)).count, "author"))")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Members") {
+                    ForEach(Array(Set(messages.map(\.author)).union([model.meHandle])).sorted(), id: \.self) { h in
+                        HStack(spacing: 12) {
+                            PersonAvatar(handle: h, size: 30)
+                            Text(model.member(h)?.display ?? h)
+                            if model.member(h)?.kind == "agent" { TypeBadge(text: "Agent") }
+                        }
+                    }
+                }
+                Section("Agents you can @mention") {
+                    ForEach(model.agents) { a in
+                        HStack(spacing: 12) {
+                            Avatar(name: a.handle, size: 30)
+                            VStack(alignment: .leading) {
+                                Text(a.display).font(.body.weight(.semibold))
+                                Text("@\(a.handle) · \(a.runsAs)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Button("Clear history", systemImage: "trash", role: .destructive) { confirming = true }
+                }
+            }
+            .navigationTitle("Details")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } } }
+            .confirmationDialog("Clear every message here?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Clear history", role: .destructive) {
+                    Task {
+                        try? await model.lumo.run("/api/channels/\(channel.id)/clear")
+                        cleared()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}

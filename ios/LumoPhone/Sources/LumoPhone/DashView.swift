@@ -78,6 +78,14 @@ struct DashView: View {
         .navigationSubtitle(archive ? "" : "\(tasks.count) open")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search tasks")
         .toolbar {
+            if !archive {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu("New", systemImage: "plus") {
+                        Button("New task", systemImage: "checklist") { model.captureIdea = false; model.capturing = true }
+                        Button("New idea", systemImage: "lightbulb") { model.captureIdea = true; model.capturing = true }
+                    }
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button(archive ? "Open tasks" : "Archive", systemImage: archive ? "checklist" : "archivebox") {
                     archive.toggle()

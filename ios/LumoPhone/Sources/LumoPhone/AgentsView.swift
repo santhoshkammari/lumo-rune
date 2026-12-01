@@ -39,7 +39,7 @@ struct AgentsView: View {
     @State private var error: String?
     @State private var filter: SessionKind = .idle
     @State private var query = ""
-    @State private var path = NavigationPath()
+    @State private var opened: Session?
     @State private var starting = false
 
     private var shown: [Session] {
@@ -50,7 +50,7 @@ struct AgentsView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        Group {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     Grid(horizontalSpacing: 12, verticalSpacing: 12) {
@@ -99,6 +99,7 @@ struct AgentsView: View {
             .navigationTitle("Agents")
             .searchable(text: $query, prompt: "Sessions")
             .navigationDestination(for: Session.self) { SessionView(session: $0) }
+            .navigationDestination(item: $opened) { SessionView(session: $0) }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("New session", systemImage: "square.and.pencil") { starting = true }
@@ -107,7 +108,7 @@ struct AgentsView: View {
             .sheet(isPresented: $starting) {
                 NewSessionView { session in
                     Task { await load() }
-                    path.append(session)
+                    opened = session
                 }
             }
             .refreshable { await load() }
