@@ -144,24 +144,49 @@ pub(super) fn clock_card(_: &State, k: &Kit) -> El {
             .child(gear))
 }
 
+/// How long until a quota window resets, or empty when the provider gives no reset time.
+fn reset_label(reset: f64, now: f64) -> String {
+    if reset <= 0.0 {
+        return String::new();
+    }
+    let left = (reset - now).max(0.0) as u64;
+    if left >= 86400 {
+        format!("resets in {}d {}h", left / 86400, left % 86400 / 3600)
+    } else {
+        format!("resets in {}h {}m", left / 3600, left % 3600 / 60)
+    }
+}
+
 /// The fuel strip: 24h token use plus every provider's quota windows, as bars. It sits at the
 /// bottom of the right sidebar (pinned by `view::right_side`) and is the one place Lumo shows
 /// fuel; the left sidebar does not duplicate it. A provider appears when its sidebar switch is
 /// on in Settings (Fuel tab), and one with quota windows shows by default.
 pub(super) fn fuel_card(s: &State, k: &Kit) -> El {
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
     let mut usage = col().w_full().gap(8.0);
     if let Ok(list) = &s.ws.usage {
         for u in list.iter().filter(|u| !u.windows.is_empty() && s.ws.providers.sidebar(&u.id, true)) {
             let mut bars = row().w_full().gap(10.0);
-            for (name, pct, _) in &u.windows {
+            for (name, pct, reset) in &u.windows {
                 let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
                 let label = if name.contains('_') { "month".to_string() } else { name.clone() };
-                bars = bars.child(col().grow(1.0).min_w(0.0).gap(3.0)
+                let mut window = col().grow(1.0).min_w(0.0).gap(3.0)
                     .child(row().w_full().child(text(label).font(k.ty.small).color(k.c.text_faint)).child(el().grow(1.0))
                         .child(text(format!("{pct:.0}%")).font(k.ty.small_medium).color(k.c.text_muted)))
                     .child(row().w_full().h(4.0).radius(2.0).fill(k.c.layer_02)
-                        .child(el().h(4.0).radius(2.0).w_frac((*pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink))));
+                        .child(el().h(4.0).radius(2.0).w_frac((*pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink)));
+                // The 5h window is the one that rolls over during a session.
+                if name == "5h" {
+                    let when = reset_label(*reset, now);
+                    if !when.is_empty() {
+                        window = window.child(text(when).font(k.ty.small).color(k.c.text_faint).truncate());
+                    }
+                }
+                bars = bars.child(window);
             }
             let name = u.provider.split([' ', '/']).next().unwrap_or("").to_string();
             usage = usage.child(col().w_full().gap(4.0).child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(bars));
@@ -854,8 +879,8 @@ fn usage_view(s: &State, k: &Kit) -> El {
                 card = card.child(text(u.error.clone()).font(k.ty.small).color(red()));
             }
             for (name, pct, reset) in &u.windows {
-                let left = (reset - now).max(0.0) as u64;
-                let resets = if *reset <= 0.0 { String::new() } else if left >= 86400 { format!(" · resets in {}d {}h", left / 86400, left % 86400 / 3600) } else { format!(" · resets in {}h {}m", left / 3600, left % 3600 / 60) };
+                let when = reset_label(*reset, now);
+                let resets = if when.is_empty() { String::new() } else { format!(" · {when}") };
                 let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
                 card = card.child(col().w_full().gap(4.0)
                     .child(row().w_full().child(text(name.clone()).font(k.ty.small_medium).color(k.c.text_muted)).child(el().grow(1.0))
