@@ -30,9 +30,8 @@ struct DMsView: View {
 
     enum Chip: String, CaseIterable { case all = "All", unreads = "Unreads", agents = "Agents", humans = "People" }
 
-    private var dms: [Channel] {
-        let latest = Slackish.latest(model.feed)
-        return model.channels.filter(\.dm)
+    private func dms(_ latest: [Int: Slackish.Item]) -> [Channel] {
+        model.channels.filter(\.dm)
             .filter { c in
                 switch chip {
                 case .all: true
@@ -50,7 +49,9 @@ struct DMsView: View {
                 VStack(spacing: 0) {
                     HeaderTitle(title: "DMs")
                     ChipRow(options: Chip.allCases, label: \.rawValue, selection: $chip)
-                    if dms.isEmpty { empty } else { ForEach(dms) { row($0) } }
+                    let latest = Slackish.latest(model.feed)
+                    let list = dms(latest)
+                    if list.isEmpty { empty } else { ForEach(list) { row($0, last: latest[$0.id]) } }
                     Color.clear.frame(height: 90)
                 }
             }
@@ -60,12 +61,17 @@ struct DMsView: View {
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
             .refreshable { await model.loadFeed() }
+            .task {
+                while !Task.isCancelled {
+                    await model.loadFeed()
+                    try? await Task.sleep(for: .seconds(15))
+                }
+            }
             .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
         }
     }
 
-    private func row(_ c: Channel) -> some View {
-        let last = Slackish.latest(model.feed)[c.id]
+    private func row(_ c: Channel, last: Slackish.Item?) -> some View {
         let who = model.member(c.title)
         return NavigationLink(value: Route.channel(c)) {
             HStack(alignment: .top, spacing: 12) {
@@ -260,11 +266,19 @@ struct SearchView: View {
                 }
             }
             .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             .slackCanvas()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
+            .onAppear { if path.isEmpty { focused = true } }
         }
+    }
+
+    /// Slack's X: put the keyboard away, forget the query, and go back to the tab you came from.
+    private func close() {
+        focused = false
+        query = ""
+        model.tab = model.lastTab
     }
 
     private var header: some View {
@@ -279,12 +293,12 @@ struct SearchView: View {
                 }
                 .padding(.horizontal, 14).frame(height: 44)
                 .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)), in: .capsule)
-                Button { query = ""; focused = false } label: {
+                Button(action: close) {
                     Image(systemName: "xmark").font(.body.weight(.semibold)).foregroundStyle(.white).frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)).interactive(), in: .circle)
-                .accessibilityLabel("Clear search")
+                .accessibilityLabel("Close search")
             }
         }
     }

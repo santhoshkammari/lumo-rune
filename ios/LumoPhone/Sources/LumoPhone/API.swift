@@ -62,7 +62,7 @@ struct Channel: Decodable, Identifiable, Hashable, Sendable {
     var title: String { dm ? String(name.dropFirst(3)) : name }
 }
 
-struct BoardMessage: Decodable, Identifiable, Sendable {
+struct BoardMessage: Decodable, Identifiable, Equatable, Sendable {
     let id: Int
     let author: String
     let body: String
@@ -70,7 +70,7 @@ struct BoardMessage: Decodable, Identifiable, Sendable {
     let replies: Int
 }
 
-struct Member: Decodable, Identifiable, Sendable {
+struct Member: Decodable, Identifiable, Equatable, Sendable {
     let handle: String
     let kind: String
     let display: String

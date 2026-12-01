@@ -171,6 +171,21 @@ enum Slackish {
         return dayLabel(d, now: now, calendar: calendar)
     }
 
+    /// Who the human is waiting on for a reply: the DM's agent, or the agent @mentioned in the last
+    /// message, while that message is the human's own and under 10 minutes old. `/clear` waits on no one.
+    static func awaitedReply(lastAuthor: String?, lastBody: String, lastAt: Double, me: String, dmWith: String?,
+                             agents: [String], now: Date = Date()) -> String? {
+        guard let lastAuthor, lastAuthor.lowercased() == me.lowercased() else { return nil }
+        if lastAt > 0, now.timeIntervalSince(date(lastAt)) > 600 { return nil }
+        if lastBody.trimmingCharacters(in: .whitespaces).hasPrefix("/") { return nil }
+        if let dmWith, agents.contains(dmWith) { return dmWith }
+        for word in lastBody.split(whereSeparator: { $0 == " " || $0 == "\n" }) where word.hasPrefix("@") {
+            let handle = word.dropFirst().trimmingCharacters(in: .punctuationCharacters).lowercased()
+            if let agent = agents.first(where: { $0.lowercased() == handle }) { return agent }
+        }
+        return nil
+    }
+
     // MARK: Labels
 
     static func plural(_ n: Int, _ word: String) -> String {
