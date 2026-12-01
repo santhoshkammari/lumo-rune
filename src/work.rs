@@ -175,15 +175,27 @@ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
     Ok(Board { members, channels, messages, error: None })
 }
 
-/// `@handle` names in `body`, in order, without repeats.
+/// `/handle` or `@handle` names in `body`, in order, without repeats.
+/// Message boxes insert `/handle`; `@handle` remains accepted for compatibility.
 pub fn mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let b = body.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        let starts = b[i] == b'@' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'@'));
+        let c = b[i];
+        let prev = if i == 0 { None } else { Some(b[i - 1]) };
+        let starts = match c {
+            b'@' => prev.is_none_or(|p| !(p.is_ascii_alphanumeric() || p == b'_' || p == b'@')),
+            b'/' => prev.is_none_or(|p| !(p.is_ascii_alphanumeric() || p == b'_' || p == b'@' || p == b'/' || p == b':')),
+            _ => false,
+        };
         if starts && i + 1 < b.len() && b[i + 1].is_ascii_lowercase() {
             let end = (i + 1..b.len()).find(|&j| !(b[j].is_ascii_lowercase() || b[j].is_ascii_digit() || b[j] == b'_' || b[j] == b'-')).unwrap_or(b.len());
+            // `/word/…` is a path (`/home/ntlpt24`), not a mention.
+            if c == b'/' && b.get(end) == Some(&b'/') {
+                i = end;
+                continue;
+            }
             let h = body[i + 1..end].to_string();
             if !out.contains(&h) {
                 out.push(h);
@@ -711,7 +723,10 @@ mod tests {
     #[test]
     fn finds_mentions() {
         assert_eq!(mentions("@fix work on this, cc @kiwi and @fix; mail a@b"), vec!["fix", "kiwi"]);
+        assert_eq!(mentions("/fix work on this, cc /kiwi and /fix"), vec!["fix", "kiwi"]);
+        assert_eq!(mentions("mixed /fix and @kiwi"), vec!["fix", "kiwi"]);
         assert!(mentions("no tags").is_empty());
+        assert!(mentions("path /home/ntlpt24 and http://example.com/foo").is_empty());
     }
 
     #[test]
