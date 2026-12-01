@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 use opencode_kit::client::{EventHub, Incoming, PathAttachment, Prompt, Server, UploadError, message_id};
 
 use opencode_kit::model::{
-    Attachment, AttachmentInput, Delivery, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
-
-};
+    Attachment, AttachmentInput, Delivery, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_session, parse_sessions,};
 use opencode_kit::prompt::{attachment_inputs, path_lines};
 use rune::{FileDialogFilesResult, FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
@@ -236,6 +234,8 @@ pub struct Oc {
     session_files_at: Instant,
     pub unread: std::collections::HashSet<String>,
     pub session_job: Latest<Result<(SessionAction, String), String>>,
+    /// One-shot lookup of a session a chat chip names, when the list has not loaded it.
+    lookup: Latest<Result<(String, SessionInfo), String>>,
 }
 
 impl Default for Oc {
@@ -297,6 +297,7 @@ impl Default for Oc {
             session_files_at: long_ago,
             unread: std::collections::HashSet::new(),
             session_job: Latest::default(),
+            lookup: Latest::default(),
         }
     }
 }
@@ -567,10 +568,10 @@ impl Oc {
         self.files_search_load.set_waker(w.clone());
         self.children_load.set_waker(w.clone());
         self.uploads.set_waker(w.clone());
-        self.attach_load.set_waker(w);
+        self.attach_load.set_waker(w.clone());
         // The doc is read once on start; prompts sent while it is in flight are overlaid.
         self.history_load.request((), |_| crate::prompt_history::load(&crate::prompt_history::path()));
-    }
+        self.lookup.set_waker(w);    }
 
     /// Loads the agent and model pickers' catalog if nothing has yet (e.g. from Settings → Agents).
     pub fn ensure_catalog(&mut self) {
@@ -1057,6 +1058,16 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.reload_talk();
     }
 
+    /// Quietly fetches one session the list has not loaded, for a referenced chip.
+    pub fn lookup(&mut self, id: &str) {
+        let Some(server) = self.server.clone() else { return };
+        let id = id.to_owned();
+        self.lookup.request((server, id), |(server, id)| {
+            let v = server.get(&format!("/api/session/{id}")).map_err(err)?;
+            Ok((id, parse_session(&v)))
+        });
+    }
+
     pub fn new_session(&mut self, dir: String) {
         let Some(server) = self.server.clone() else { return };
         self.note = "Starting a session…".into();
@@ -1277,6 +1288,19 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let oc = &mut s.oc;
     oc.clock = now;
     let mut changed = false;
+    if let Some(r) = oc.lookup.take() {
+        match r {
+            Ok((id, info)) => {
+                if let Some(old) = oc.list.iter_mut().find(|s| s.id == id) {
+                    *old = info;
+                } else {
+                    oc.list.push(info);
+                }
+            }
+            Err(e) => oc.note = e,
+        }
+        changed = true;
+    }
     if let Some(r) = oc.list_load.take() {
         match r {
             Ok((server, list, needs)) => {
@@ -1945,7 +1969,6 @@ impl ComposerHost for State {
         let directory = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
         let skills = &self.oc.chat.catalog;
         let mut wire = chat::wire(&body, &pills, &directory, |id| skills.skill_name(id));
-
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let paths = self.oc.chat.take_paths();
         if !paths.is_empty() {
