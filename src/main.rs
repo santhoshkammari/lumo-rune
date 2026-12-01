@@ -8,6 +8,8 @@ mod chat;
 mod uploads;
 mod composer_mode;
 mod chat_keys;
+mod mentions;
+
 mod convo;
 mod composer_chrome;
 mod git;

@@ -32,6 +32,7 @@ fn kind_label(kind: &Kind) -> &'static str {
         Kind::Agent => "Agent",
         Kind::Skill => "Skill",
         Kind::Session => "Session",
+        Kind::Reference => "Reference",
         Kind::File => "File",
     }
 }
