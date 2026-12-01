@@ -19,7 +19,9 @@ struct SlackHome: View {
     @State private var addingAgent = false
     @State private var preferences = false
     @State private var counts = HomeCounts()
+    @State private var countsAt: Date?
     @State private var error: String?
+    @State private var opening: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -42,7 +44,7 @@ struct SlackHome: View {
             .slackCanvas()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
-            .refreshable { await reload() }
+            .refreshable { await reload(force: true) }
             .task {
                 while !Task.isCancelled {
                     await reload()
@@ -125,6 +127,7 @@ struct SlackHome: View {
                 tile(.prs, "arrow.triangle.pull", "PRs", counts.prs.map { "\($0) open" })
                 tile(.code, "chevron.left.forwardslash.chevron.right", "Code", counts.changes.map { Slackish.plural($0, "change") })
                 tile(.usage, "gauge.with.needle", "Usage", "Limits")
+                tile(.fuel, "fuelpump", "Fuel", "Today")
                 tile(.skills, "bookmark", "Skills", "Library")
             }
             .padding(.horizontal, 16).padding(.vertical, 2)
@@ -143,17 +146,9 @@ struct SlackHome: View {
 
     @ViewBuilder private var sections: some View {
         let layout = Slackish.layout(model.channels, sort: sort, filter: filter, unreadsOnTop: unreadsOnTop)
-        let dmHandles = Set(model.channels.filter(\.dm).map(\.title))
-        if unreadsOnTop {
+        if unreadsOnTop && !layout.unreads.isEmpty {
             group(title: "Unreads", symbol: nil, expanded: $openUnreads) {
                 ForEach(layout.unreads) { conversationRow($0) }
-                if filter == .all {
-                    NavigationLink(value: Route.chat) {
-                        SidebarRow(title: "Lumo", bold: true, badge: "App") { LumoMark(size: 26) }
-                    }
-                    .buttonStyle(.plain)
-                }
-                AddChannelRow { open($0) }
             }
         }
         if filter != .dms {
@@ -176,14 +171,18 @@ struct SlackHome: View {
         }
         if filter == .all {
             group(title: "Agents & Apps", symbol: "square.grid.2x2", expanded: $openAgents, open: { path.append(Route.agents) }) {
-                ForEach(model.agents.filter { !dmHandles.contains($0.handle) }) { agent in
+                // Every agent stays listed here; a tap opens (or creates) its DM.
+                ForEach(model.agents) { agent in
                     Button { Task { await openDM(agent.handle) } } label: {
-                        SidebarRow(title: agent.display.isEmpty ? agent.handle : agent.display, badge: "Agent") { Avatar(name: agent.handle, size: 26) }
+                        SidebarRow(title: agent.display.isEmpty ? agent.handle : agent.display, bold: opening == agent.handle, badge: "Agent") {
+                            if opening == agent.handle { ProgressView().controlSize(.small) } else { Avatar(name: agent.handle, size: 26) }
+                        }
                     }
                     .buttonStyle(.plain)
+                    .disabled(opening != nil)
                 }
-                NavigationLink(value: Route.sessions) {
-                    SidebarRow(title: "Sessions", badge: "App") { IconTile(symbol: "bolt.fill", color: Theme.green, size: 26) }
+                NavigationLink(value: Route.chat) {
+                    SidebarRow(title: "Lumo", badge: "App") { LumoMark(size: 26) }
                 }
                 .buttonStyle(.plain)
             }
@@ -222,17 +221,29 @@ struct SlackHome: View {
     private func open(_ c: Channel) { path.append(Route.channel(c)) }
 
     private func openDM(_ handle: String) async {
-        do { open(try await model.dm(with: handle)) } catch { self.error = error.localizedDescription }
+        opening = handle
+        defer { opening = nil }
+        do {
+            open(try await model.dm(with: handle))
+            error = nil
+        } catch {
+            self.error = "Couldn't open @\(handle): \(error.localizedDescription)"
+        }
     }
 
-    private func reload() async {
+    /// Channels are cheap and poll often; the tile counts (git status, PRs) cost more and refresh every minute.
+    private func reload(force: Bool = false) async {
         await model.loadChannels()
-        counts = await HomeCounts.load(model)
+        if force || countsAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true {
+            countsAt = Date()
+            let fresh = await HomeCounts.load(model)
+            if fresh != counts { counts = fresh }
+        }
     }
 }
 
 /// The numbers on Home's tiles.
-struct HomeCounts: Sendable {
+struct HomeCounts: Equatable, Sendable {
     var working: Int?
     var tasks: Int?
     var prs: Int?
@@ -265,8 +276,8 @@ struct AddChannelRow: View {
         AddRow(title: "Add channel") { popover = true }
             .popover(isPresented: $popover, arrowEdge: .bottom) {
                 VStack(spacing: 12) {
-                    Button { popover = false; creating = true } label: { Text("Create Channel").frame(maxWidth: .infinity, minHeight: 34) }
-                    Button { popover = false; browsing = true } label: { Text("Browse Channels").frame(maxWidth: .infinity, minHeight: 34) }
+                    Button { then { creating = true } } label: { Text("Create Channel").frame(maxWidth: .infinity, minHeight: 34) }
+                    Button { then { browsing = true } } label: { Text("Browse Channels").frame(maxWidth: .infinity, minHeight: 34) }
                 }
                 .font(.title3.weight(.medium))
                 .buttonStyle(.glass)
@@ -282,12 +293,21 @@ struct AddChannelRow: View {
             } message: {
                 Text("Channels are where agents and you work on a topic.")
             }
-            .alert("Couldn't create the channel", isPresented: .constant(error != nil)) {
+            .alert("Couldn't create the channel", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK") { error = nil }
             } message: { Text(error ?? "") }
             .sheet(isPresented: $browsing) {
                 NavigationStack { BrowseChannels(picked: { c in browsing = false; opened(c) }) }
             }
+    }
+
+    /// Closes the popover first; presenting an alert or sheet while it is still closing does nothing.
+    private func then(_ next: @escaping @MainActor () -> Void) {
+        popover = false
+        Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            next()
+        }
     }
 
     private func create() async {

@@ -154,6 +154,30 @@ struct DateTests {
     }
 }
 
+@Suite("Waiting for a reply")
+struct AwaitedReplyTests {
+    let now = at(2026, 12, 2, 15)
+    var t: Double { now.timeIntervalSince1970 - 30 }
+    let agents = ["kiwi", "rbi", "lumo"]
+
+    @Test func dmWaitsOnTheAgent() {
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "hi", lastAt: t, me: "santhosh", dmWith: "rbi", agents: agents, now: now) == "rbi")
+    }
+
+    @Test func channelWaitsOnTheMentionedAgent() {
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "can you check, @Kiwi?", lastAt: t, me: "santhosh", dmWith: nil, agents: agents, now: now) == "kiwi")
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "mail a@kiwi", lastAt: t, me: "santhosh", dmWith: nil, agents: agents, now: now) == nil)
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "@nobody hi", lastAt: t, me: "santhosh", dmWith: nil, agents: agents, now: now) == nil)
+    }
+
+    @Test func noWaitWhenTheyAnsweredOrItIsOld() {
+        #expect(Slackish.awaitedReply(lastAuthor: "rbi", lastBody: "done", lastAt: t, me: "santhosh", dmWith: "rbi", agents: agents, now: now) == nil)
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "hi", lastAt: t - 3600, me: "santhosh", dmWith: "rbi", agents: agents, now: now) == nil)
+        #expect(Slackish.awaitedReply(lastAuthor: nil, lastBody: "", lastAt: 0, me: "santhosh", dmWith: "rbi", agents: agents, now: now) == nil)
+        #expect(Slackish.awaitedReply(lastAuthor: "santhosh", lastBody: "/clear", lastAt: t, me: "santhosh", dmWith: "rbi", agents: agents, now: now) == nil)
+    }
+}
+
 @Suite("Labels")
 struct LabelTests {
     @Test func channelSubtitle() {

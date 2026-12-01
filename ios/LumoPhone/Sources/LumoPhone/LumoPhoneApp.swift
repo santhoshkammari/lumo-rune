@@ -37,6 +37,9 @@ final class AppModel {
     var captureIdea = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
+    /// The selected tab, and the last non-search one (Search's X goes back to it).
+    var tab = "home" { didSet { if tab != "search" { lastTab = tab } } }
+    var lastTab = "home"
     var me: Member?
     var channels: [Channel] = []
     var feed: [Slackish.Item] = []
@@ -78,25 +81,29 @@ final class AppModel {
         guard connected else { return }
         do {
             let list: [Repo] = try await lumo.get("/api/repos")
-            repos = list
-            reachable = true
+            if list.map(\.path) != repos.map(\.path) { repos = list }
+            if !reachable { reachable = true }
             if !list.contains(where: { $0.path == repo }) { repo = list.first?.path ?? "" }
             let members: [Member] = try await lumo.get("/api/members")
-            agents = members.filter { $0.kind == "agent" }
-            me = members.first { $0.kind == "human" }
+            let agents = members.filter { $0.kind == "agent" }
+            if agents != self.agents { self.agents = agents }
+            let me = members.first { $0.kind == "human" }
+            if me != self.me { self.me = me }
         } catch {
-            reachable = false
+            if reachable { reachable = false }
         }
     }
 
     func loadChannels() async {
         guard connected else { return }
         do {
-            channels = try await lumo.get("/api/channels")
-            boardError = nil
-            reachable = true
+            let list: [Channel] = try await lumo.get("/api/channels")
+            if list != channels { channels = list }
+            if boardError != nil { boardError = nil }
+            if !reachable { reachable = true }
         } catch {
-            boardError = error.localizedDescription
+            let message = error.localizedDescription
+            if boardError != message { boardError = message }
         }
     }
 
@@ -119,8 +126,9 @@ final class AppModel {
             for await part in group { all += part }
             return all
         }
-        feed = items
-        feedLoaded = true
+        let sorted = items.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+        if sorted != feed { feed = sorted }
+        if !feedLoaded { feedLoaded = true }
     }
 
     /// Opens (creating if needed) the DM with an agent.
@@ -143,12 +151,16 @@ final class AppModel {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @State private var tab = "home"
 
     var body: some View {
         @Bindable var model = model
+        // The drawer's close drag lives on the drawer and the dimmed app only. A drag on the whole
+        // app would fight the system swipe-back and every horizontal scroll.
+        let close = DragGesture(minimumDistance: 20).onEnded { g in
+            if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
+        }
         ZStack(alignment: .leading) {
-            TabView(selection: $tab) {
+            TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("DMs", systemImage: "bubble.left.and.bubble.right", value: "dms") { DMsView() }
                 Tab("Activity", systemImage: "bell", value: "activity") { ActivityView() }
@@ -157,25 +169,24 @@ struct RootView: View {
             }
             .tint(Slack.tabTint)
             .tabBarMinimizeBehavior(.never)
-            .scrollDismissesKeyboard(.interactively)
             .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
             .overlay {
                 if model.drawer {
                     Color.black.opacity(0.45).ignoresSafeArea()
-                        .onTapGesture { withAnimation(.snappy) { model.drawer = false } }
                         .offset(x: Slack.drawerWidth * 0.86)
+                        .onTapGesture { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
+                        .gesture(close)
+                        .transition(.opacity)
                 }
             }
             if model.drawer {
                 WorkspaceDrawer()
                     .frame(width: Slack.drawerWidth)
+                    .gesture(close)
                     .transition(.move(edge: .leading))
                     .zIndex(1)
             }
         }
-        .gesture(DragGesture(minimumDistance: 30).onEnded { g in
-            if model.drawer && g.translation.width < -60 { withAnimation(.snappy) { model.drawer = false } }
-        })
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
