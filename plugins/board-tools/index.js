@@ -29,7 +29,7 @@ function freeName(handle, model) {
   return `${handle.slice(0, 27).replace(/[-_]+$/, "")}-free`;
 }
 const GROUP_MENTIONS = new Set(["agents", "here", "all"]);
-const MENTION = /(?<![\w@])@([a-z][a-z0-9_-]{0,31})/g;
+const MENTION = /(?:(?<![\w@])@|(?<![\w@/:])\/(?!\/))([a-z][a-z0-9_-]{0,31})(?![a-z0-9_\/-])/g;
 const CACHE_MS = 30000;
 const DEFAULT_LUMO_BIN = `${process.env.HOME}/.cargo/bin/lumo-rune`;
 const TOOL_TIMEOUT_MS = 15 * 60 * 1000;
@@ -369,7 +369,7 @@ export default {
             )[0];
             if (general) await joinAndAnnounce(db, general.id, handle, persona);
             const created = `✓ created @${handle} (${displayName}); ` +
-              `tag it with @${handle} in any channel to use it.`;
+              `tag it with /${handle} in any channel to use it.`;
             return { content: created };
           } catch (err) {
             return { content: `⚠️ could not create the agent: ${err && err.message ? err.message : err}` };
