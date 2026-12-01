@@ -33,7 +33,7 @@ mod view;
 mod work;
 mod dash;
 mod dropzone;
-
+mod echo;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
