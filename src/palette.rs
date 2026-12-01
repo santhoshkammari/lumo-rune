@@ -22,6 +22,7 @@ pub enum Go {
     Agent(String),
     Pane(Pane),
     Task(u32),
+    Browser,
 }
 
 #[derive(Clone, Debug)]
@@ -76,7 +77,8 @@ fn candidates(s: &State) -> Vec<Hit> {
         ("Agents", "Agent sessions", Space::Agents), ("Code", "Changes, stage and commit", Space::Code), ("Settings", "Agents, skills, usage, fuel", Space::Settings)] {
         v.push(hit("Go to", name.into(), sub.into(), Go::Space(space)));
     }
-    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel), ("Appearance", Tab::Appearance)] {
+    v.push(hit("Open", "Browser".into(), "Web pages in the right sidebar".into(), Go::Browser));
+    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel), ("Browser", Tab::Browser), ("Appearance", Tab::Appearance)] {
         v.push(hit("Settings", format!("Settings: {name}"), String::new(), Go::Tab(tab)));
     }
     for p in &s.repos {
@@ -170,6 +172,9 @@ pub fn run(s: &mut State, go: Go) {
             }
         }
         Go::Tab(tab) => {
+            if tab == Tab::Browser {
+                s.browser.load_settings();
+            }
             s.ws.open_tab(tab);
         }
         Go::Folder(p) => {
@@ -193,6 +198,14 @@ pub fn run(s: &mut State, go: Go) {
         Go::Task(id) => {
             s.ws.space = Space::Dash;
             s.ws.open_task = Some(id);
+        }
+        Go::Browser => {
+            if !s.browser.open {
+                s.browser.toggle();
+            }
+            if !s.right.is_open() {
+                s.right.toggle();
+            }
         }
     }
 }
@@ -225,6 +238,7 @@ fn icon_for(go: &Go) -> &'static Icon {
         Go::Agent(_) => &glyphs::SPARKLE,
         Go::Pane(_) => &crate::view::PULL,
         Go::Task(_) => &glyphs::CHECK,
+        Go::Browser => &crate::browser::GLOBE,
     }
 }
 

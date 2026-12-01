@@ -6,6 +6,7 @@ mod access;
 mod agents;
 mod chat;
 mod ai;
+mod browser;
 mod convo;
 mod git;
 mod projects;
@@ -134,6 +135,8 @@ pub struct State {
     talk_key: String,
     talk_draft: TextEdit,
     peeked: Option<rich::Peek>,
+    /// The right-sidebar web browser and the tools that drive it.
+    pub browser: browser::Browser,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
     /// The Ctrl+K search, while open.
@@ -298,6 +301,7 @@ impl State {
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
             peeked: None,
+            browser: browser::Browser::default(),
             ctx: None,
             palette: None,
             theme: theme::Theme::default(),
@@ -371,6 +375,7 @@ impl State {
         let (left, right) = (self.left.clone(), self.right.clone());
         let filter = self.pr_filter;
         let (syncing, job, detail) = (std::mem::take(&mut self.syncing), std::mem::take(&mut self.job), std::mem::take(&mut self.detail));
+        let browser = std::mem::replace(&mut self.browser, browser::Browser::default());
         let theme = self.theme.clone();
         self.review_job.cancel();
         self.reviews.clear();
@@ -380,7 +385,7 @@ impl State {
         job.cancel();
         detail.cancel();
         let ws = std::mem::take(&mut self.ws);
-        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, active: path.clone(), repo: path, ..State::blank(config) };
+        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, browser, active: path.clone(), repo: path, ..State::blank(config) };
         self.sync();
         self.refresh();
         self.remote = remote::load_cache(&self.repo).unwrap_or_default();
@@ -607,6 +612,16 @@ impl State {
             }
         }
         self.open_tab(to);
+    }
+
+    /// Moves a tab along the strip, as a drag does.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let pane = self.tabs.remove(from);
+        self.tabs.insert(to, pane);
+        self.persist();
     }
 
     fn close_tab(&mut self, pane: Pane) {
@@ -912,6 +927,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.refresh();
     s.ov.setup(waker.clone(), false);
     rich::setup(waker.clone());
+    s.browser.setup(waker.clone(), s.theme.dark());
     s.ws.set_waker(waker);
     s.sync();
 }
@@ -919,6 +935,12 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
     let mut changed = s.ws.poll();
+    s.browser.sync_theme(s.theme.dark());
+    changed |= s.browser.poll();
+    if s.browser.take_attention() && !s.right.is_open() {
+        s.right.toggle();
+        changed = true;
+    }
     changed |= agents::poll(s, now, tx);
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
@@ -1035,6 +1057,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.mods.ctrl && e.is_command('k') {
+        s.browser.focused = false;
         if s.palette.is_some() { s.palette = None } else { palette::open(s, tx) }
         return true;
     }
@@ -1050,6 +1073,14 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
         return true;
     }
+    if e.mods.ctrl && e.mods.alt && e.is_command('b') {
+        s.browser.toggle();
+        if s.browser.open && !s.right.is_open() {
+            s.right.toggle();
+        }
+        s.persist();
+        return true;
+    }
     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }
         s.persist();
@@ -1063,6 +1094,10 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if e.mods.ctrl && e.is_command('t') {
         s.new_launcher();
+        return true;
+    }
+    // Nothing above claimed the key: while the page has the keyboard, the page gets it.
+    if s.browser.open && s.browser.focused && s.browser.on_key(e) {
         return true;
     }
     false
@@ -1095,7 +1130,19 @@ fn main() {
             finish(tools::run_cli(args.get(2).map(String::as_str).unwrap_or(""), &input));
         }
         Some("turn") => finish(tools::run_turn_cli(&args[2..])),
-        _ => {}
+        Some("browser") => {
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            let input: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+            finish(browser::cli::run(args.get(2).map(String::as_str).unwrap_or(""), &input));
+        }
+        // A word here is a command this build does not have, never a folder: starting the window
+        // instead would open a second Lumo on top of a tool call that expected an answer.
+        Some(other) => {
+            eprintln!("lumo-rune: unknown command {other:?}; commands: serve, tool, turn, browser");
+            std::process::exit(2);
+        }
+        None => {}
     }
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),

@@ -543,6 +543,7 @@ fn tab_strip(s: &State, k: &Kit) -> El {
                 s.close_tab(p);
             }
         })
+        .on_reorder(|s: &mut State, shell::TabReorder { from, to, .. }, _| s.move_tab(from, to))
         .build(k)
 }
 
@@ -1283,16 +1284,23 @@ fn center(s: &State, k: &Kit) -> El {
 /// (provider quota and 24h tokens, space_view::fuel_card) pinned to its bottom. The strip is
 /// outside the per-view body on purpose so it shows in every right-sidebar view, and the left
 /// sidebar deliberately has no fuel block.
-fn right_side(s: &State, k: &Kit) -> El {
-    let body = if let Some(p) = &s.peeked {
+fn right_side(s: &State, k: &Kit, scale: (f32, f32)) -> El {
+    let body = if s.browser.open {
+        crate::browser::pane(s, k, scale)
+    } else if let Some(p) = &s.peeked {
         peek_panel(p, k)
     } else if s.ws.space == crate::space::Space::Agents {
         agents_view::sessions(s, k)
     } else {
         pr_panel(s, k)
     };
-    let pr_view = s.peeked.is_none() && s.ws.space != crate::space::Space::Agents;
+    let pr_view = !s.browser.open && s.peeked.is_none() && s.ws.space != crate::space::Space::Agents;
     let mut head = row().w_full().gap(2.0).center_y()
+        .child(IconButton::new(&crate::browser::GLOBE).variant(IconButtonVariant::GhostMuted)
+            .expanded(s.browser.open)
+            .label(if s.browser.open { "Hide the browser" } else { "Show the browser" })
+            .help("Browser (Ctrl+Alt+B)")
+            .on_press(|s: &mut State| s.browser.toggle()).build(k).key("browser-toggle"))
         .child(IconButton::new(&shell::INSPECTOR).variant(IconButtonVariant::GhostMuted).expanded(s.right.is_open())
             .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
             .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(k).key("inspector-toggle"));
@@ -1319,10 +1327,11 @@ fn right_side(s: &State, k: &Kit) -> El {
         let note = if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 28) };
         head = head.child(text(note).font(k.ty.small).color(k.c.text_faint).truncate());
     }
+    let fuel = if s.browser.open { el() } else { space_view::fuel_card(s, k) };
     col().w_full().h_full().min_h(0.0)
         .child(head.px(12.0).pt(8.0))
         .child(body.grow(1.0).min_h(0.0))
-        .child(space_view::fuel_card(s, k))
+        .child(fuel)
 }
 
 /// The timeline's find bar and image viewer, mounted only in the Agents space.
@@ -1346,7 +1355,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
+        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k, crate::browser::surface(cx)))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .sidebar_padding(14.0, 8.0)

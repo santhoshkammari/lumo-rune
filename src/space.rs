@@ -77,6 +77,7 @@ pub enum Tab {
     Skills,
     Usage,
     Fuel,
+    Browser,
     Appearance,
 }
 

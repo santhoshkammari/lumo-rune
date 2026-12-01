@@ -78,6 +78,19 @@ impl Theme {
         }
     }
 
+    /// Whether the window draws dark, so engine pages match the app's scheme.
+    pub fn dark(&self) -> bool {
+        if self.id != CUSTOM {
+            return PRESETS.iter().find(|p| p.id == self.id).is_none_or(|p| p.dark);
+        }
+        let hex = self.custom[0].text.trim().trim_start_matches('#');
+        let channel = |at: usize| {
+            u8::from_str_radix(hex.get(at..at + 2).unwrap_or("1b"), 16).unwrap_or(0) as u32
+        };
+        let luma = channel(0) * 299 + channel(2) * 587 + channel(4) * 114;
+        luma < 128_000
+    }
+
     /// Whether the custom colours are all valid.
     pub fn custom_ok(&self) -> bool {
         self.custom_seed().is_some()

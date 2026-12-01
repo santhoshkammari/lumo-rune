@@ -2,6 +2,7 @@
 //! and the fuel strip pinned to the bottom of the right sidebar.
 
 use super::*;
+use crate::browser::settings;
 use crate::space::{Space, Tab};
 use crate::work::{self, HUMAN};
 
@@ -789,14 +790,20 @@ fn access_picker(s: &State, k: &Kit) -> El {
 fn settings_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let mut tabs = row().gap(4.0);
-    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel"), (Tab::Appearance, "Appearance")] {
-        tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| s.ws.open_tab(t)));
+    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel"), (Tab::Browser, "Browser"), (Tab::Appearance, "Appearance")] {
+        tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| {
+            if t == Tab::Browser {
+                s.browser.load_settings();
+            }
+            s.ws.open_tab(t);
+        }));
     }
     let body = match ws.tab {
         Tab::Agents => agents_view(s, k),
         Tab::Skills => skills_view(s, k),
         Tab::Usage => usage_view(s, k),
         Tab::Fuel => fuel_view(s, k),
+        Tab::Browser => browser_view(s, k),
         Tab::Appearance => appearance_view(s, k),
     };
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
@@ -850,6 +857,164 @@ fn appearance_view(s: &State, k: &Kit) -> El {
         .child(col().w_full().padding(18.0).gap(16.0)
             .child(caption("Theme", k)).child(grid)
             .child(custom)
+            .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+/// The engine's name for a browser's cookie format.
+fn engine_name(engine: browser_pane::BrowserEngineKind) -> &'static str {
+    match engine {
+        browser_pane::BrowserEngineKind::Chromium => "Chromium cookies",
+        browser_pane::BrowserEngineKind::Firefox => "Firefox cookies",
+        browser_pane::BrowserEngineKind::Safari => "Safari cookies",
+    }
+}
+
+/// Settings > Browser: import the sign-ins of every browser installed here, see what the last
+/// import brought, and choose how the pane behaves.
+fn browser_view(s: &State, k: &Kit) -> El {
+    let b = &s.browser;
+    let c = &b.cookies;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut sources = col().w_full().gap(6.0);
+    for (index, source) in c.sources.iter().enumerate() {
+        let mut profiles = row().gap(6.0).flex_wrap();
+        for profile in &source.profiles {
+            let id = source.id.clone();
+            let profile_id = profile.id.clone();
+            profiles = profiles.child(Button::new(format!("Import {}", profile.name))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .disabled(c.busy())
+                .on_press(move |s: &mut State| s.browser.start_import(Some((id.clone(), profile_id.clone()))))
+                .build(k)
+                .key(format!("bimp-{index}-{}", profile.id)));
+        }
+        sources = sources.child(row().w_full().padding(8.0).gap(8.0).center_y().radius(k.radius.sm)
+            .child(text(source.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(caption(engine_name(source.engine), k))
+            .child(el().grow(1.0))
+            .child(profiles));
+    }
+    if c.sources.is_empty() {
+        sources = sources.child(caption("No installed browser with cookies was found.", k));
+    }
+    if let Some(outcome) = &c.outcome {
+        for entry in &outcome.entries {
+            let line = match &entry.error {
+                Some(why) => format!("{}: {why}", entry.label),
+                None => format!("{}: {} imported, {} skipped, {} failed", entry.label, entry.imported, outcome.skipped, entry.failed),
+            };
+            let ink = if entry.error.is_some() { red() } else { k.c.text_muted };
+            sources = sources.child(text(line).font(k.ty.small).color(ink));
+        }
+    }
+
+    let line = c
+        .progress()
+        .or_else(|| (!c.note.is_empty()).then(|| c.note.clone()))
+        .or_else(|| {
+            b.settings.last_import.as_ref().map(|last| {
+                let names = last.sources.join(", ");
+                format!("Last import {}, {} cookies from {names}", relative(last.at, now), last.imported)
+            })
+        });
+    let count = match c.count {
+        Some(n) => format!("{n} cookies in Lumo's profile"),
+        None => "Counting cookies…".into(),
+    };
+
+    let import_all = Button::new("Import all".to_string())
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .disabled(c.busy() || c.sources.is_empty())
+        .on_press(|s: &mut State| s.browser.start_import(None))
+        .build(k)
+        .key("brw-import-all");
+    let rescan = Button::new("Refresh list".to_string())
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            s.browser.cookies.scan();
+            s.browser.cookies.refresh_count(s.browser.host.engine_profile_dir());
+        })
+        .build(k)
+        .key("brw-rescan");
+    let sign_out = Button::new("Sign out everywhere".to_string())
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Small)
+        .disabled(c.busy())
+        .on_press(|s: &mut State| s.browser.start_clear())
+        .build(k)
+        .key("brw-clear");
+
+    let signins = col().w_full().padding(14.0).gap(10.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(row().w_full().gap(8.0).center_y()
+            .child(text("Sign-ins").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(el().grow(1.0))
+            .child(caption(&count, k)))
+        .child(caption("Copy the cookies of the browsers installed here into Lumo's own profile, so the pane and its agent tools start signed in. The other browsers keep their own cookies.", k))
+        .child(row().gap(6.0).center_y().child(import_all).child(rescan).child(sign_out))
+        .children(line.map(text))
+        .child(sources);
+
+    let home = field(&b.settings.home, "New tab page", |s| &mut s.browser.settings.home).build(k).key("brw-home").w(320.0);
+    let save_home = Button::new("Save".to_string())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| s.browser.save_settings())
+        .build(k)
+        .key("brw-home-save");
+    let mut searches = row().gap(4.0);
+    for search in settings::Search::ALL {
+        searches = searches.child(chip(search.name(), format!("brw-search-{}", search.name()), b.settings.search == search, k, move |s| {
+            s.browser.settings.search = search;
+            s.browser.save_settings();
+        }));
+    }
+    let toggles = row().gap(4.0).flex_wrap()
+        .child(chip("Keep the engine warm", "brw-warm".into(), b.settings.keep_engine, k, |s| {
+            s.browser.settings.keep_engine = !s.browser.settings.keep_engine;
+            s.browser.save_settings();
+        }))
+        .child(chip("Pages follow the app theme", "brw-theme".into(), b.settings.follow_theme, k, |s| {
+            s.browser.settings.follow_theme = !s.browser.settings.follow_theme;
+            s.browser.save_settings();
+        }));
+    let open = Button::new("Open the browser".to_string())
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            if !s.browser.open {
+                s.browser.toggle();
+            }
+            if !s.right.is_open() {
+                s.right.toggle();
+            }
+        })
+        .build(k)
+        .key("brw-open");
+
+    let options = col().w_full().padding(14.0).gap(12.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
+        .child(row().w_full().gap(8.0).center_y()
+            .child(text("Browser").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(el().grow(1.0))
+            .child(open))
+        .child(picker_label("New tab page", k))
+        .child(row().gap(6.0).center_y().child(home).child(save_home))
+        .child(picker_label("Address bar search", k))
+        .child(searches)
+        .child(picker_label("Behaviour", k))
+        .child(toggles)
+        .child(caption("Search text goes to the chosen engine; addresses open as typed. Signing out clears cookies, HTTP sign-ins, saved permissions and site storage.", k));
+
+    col().grow(1.0).w_full().min_h(0.0)
+        .child(col().w_full().padding(18.0).gap(14.0)
+            .child(signins)
+            .child(options)
             .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
