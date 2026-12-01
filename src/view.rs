@@ -13,7 +13,7 @@ pub(crate) mod space_view;
 mod agents_view;
 pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
-use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, TabItem, TabOrientation, TabStrip};
+use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
 use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
@@ -329,8 +329,16 @@ fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
 }
 
 fn sidebar(s: &State, k: &Kit) -> El {
-    let add = SidebarRow::new("Add folder").icon(&glyphs::PLUS).height(32.0)
-        .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder");
+    let toggle = IconButton::new(&shell::SIDEBAR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Hide sidebar").help("Hide sidebar").shortcut("Ctrl+B")
+        .on_press(|s: &mut State| s.left.toggle())
+        .build(k).key("side-collapse");
+    let add = row().key("sidebar-top-row").w_full().h(32.0).center_y().gap(4.0)
+        .child(SidebarRow::new("Add folder").icon(&glyphs::PLUS).height(32.0)
+            .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder").grow(1.0))
+        .child(toggle);
 
     let (chans, dms) = space_view::space_rows(s, k);
     let mut section = SidebarSection::new("Folders").count(s.repos.len());
@@ -619,6 +627,111 @@ fn change_row(c: &git::Change, selected: bool, k: &Kit) -> El {
         })
 }
 
+
+
+fn session_title(s: &State) -> String {
+    s.oc.active.as_deref()
+        .and_then(|id| s.oc.list.iter().find(|session| session.id == id))
+        .map(|session| session.title.clone())
+        .unwrap_or_else(|| "OpenCode session".into())
+}
+
+/// The session title is a sensible default message when nothing was typed.
+fn commit_message(s: &State) -> String {
+    let typed = s.message.text.trim();
+    if !typed.is_empty() {
+        return typed.to_string();
+    }
+
+    session_title(s)
+}
+
+fn message_field(placeholder: &str, s: &State, k: &Kit) -> El {
+    field(&s.message, placeholder, |s| &mut s.message)
+        .build(k)
+        .key("msg")
+}
+
+fn git_header(label: &str, shown: usize, plus: usize, minus: usize, back: bool, k: &Kit) -> El {
+    let mut header = row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
+        .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(caption(&shown.to_string(), k));
+
+    if back {
+        let button = Button::new("Session")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.commit_browse_all = false)
+            .build(k)
+            .key("commit-session");
+        header = header.child(button);
+    }
+
+    header.child(el().grow(1.0))
+        .child(text(format!("+{plus}")).font(k.ty.small_medium).color(green()))
+        .child(text(format!("-{minus}")).font(k.ty.small_medium).color(red()))
+}
+
+fn commit_session_files(s: &mut State, paths: &[String]) {
+    let message = commit_message(s);
+    let result = git::stage_many(&s.active, paths).and_then(|_| git::commit(&s.active, &message));
+
+    if result.is_ok() {
+        s.message.clear();
+        s.commit_excluded.clear();
+        s.selected = None;
+    }
+
+    s.fail(result);
+}
+
+fn commit_staged(s: &mut State) {
+    let message = s.message.text.clone();
+    let result = git::commit(&s.active, &message);
+
+    if result.is_ok() {
+        s.message.clear();
+        s.selected = None;
+    }
+
+    s.fail(result);
+}
+
+/// One row in the session receipt: drop it or open its patch.
+fn session_file_row(path: &str, k: &Kit) -> El {
+    let drop = path.to_string();
+    let (name, dir) = match path.rsplit_once('/') {
+        Some((parent, file)) => (file.to_string(), parent.to_string()),
+        None => (path.to_string(), String::new()),
+    };
+    let dismiss = IconButton::new(&glyphs::CLOSE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label("Leave this file out")
+        .help("Leave this file out")
+        .on_press(move |s: &mut State| {
+            if !s.commit_excluded.contains(&drop) {
+                s.commit_excluded.push(drop.clone());
+            }
+        })
+        .build(k)
+        .key(format!("drop-{path}"));
+    let open = path.to_string();
+    row().w_full().h(28.0).pl(8.0).pr(2.0).gap(8.0).center_y().radius(k.radius.sm)
+        .fill(Color::TRANSPARENT)
+        .hover(k.c.layer_01)
+        .child(icon(&glyphs::FILE, 14.0).color(k.c.icon_muted))
+        .child(row().grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
+            .child(text(name).font(k.ty.ui).color(k.c.text_base).shrink().min_w(0.0).truncate())
+            .child(text(dir).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
+        .child(dismiss)
+        .on_press(move |s: &mut State| {
+            s.selected = Some(open.clone());
+            s.load_diff();
+        })
+        .key(format!("session-file-{path}"))
+}
+
 fn diff_pane(s: &State, k: &Kit) -> El {
     let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(d.grow(1.0).min_w(0.0).min_h(0.0))
@@ -656,6 +769,16 @@ fn code_view(s: &State, k: &Kit) -> El {
     }
 
     let (staged, unstaged): (Vec<&git::Change>, Vec<&git::Change>) = s.changes.iter().partition(|c| c.staged);
+    let mut touched: Vec<String> = Vec::new();
+    for path in &s.oc.session_files {
+        let live = s.changes.iter().any(|c| &c.path == path);
+        let kept = !s.commit_excluded.contains(path);
+        if live && kept && !touched.contains(path) {
+            touched.push(path.clone());
+        }
+    }
+    let receipt = !s.commit_browse_all;
+    let title = session_title(s);
     let group = |label: &str, items: &[&git::Change]| {
         let mut g = col().w_full().gap(1.0)
             .child(row().w_full().h(26.0).px(8.0).center_y().gap(6.0)
@@ -667,39 +790,87 @@ fn code_view(s: &State, k: &Kit) -> El {
         g
     };
     let mut files = col().w_full().px(6.0).gap(8.0);
-    if s.changes.is_empty() {
-        files = files.child(empty("Working tree clean", "Nothing to commit.", k));
-    }
-    if !staged.is_empty() {
-        files = files.child(group("Staged", &staged));
-    }
-    if !unstaged.is_empty() {
-        files = files.child(group("Changes", &unstaged));
+    if receipt {
+        files = files.child(caption(&format!("Work from: {title}"), k));
+        if touched.is_empty() {
+            files = files.child(empty("Nothing from this session", "All changes shows the whole tree.", k));
+        }
+        for path in &touched {
+            files = files.child(session_file_row(path, k));
+        }
+    } else {
+        if s.changes.is_empty() {
+            files = files.child(empty("Working tree clean", "Nothing to commit.", k));
+        }
+        if !staged.is_empty() {
+            files = files.child(group("Staged", &staged));
+        }
+        if !unstaged.is_empty() {
+            files = files.child(group("Changes", &unstaged));
+        }
     }
     let (plus, minus) = s.diff.files().iter().map(line_counts).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-    let header = row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
-        .child(text("Git changes").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(caption(&s.changes.len().to_string(), k))
-        .child(el().grow(1.0))
-        .child(text(format!("+{plus}")).font(k.ty.small_medium).color(green()))
-        .child(text(format!("-{minus}")).font(k.ty.small_medium).color(red()));
-    let commit = col().w_full().padding(10.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(field(&s.message, "Commit message", |s| &mut s.message).build(k).key("msg"))
-        .child(row().w_full().gap(6.0)
-            .child(Button::new("Stage all").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut State| {
-                let r = git::stage(&s.active, ".");
-                s.fail(r);
-            }).build(k).key("stage-all"))
-            .child(el().grow(1.0))
-            .child(Button::new("Commit").variant(ButtonVariant::Submit).control_size(ControlSize::Small).icon(&glyphs::CHECK).on_press(|s: &mut State| {
-                let msg = s.message.text.clone();
-                let r = git::commit(&s.active, &msg);
-                if r.is_ok() {
-                    s.message.clear();
-                    s.selected = None;
-                }
-                s.fail(r);
-            }).build(k).key("commit")));
+    let shown = if receipt { touched.len() } else { s.changes.len() };
+    let label = if receipt { "Commit session" } else { "Git changes" };
+    let back = !receipt && !s.oc.session_files.is_empty();
+    let header = git_header(label, shown, plus, minus, back, k);
+    let commit = if receipt {
+        let browse = Button::new("All changes")
+            .variant(ButtonVariant::Ghost)
+
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.commit_browse_all = true)
+            .build(k)
+            .key("commit-all");
+        let submit = (!touched.is_empty()).then(|| {
+            let paths = touched.clone();
+            Button::new(format!("Commit {} files", paths.len()))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::CHECK)
+
+                .on_press(move |s: &mut State| commit_session_files(s, &paths))
+                .build(k)
+                .key("commit-session-files")
+        });
+
+        let mut actions = row().w_full().gap(6.0);
+        if let Some(button) = submit {
+            actions = actions.child(button);
+        }
+
+        col().w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+
+            .child(message_field("Commit message (or the session title)", s, k))
+
+            .child(actions.child(browse))
+    } else {
+        let stage_all = Button::new("Stage all")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.fail(git::stage(&s.active, ".")))
+            .build(k)
+            .key("stage-all");
+        let submit = Button::new("Commit")
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::CHECK)
+            .on_press(commit_staged)
+            .build(k)
+            .key("commit");
+
+        col().w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+
+            .child(field(&s.message, "Commit message", |s| &mut s.message).build(k).key("msg"))
+
+            .child(row().w_full().gap(6.0).child(stage_all).child(el().grow(1.0)).child(submit))
+    };
     let left = panel(k).w(320.0).h_full()
         .child(header)
         .child(top)
@@ -1179,7 +1350,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .sidebar_padding(14.0, 8.0)
-        .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).edge(14.0).gap(4.0).in_header())
+        .hide_sidebar_toggle()
+        .hide_sidebar_band()
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);

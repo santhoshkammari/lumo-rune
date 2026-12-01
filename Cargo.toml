@@ -13,6 +13,34 @@ session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+[patch."https://github.com/anomalyco/rune"]
+procwatch = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/procwatch" }
+rune = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune" }
+rune-cli = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-cli" }
+rune-core = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-core" }
+rune-edit = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-edit" }
+rune-fx = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-fx" }
+rune-gpu = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-gpu" }
+rune-highlights = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-highlights" }
+rune-i18n = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-i18n" }
+rune-image = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-image" }
+rune-kit = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-kit" }
+rune-knobs = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-knobs" }
+rune-light = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-light" }
+rune-luau = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-luau" }
+rune-mac = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-mac" }
+rune-media = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-media" }
+rune-mermaid = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-mermaid" }
+rune-motion = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-motion" }
+rune-notify = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-notify" }
+rune-perf = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-perf" }
+rune-ref = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-ref" }
+rune-register = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-register" }
+rune-spell = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-spell" }
+rune-staging = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-staging" }
+rune-taffy = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-taffy" }
+rune-text = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/crates/rune-text" }
+rune-theme-opencode = { path = "/home/ntlpt24/.local/share/opencode/worktree/ad79a0/rune-sidebar-band/themes/opencode" }
 # Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
