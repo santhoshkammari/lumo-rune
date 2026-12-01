@@ -30,7 +30,8 @@ struct SlackThread<Header: View>: View {
                     if let label = days[i] { DaySeparator(label: label) }
                     let prev = i > 0 ? messages[i - 1] : nil
                     SlackMessageRow(message: m, compact: days[i] == nil
-                        && Slackish.continues(prevAuthor: prev?.author, prevAt: prev?.at ?? 0, author: m.author, at: m.at))
+                        && Slackish.continues(prevAuthor: prev?.author, prevAt: prev?.at ?? 0, author: m.author, at: m.at),
+                        showName: !inChannel.isEmpty)
                         .opacity(m.id < 0 ? 0.6 : 1)
                 }
                 if let waiting { WorkingRow(handle: waiting) }
@@ -64,8 +65,9 @@ struct WorkingRow: View {
     let handle: String
 
     var body: some View {
-        HStack(spacing: 10) {
-            PersonAvatar(handle: handle, size: 26)
+        HStack(spacing: 8) {
+            Circle().fill(Slack.strong).frame(width: 10, height: 10)
+                .phaseAnimator([1.0, 0.35]) { c, o in c.opacity(o) } animation: { _ in .easeInOut(duration: 0.7) }
             Text("\(handle == "lumo" ? "Lumo" : model.member(handle)?.display ?? handle) is working")
                 .font(.subheadline).foregroundStyle(Slack.muted)
             Image(systemName: "ellipsis").font(.subheadline.weight(.bold)).foregroundStyle(Slack.muted)
@@ -142,7 +144,7 @@ struct ChannelScreen: View {
         } header: {
             welcome
         }
-        .toolbar(focused ? .hidden : .visible, for: .tabBar)
+        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -290,7 +292,7 @@ struct LumoChatScreen: View {
             }
             .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
         }
-        .toolbar(focused ? .hidden : .visible, for: .tabBar)
+        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -430,7 +432,7 @@ struct SlackComposer: View {
                 let ready = Slackish.canSend(draft)
                 Image(systemName: "paperplane.fill").font(.system(size: 17, weight: .semibold))
                     .rotationEffect(.degrees(45)).offset(x: -1)
-                    .foregroundStyle(ready ? .white : Slack.muted.opacity(0.6))
+                    .foregroundStyle(ready ? Slack.onSend : Slack.muted.opacity(0.6))
                     .frame(width: 40, height: 40)
                     .background(ready ? Slack.send : .clear, in: .circle)
             }

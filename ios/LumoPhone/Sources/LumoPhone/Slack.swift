@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Slack's look: aubergine header, near-black canvas, outlined tiles, lavender selection.
+/// ChatGPT's dark look on Slack's layout: pure black canvas, neutral greys, white accents, no tints.
 enum Slack {
     static func dyn(_ light: UIColor, _ dark: UIColor) -> Color {
         Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
@@ -11,26 +11,30 @@ enum Slack {
         UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: a)
     }
 
-    static let aubergine = Color(uiColor: rgb(0x4A154B))
-    static let header = LinearGradient(colors: [Color(uiColor: rgb(0x4D1A50)), Color(uiColor: rgb(0x2A0A2D))], startPoint: .leading, endPoint: .trailing)
+    static let aubergine = Color(uiColor: rgb(0x2F2F2F))
+    static let header = LinearGradient(colors: [background, background], startPoint: .leading, endPoint: .trailing)
     static let background = dyn(.white, rgb(0x1A1D21))
-    static let raised = dyn(rgb(0xF4F4F5), rgb(0x222529))
+    static let raised = dyn(rgb(0xF4F4F4), rgb(0x222529))
+    /// Your message bubble, like ChatGPT's.
+    static let bubble = dyn(rgb(0xF0F0F0), rgb(0x313338))
     static let line = dyn(rgb(0x000000, 0.10), rgb(0xFFFFFF, 0.10))
     static let outline = dyn(rgb(0x000000, 0.14), rgb(0xFFFFFF, 0.16))
-    static let text = dyn(rgb(0x1D1C1D), rgb(0xD1D2D3))
-    static let strong = dyn(rgb(0x1D1C1D), .white)
-    static let muted = dyn(rgb(0x616061), rgb(0xABABAD))
-    static let tabTint = dyn(rgb(0x611F69), rgb(0xD9B6F2))
-    static let lavender = Color(uiColor: rgb(0xC9A5E9))
-    static let chipOn = dyn(rgb(0xF3E8F6), rgb(0x3E1043))
-    static let chipOnBorder = dyn(rgb(0x611F69, 0.45), rgb(0x6E2A73))
-    static let fab = Color(uiColor: rgb(0x3B0F40))
-    static let green = Color(uiColor: rgb(0x007A5A))
-    static let send = Color(uiColor: rgb(0x148567))
-    static let bannerFill = dyn(rgb(0xFDF6EC), rgb(0x2A1A0E))
-    static let bannerBorder = dyn(rgb(0xE8C9A0), rgb(0x5C3B1C))
+    static let text = dyn(rgb(0x0D0D0D), rgb(0xECECEC))
+    static let strong = dyn(rgb(0x0D0D0D), .white)
+    static let muted = dyn(rgb(0x5D5D5D), rgb(0x9B9B9B))
+    static let tabTint = dyn(.black, .white)
+    static let lavender = dyn(rgb(0x5D5D5D), rgb(0xB4B4B4))
+    static let chipOn = dyn(rgb(0xE8E8E8), rgb(0x2F2F2F))
+    static let chipOnBorder = dyn(rgb(0x000000, 0.2), rgb(0xFFFFFF, 0.22))
+    static let fab = Color(uiColor: rgb(0x2F2F2F))
+    static let green = dyn(rgb(0x2F2F2F), rgb(0x2F2F2F))
+    static let send = dyn(.black, .white)
+    static let bannerFill = dyn(rgb(0xF4F4F4), rgb(0x222529))
+    static let bannerBorder = dyn(rgb(0x000000, 0.12), rgb(0xFFFFFF, 0.12))
     static let link = dyn(rgb(0x1264A3), rgb(0x1D9BD1))
     static let presence = Color(uiColor: rgb(0x2BAC76))
+    /// Text on a `send`-coloured button.
+    static let onSend = dyn(.white, .black)
     static let drawerWidth: CGFloat = 338
 }
 
@@ -219,9 +223,7 @@ struct FloatingPlus: View {
         Button(action: tap) {
             Image(systemName: "plus").font(.system(size: 24, weight: .regular)).foregroundStyle(.white)
                 .frame(width: 58, height: 58)
-                .background(Slack.fab.gradient, in: .circle)
-                .overlay(Circle().strokeBorder(.white.opacity(0.22)))
-                .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+                .glassEffect(.regular.interactive(), in: .circle)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("New message")
@@ -357,53 +359,52 @@ struct DaySeparator: View {
     let label: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.subheadline.weight(.bold)).foregroundStyle(Slack.strong).padding(.leading, 12)
-            Rectangle().fill(Slack.line).frame(height: 1)
-        }
-        .padding(.top, 14).padding(.bottom, 6)
+        Text(label).font(.footnote.weight(.medium)).foregroundStyle(Slack.muted)
+            .frame(maxWidth: .infinity).padding(.top, 18).padding(.bottom, 2)
     }
 }
 
-/// A Slack message: rounded-square avatar, bold name, grey time, body. Follow-ups fold under the first.
+/// A message, ChatGPT-style: yours is a grey bubble on the right; everyone else's is plain
+/// markdown across the full width. Channels add a small name when the speaker changes.
 struct SlackMessageRow: View {
     @Environment(AppModel.self) private var model
     let message: BoardMessage
     let compact: Bool
+    var showName = false
 
+    private var mine: Bool { message.author == model.meHandle || Theme.isHuman(message.author) }
     private var name: String {
-        if message.author == model.meHandle || Theme.isHuman(message.author) { return model.meName }
         if message.author == "lumo" { return "Lumo" }
         return model.member(message.author).map { $0.display.isEmpty ? $0.handle : $0.display } ?? message.author
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            if compact {
-                Color.clear.frame(width: 38, height: 1)
+        Group {
+            if mine {
+                HStack {
+                    Spacer(minLength: 56)
+                    Text(markdown(message.body)).font(.body).foregroundStyle(Slack.strong)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Slack.bubble, in: .rect(cornerRadius: 22, style: .continuous))
+                }
+                .padding(.top, compact ? 6 : 16)
             } else {
-                PersonAvatar(handle: message.author, size: 38)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                if !compact {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(name).font(.body.weight(.bold)).foregroundStyle(Slack.strong)
-                        if model.member(message.author)?.kind == "agent" { TypeBadge(text: "Agent") }
-                        if message.author == "lumo" { TypeBadge(text: "App") }
-                        Text(Slackish.clock(message.at)).font(.caption).foregroundStyle(Slack.muted)
+                VStack(alignment: .leading, spacing: 6) {
+                    if showName && !compact { Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted) }
+                    MarkdownText(text: message.body).foregroundStyle(Slack.text)
+                    if message.replies > 0 {
+                        Label(Slackish.replies(message.replies), systemImage: "bubble.left")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
                     }
                 }
-                MarkdownText(text: message.body).foregroundStyle(Slack.text)
-                if message.replies > 0 {
-                    Label(Slackish.replies(message.replies), systemImage: "bubble.left")
-                        .font(.footnote.weight(.semibold)).foregroundStyle(Slack.link)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, compact ? 8 : 18)
             }
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .padding(.top, compact ? 2 : 10)
-        .textSelection(.enabled)
+        .contextMenu {
+            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.body }
+        }
     }
 }
 

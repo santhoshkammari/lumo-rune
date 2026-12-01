@@ -9,6 +9,7 @@ struct LumoPhoneApp: App {
             RootView()
                 .environment(model)
                 .tint(.primary)
+                .preferredColorScheme(.dark)
         }
     }
 }
@@ -32,9 +33,6 @@ final class AppModel {
     var repos: [Repo] = []
     var agents: [Member] = []
     var reachable = false
-    /// Dash capture bar open (keyboard up); `captureIdea` starts it as an idea.
-    var capturing = false
-    var captureIdea = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
     /// The selected tab, and the last non-search one (Search's X goes back to it).

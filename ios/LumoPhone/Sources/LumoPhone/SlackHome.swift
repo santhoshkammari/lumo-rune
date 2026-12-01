@@ -13,7 +13,6 @@ struct SlackHome: View {
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
     @AppStorage("home.open.dms") private var openDMs = true
-    @AppStorage("home.open.agents") private var openAgents = true
     @State private var scrolled = false
     @State private var composing = false
     @State private var addingAgent = false
@@ -21,7 +20,6 @@ struct SlackHome: View {
     @State private var counts = HomeCounts()
     @State private var countsAt: Date?
     @State private var error: String?
-    @State private var opening: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -44,6 +42,12 @@ struct SlackHome: View {
             .slackCanvas()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
+            // Slack: a right swipe anywhere on Home opens the workspace sidebar. Home is the stack's
+            // root, so there is no swipe-back here to fight.
+            .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { g in
+                let dx = g.translation.width, dy = g.translation.height
+                if dx > 70 && abs(dy) < dx * 0.5 { withAnimation(.snappy(duration: 0.25)) { model.drawer = true } }
+            })
             .refreshable { await reload(force: true) }
             .task {
                 while !Task.isCancelled {
@@ -169,24 +173,6 @@ struct SlackHome: View {
                 AddRow(title: "Start a new message") { composing = true }
             }
         }
-        if filter == .all {
-            group(title: "Agents & Apps", symbol: "square.grid.2x2", expanded: $openAgents, open: { path.append(Route.agents) }) {
-                // Every agent stays listed here; a tap opens (or creates) its DM.
-                ForEach(model.agents) { agent in
-                    Button { Task { await openDM(agent.handle) } } label: {
-                        SidebarRow(title: agent.display.isEmpty ? agent.handle : agent.display, bold: opening == agent.handle, badge: "Agent") {
-                            if opening == agent.handle { ProgressView().controlSize(.small) } else { Avatar(name: agent.handle, size: 26) }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(opening != nil)
-                }
-                NavigationLink(value: Route.chat) {
-                    SidebarRow(title: "Lumo", badge: "App") { LumoMark(size: 26) }
-                }
-                .buttonStyle(.plain)
-            }
-        }
         AddRow(title: "Add teammates") { addingAgent = true }.padding(.top, 6)
     }
 
@@ -219,17 +205,6 @@ struct SlackHome: View {
     // MARK: Actions
 
     private func open(_ c: Channel) { path.append(Route.channel(c)) }
-
-    private func openDM(_ handle: String) async {
-        opening = handle
-        defer { opening = nil }
-        do {
-            open(try await model.dm(with: handle))
-            error = nil
-        } catch {
-            self.error = "Couldn't open @\(handle): \(error.localizedDescription)"
-        }
-    }
 
     /// Channels are cheap and poll often; the tile counts (git status, PRs) cost more and refresh every minute.
     private func reload(force: Bool = false) async {

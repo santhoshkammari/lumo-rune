@@ -2,240 +2,273 @@ import SwiftUI
 
 /// What a session's status looks like everywhere in the app.
 enum SessionKind: String, CaseIterable {
-    case needsInput = "needs input", working, unread, idle
+    case all, needsInput = "needs input", working, unread
 
     var label: String {
         switch self {
+        case .all: "All"
         case .needsInput: "Needs you"
         case .working: "Working"
         case .unread: "Unread"
-        case .idle: "All"
         }
     }
 
-    var symbol: String {
+    var symbol: String? {
         switch self {
-        case .needsInput: "hand.raised.fill"
-        case .working: "bolt.fill"
-        case .unread: "envelope.badge.fill"
-        case .idle: "tray.full.fill"
+        case .all: nil
+        case .needsInput: "hand.raised"
+        case .working: "bolt"
+        case .unread: "envelope.badge"
         }
     }
 
     var color: Color {
         switch self {
-        case .needsInput: Theme.purple
-        case .working: Theme.green
-        case .unread: Theme.yellow
-        case .idle: Theme.slate
+        case .needsInput: .orange
+        case .working: Slack.presence
+        case .unread: Slack.link
+        case .all: Slack.muted
         }
     }
 }
 
-/// OpenCode sessions on the laptop: Reminders-style smart tiles on top, then the sessions.
+/// OpenCode sessions, Slack-style like the DMs tab: chips to filter, one row per session with the
+/// repo, status and time, swipe to stop, tap to talk to it.
 struct AgentsView: View {
     @Environment(AppModel.self) private var model
     @State private var sessions: [Session] = []
+    @State private var loaded = false
     @State private var error: String?
-    @State private var filter: SessionKind = .idle
+    @State private var filter = SessionKind.all
     @State private var query = ""
     @State private var opened: Session?
     @State private var starting = false
 
+    private func count(_ k: SessionKind) -> Int { k == .all ? sessions.count : sessions.count { $0.status == k.rawValue } }
+
+    /// Sessions that need you come first, then the newest.
     private var shown: [Session] {
         sessions
-            .filter { filter == .idle || $0.status == filter.rawValue }
-            .filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.directory.localizedCaseInsensitiveContains(query) }
-            .sorted { $0.updated > $1.updated }
+            .filter { filter == .all || $0.status == filter.rawValue }
+            .filter { Slackish.matches(query, $0.title, $0.directory, $0.agent, $0.model) }
+            .sorted { ($0.status == "needs input" ? 1 : 0, $0.updated) > ($1.status == "needs input" ? 1 : 0, $1.updated) }
     }
 
     var body: some View {
-        Group {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-                        ForEach([[SessionKind.needsInput, .working], [.unread, .idle]], id: \.self) { pair in
-                            GridRow {
-                                ForEach(pair, id: \.self) { kind in
-                                    SmartTile(kind: kind, count: kind == .idle ? sessions.count : sessions.count { $0.status == kind.rawValue },
-                                              selected: filter == kind) {
-                                        withAnimation(.snappy) { filter = kind }
-                                    }
-                                }
-                            }
+        let list = shown
+        List {
+            chips.listRowInsets(EdgeInsets()).listRowBackground(Slack.background).listRowSeparator(.hidden)
+            if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
+            ForEach(list) { s in
+                NavigationLink(value: s) { SessionRow(session: s) }
+                    .listRowBackground(Slack.background)
+                    .listRowSeparatorTint(Slack.line)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .swipeActions(edge: .trailing) {
+                        if s.status == "working" {
+                            Button("Stop", systemImage: "stop.fill", role: .destructive) { Task { await stop(s) } }
                         }
                     }
-                    if let error { ErrorPill(text: error) }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(filter == .idle ? "Recent" : filter.label)
-                            .font(.title3.weight(.bold))
-                            .padding(.leading, 4)
-                        VStack(spacing: 0) {
-                            if shown.isEmpty {
-                                Text(filter == .needsInput ? "Nothing is waiting on you." : "No sessions.")
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity).padding(.vertical, 28)
-                            }
-                            ForEach(Array(shown.enumerated()), id: \.element.id) { i, s in
-                                NavigationLink(value: s) {
-                                    HStack {
-                                        SessionRow(session: s)
-                                        Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                    }
-                                    .padding(.horizontal, 14).padding(.vertical, 10)
-                                    .contentShape(.rect)
-                                }
-                                .buttonStyle(.plain)
-                                if i < shown.count - 1 { Divider().padding(.leading, 66) }
-                            }
-                        }
-                        .background(Theme.card, in: .rect(cornerRadius: 22, style: .continuous))
+                    .contextMenu {
+                        Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = s.title }
+                        if s.status == "working" { Button("Stop", systemImage: "stop.fill", role: .destructive) { Task { await stop(s) } } }
                     }
-                }
-                .padding(.horizontal)
-                .padding(.bottom, 20)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("Agents")
-            .searchable(text: $query, prompt: "Sessions")
-            .navigationDestination(for: Session.self) { SessionView(session: $0) }
-            .navigationDestination(item: $opened) { SessionView(session: $0) }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("New session", systemImage: "square.and.pencil") { starting = true }
-                }
+            if loaded && list.isEmpty {
+                ContentUnavailableView(filter == .needsInput ? "Nothing needs you" : "No sessions",
+                                       systemImage: "bolt.horizontal.circle",
+                                       description: Text(filter == .all ? "Tap + to start an agent on a repo." : "Try another filter."))
+                    .listRowBackground(Slack.background).listRowSeparator(.hidden)
+            } else if !loaded {
+                ProgressView().frame(maxWidth: .infinity).padding(30).listRowBackground(Slack.background).listRowSeparator(.hidden)
             }
-            .sheet(isPresented: $starting) {
-                NewSessionView { session in
-                    Task { await load() }
-                    opened = session
-                }
-            }
-            .refreshable { await load() }
-            .task {
-                while !Task.isCancelled {
-                    await load()
-                    try? await Task.sleep(for: .seconds(5))
-                }
+            Color.clear.frame(height: 70).listRowBackground(Slack.background).listRowSeparator(.hidden)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .slackCanvas()
+        .animation(.snappy, value: list.map(\.id))
+        .searchable(text: $query, prompt: "Search sessions")
+        .navigationTitle("Sessions")
+        .navigationSubtitle(count(.working) > 0 ? "\(count(.working)) working" : "")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: Session.self) { SessionView(session: $0) }
+        .navigationDestination(item: $opened) { SessionView(session: $0) }
+        .overlay(alignment: .bottomTrailing) { FloatingPlus { starting = true } }
+        .sheet(isPresented: $starting) {
+            NewSessionView { session in
+                Task { await load() }
+                opened = session
             }
         }
+        .refreshable { await load() }
+        .task {
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private var chips: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(SessionKind.allCases, id: \.self) { k in
+                    let n = count(k)
+                    SlackChip(title: k != .all && n > 0 ? "\(k.label) \(n)" : k.label, symbol: k.symbol, on: filter == k) {
+                        withAnimation(.snappy) { filter = k }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .scrollIndicators(.hidden)
+        .padding(.vertical, 10)
     }
 
     private func load() async {
         guard model.connected else { return }
         do {
-            sessions = try await model.lumo.get("/api/sessions")
-            error = nil
+            let fresh: [Session] = try await model.lumo.get("/api/sessions")
+            if fresh != sessions { sessions = fresh }
+            loaded = true
+            if error != nil { error = nil }
         } catch {
             self.error = error.localizedDescription
         }
     }
-}
 
-struct SmartTile: View {
-    let kind: SessionKind
-    let count: Int
-    let selected: Bool
-    let tap: () -> Void
-
-    var body: some View {
-        Button(action: tap) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
-                    Image(systemName: kind.symbol).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(kind.color.gradient, in: .circle)
-                    Spacer()
-                    Text("\(count)").font(.system(.title, design: .rounded).weight(.bold)).contentTransition(.numericText())
-                }
-                Text(kind.label).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .contentShape(.rect(cornerRadius: 16))
-            .background(Theme.card, in: .rect(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(selected ? kind.color : .clear, lineWidth: 2)
-            }
-        }
-        .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: selected)
+    private func stop(_ s: Session) async {
+        do { try await model.lumo.run("/api/sessions/\(s.id)/stop") } catch { self.error = error.localizedDescription }
+        await load()
     }
 }
 
+/// A session like a DM row: repo avatar with a status dot, bold title when it needs you, time, then
+/// "repo · agent · model" and what it is doing.
 struct SessionRow: View {
-    @Environment(\.accent) private var accent
     let session: Session
 
     var body: some View {
         let repo = (session.directory as NSString).lastPathComponent
-        let kind = SessionKind(rawValue: session.status) ?? .idle
-        HStack(spacing: 12) {
-            Avatar(name: repo, size: 40, circle: true)
+        let kind = SessionKind(rawValue: session.status)
+        HStack(alignment: .top, spacing: 12) {
+            Avatar(name: repo, size: 44)
                 .overlay(alignment: .bottomTrailing) {
-                    if kind != .idle {
-                        Circle().fill(kind.color)
-                            .frame(width: 13, height: 13)
-                            .overlay(Circle().stroke(Theme.card, lineWidth: 2.5))
-                            .symbolEffect(.pulse, isActive: kind == .working)
+                    if let kind {
+                        Circle().fill(kind.color).frame(width: 14, height: 14)
+                            .overlay(Circle().stroke(Slack.background, lineWidth: 2.5))
+                            .offset(x: 3, y: 3)
                     }
                 }
             VStack(alignment: .leading, spacing: 3) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(session.title.isEmpty ? "New session" : session.title)
-                        .font(.body.weight(kind == .unread || kind == .needsInput ? .bold : .regular))
-                        .lineLimit(1)
-                    Spacer()
-                    Text(ago(session.updated)).font(.caption).foregroundStyle(.secondary)
+                        .font(.body.weight(kind == nil ? .semibold : .heavy)).foregroundStyle(Slack.strong).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(Slackish.shortStamp(session.updated)).font(.subheadline).foregroundStyle(Slack.muted)
                 }
-                HStack(spacing: 4) {
-                    Text(repo)
-                    if !session.model.isEmpty { Text("·"); Text(session.model) }
-                    if kind == .needsInput { Spacer(); Chip(text: "Needs you", color: accent) }
+                Text([repo, session.agent, session.model].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
+                if let kind {
+                    HStack(spacing: 5) {
+                        if let symbol = kind.symbol {
+                            Image(systemName: symbol).symbolEffect(.pulse, isActive: kind == .working)
+                        }
+                        Text(kind == .needsInput ? "Waiting for your answer" : kind == .working ? "Working…" : "New reply")
+                    }
+                    .font(.footnote.weight(.semibold)).foregroundStyle(kind.color)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
             }
         }
-        .padding(.vertical, 2)
+        .contentShape(.rect)
     }
 }
 
+/// A session as a Slack conversation: the agent's replies and tool steps as messages, your prompts
+/// as yours, "build is working" while it runs, and the same composer as channels.
 struct SessionView: View {
     @Environment(AppModel.self) private var model
     let session: Session
+    @State private var messages: [BoardMessage] = []
+    @State private var loaded = false
     @State private var working = false
+    @State private var error: String?
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    private var agent: String { session.agent.isEmpty ? "build" : session.agent }
+    private var repo: String { (session.directory as NSString).lastPathComponent }
 
     var body: some View {
-        let lumo = model.lumo
-        let agent = session.agent.isEmpty ? "build" : session.agent
-        ConversationView(
-            placeholder: "Message \(agent)",
-            style: .bubbles,
-            load: {
-                let t: Transcript = try await lumo.get("/api/sessions/\(session.id)/messages")
-                working = t.working
-                return t.messages.map { m in
-                    ChatLine(id: m.id, author: m.role == "user" ? Theme.human : m.role == "shell" ? "shell" : agent,
-                             body: m.text, at: 0, tools: m.tools)
-                }
-            },
-            send: { text in try await lumo.run("/api/sessions/\(session.id)/prompt", ["text": text]) },
-            busy: working
-        )
-        .navigationTitle(session.title.isEmpty ? "Session" : session.title)
-        .navigationSubtitle("\((session.directory as NSString).lastPathComponent) · \(agent)")
+        SlackThread(messages: messages, loaded: loaded, waiting: working ? agent : nil, placeholder: "Message \(agent)",
+                    error: error, draft: $draft, focused: $focused) { text in
+            Task { await send(text) }
+        } header: {
+            VStack(alignment: .leading, spacing: 10) {
+                Avatar(name: repo, size: 64)
+                Text(session.title.isEmpty ? "New session" : session.title).font(.title2.weight(.heavy)).foregroundStyle(Slack.strong)
+                Text("An OpenCode session in \(repo)\(session.model.isEmpty ? "" : " on \(session.model)"). Messages here go straight to the agent.")
+                    .font(.body).foregroundStyle(Slack.muted)
+            }
+            .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
+        }
+        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                NavCapsule(title: session.title.isEmpty ? "Session" : session.title,
+                           subtitle: working ? "Working…" : "\(repo) · \(agent)", tap: {}) { Avatar(name: repo, size: 26) }
+            }
             if working {
-                Button("Stop", systemImage: "stop.fill") {
-                    Task { try? await lumo.run("/api/sessions/\(session.id)/stop") }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Stop", systemImage: "stop.fill") { Task { await stop() } }.tint(.red)
                 }
-                .tint(.red)
             }
         }
+        .task {
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(for: .seconds(working ? 2 : 6))
+            }
+        }
+    }
+
+    /// Transcript lines have no times, so each shows the session's last update.
+    private func load() async {
+        do {
+            let t: Transcript = try await model.lumo.get("/api/sessions/\(session.id)/messages")
+            let at = session.updated
+            let fresh = t.messages.enumerated().map { i, m in
+                let steps = m.tools.map { "› `\($0.name)` \($0.title)" }
+                let body = ([m.text.trimmingCharacters(in: .whitespacesAndNewlines)].filter { !$0.isEmpty } + steps).joined(separator: "\n")
+                return BoardMessage(id: i + 1, author: m.role == "user" ? model.meHandle : m.role == "shell" ? "shell" : agent,
+                                    body: body.isEmpty ? "…" : body, at: at, replies: 0)
+            }
+            if fresh != messages { messages = fresh }
+            if working != t.working { working = t.working }
+            loaded = true
+            if error != nil { error = nil }
+        } catch {
+            self.error = error.localizedDescription
+            loaded = true
+        }
+    }
+
+    private func send(_ text: String) async {
+        messages.append(BoardMessage(id: -(messages.count + 1), author: model.meHandle, body: text, at: Date().timeIntervalSince1970, replies: 0))
+        working = true
+        do {
+            try await model.lumo.run("/api/sessions/\(session.id)/prompt", ["text": text])
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await load()
+    }
+
+    private func stop() async {
+        try? await model.lumo.run("/api/sessions/\(session.id)/stop")
+        await load()
     }
 }
 
@@ -245,6 +278,7 @@ private struct NewSession: Decodable, Sendable {
     let directory: String
 }
 
+/// Start an agent on a repo, optionally with its first message.
 struct NewSessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss

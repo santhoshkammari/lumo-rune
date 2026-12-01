@@ -1,135 +1,184 @@
 import SwiftUI
 
-/// Dash: capture a task or an idea from the bar at your thumb, filter with chips, swipe to finish.
+/// Dash, Slack-style: one simple list like the desktop, chips to filter, swipe right for done,
+/// swipe left to move or edit, tap for the full task. Done tasks go to the archive and can come back.
 struct DashView: View {
-    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
     @State private var tasks: [DashTask] = []
     @State private var loaded = false
     @State private var error: String?
     @State private var archive = false
-    @State private var when: String?
-    @State private var group: String?
-    @State private var tag: String?
+    @State private var filter = "all"
     @State private var query = ""
-    @State private var finishing: Set<Int> = []
+    @State private var open: DashTask?
+    @State private var undo: DashTask?
+    @State private var capturing = false
 
     static let kinds = [("today", "Today", "sun.max"), ("quick", "Quick", "bolt"), ("anytime", "Anytime", "tray")]
 
-    private var tags: [String] {
-        let all = tasks.flatMap { $0.tagList }
-        return Array(Set(all)).sorted { a, b in (a == "idea" ? 0 : 1, a) < (b == "idea" ? 0 : 1, b) }
+    /// Chips: everything, when, group, ideas, then the tags in use.
+    private var chips: [(String, String, String?)] {
+        var list: [(String, String, String?)] = [("all", "All", nil)]
+        list += Self.kinds.map { ($0.0, $0.1, $0.2) }
+        list += [("office", "Office", "briefcase"), ("personal", "Personal", "person")]
+        let tags = Set(tasks.flatMap(\.tagList))
+        if tags.contains("idea") { list.append(("#idea", "Ideas", "lightbulb")) }
+        list += tags.subtracting(["idea"]).sorted().map { ("#\($0)", "#\($0)", nil) }
+        return list
+    }
+
+    private func matches(_ t: DashTask, _ chip: String) -> Bool {
+        switch chip {
+        case "all": true
+        case "today", "quick", "anytime": t.kind == chip
+        case "office", "personal": t.group == chip
+        default: t.tagList.contains(String(chip.dropFirst()))
+        }
     }
 
     private var shown: [DashTask] {
-        tasks.filter { t in
-            (when == nil || t.kind == when) && (group == nil || t.group == group) && (tag == nil || t.tagList.contains(tag!))
-                && (query.isEmpty || "\(t.title) \(t.body) \(t.tags)".localizedCaseInsensitiveContains(query))
-        }
+        tasks.filter { matches($0, filter) && Slackish.matches(query, $0.title, $0.body, $0.tags) }
     }
 
     var body: some View {
+        let list = shown
         List {
             Section {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(Self.kinds, id: \.0) { kind, title, symbol in
-                            FilterPill(title: title, symbol: symbol, count: tasks.count { $0.kind == kind }, on: when == kind) { when = when == kind ? nil : kind }
-                        }
-                        Divider().frame(height: 20)
-                        FilterPill(title: "Office", symbol: "briefcase", count: nil, on: group == "office") { group = group == "office" ? nil : "office" }
-                        FilterPill(title: "Personal", symbol: "person", count: nil, on: group == "personal") { group = group == "personal" ? nil : "personal" }
-                        ForEach(tags, id: \.self) { t in
-                            FilterPill(title: t == "idea" ? "Ideas" : "#\(t)", symbol: t == "idea" ? "lightbulb" : nil, count: nil, on: tag == t) { tag = tag == t ? nil : t }
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 2)
-                }
-                .scrollIndicators(.hidden)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
+                chipRow.listRowInsets(EdgeInsets()).listRowBackground(Slack.background).listRowSeparator(.hidden)
+                if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
             }
-            if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
-            ForEach(Self.kinds, id: \.0) { kind, title, _ in
-                let list = shown.filter { $0.kind == kind }
-                if !list.isEmpty {
-                    Section {
-                        ForEach(list) { row($0) }
-                    } header: {
-                        HStack {
-                            Text(title).font(.headline).foregroundStyle(.primary)
-                            Text("\(list.count)").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .textCase(nil)
+            if filter == "all" && !archive {
+                ForEach(Self.kinds, id: \.0) { kind, title, symbol in
+                    let part = list.filter { $0.kind == kind }
+                    if !part.isEmpty {
+                        Section { ForEach(part) { row($0) } } header: { header(title, symbol, part.count) }
                     }
                 }
+            } else {
+                Section { ForEach(list) { row($0) } }
             }
-            if loaded && shown.isEmpty {
-                ContentUnavailableView(archive ? "Archive is empty" : tasks.isEmpty ? "All clear" : "Nothing matches",
+            if loaded && list.isEmpty {
+                ContentUnavailableView(archive ? "Nothing done yet" : tasks.isEmpty ? "All clear" : "Nothing matches",
                                        systemImage: archive ? "archivebox" : "checkmark.circle",
-                                       description: Text(archive ? "" : "Type below to capture a task or an idea."))
-                    .listRowBackground(Color.clear)
+                                       description: Text(archive ? "Tasks you finish land here." : "Tap + to add a task or an idea."))
+                    .listRowBackground(Slack.background).listRowSeparator(.hidden)
+            } else if !loaded {
+                ProgressView().frame(maxWidth: .infinity).padding(30).listRowBackground(Slack.background).listRowSeparator(.hidden)
             }
+            Color.clear.frame(height: 70).listRowBackground(Slack.background).listRowSeparator(.hidden)
         }
-        .animation(.snappy, value: shown.map(\.id))
-        .scrollDismissesKeyboard(.immediately)
-        .simultaneousGesture(TapGesture().onEnded { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) })
-        .navigationTitle(archive ? "Archive" : "Dash")
-        .navigationSubtitle(archive ? "" : "\(tasks.count) open")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search tasks")
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .slackCanvas()
+        .animation(.snappy, value: list.map(\.id))
+        .searchable(text: $query, prompt: archive ? "Search done tasks" : "Search tasks")
+        .navigationTitle(archive ? "Done" : "Dash")
+        .navigationSubtitle(loaded ? Slackish.plural(tasks.count, archive ? "done task" : "open task") : "")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !archive {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu("New", systemImage: "plus") {
-                        Button("New task", systemImage: "checklist") { model.captureIdea = false; model.capturing = true }
-                        Button("New idea", systemImage: "lightbulb") { model.captureIdea = true; model.capturing = true }
-                    }
-                }
-            }
             ToolbarItem(placement: .topBarTrailing) {
-                Button(archive ? "Open tasks" : "Archive", systemImage: archive ? "checklist" : "archivebox") {
+                Button(archive ? "Open tasks" : "Done tasks", systemImage: archive ? "checklist" : "archivebox") {
                     archive.toggle()
+                    filter = "all"
+                    loaded = false
                     Task { await load() }
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            if model.capturing && !archive { QuickCapture { title, group, kind, idea in await add(title, group, kind, idea) } }
+        .overlay(alignment: .bottomTrailing) {
+            if !archive && !capturing { FloatingPlus { capturing = true } }
         }
-        .toolbar(model.capturing ? .hidden : .visible, for: .tabBar)
-        .animation(.snappy, value: model.capturing)
+        .overlay(alignment: .bottom) { if let undo { undoToast(undo) } }
+        .safeAreaInset(edge: .bottom) {
+            if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } }
+        }
+        .toolbar(capturing ? .hidden : .visible, for: .tabBar)
+        .animation(.snappy, value: capturing)
+        .sheet(item: $open) { t in
+            TaskDetail(task: t, archived: archive, saved: { await load() }, finish: { await finish(t) })
+        }
         .refreshable { await load() }
         .task { await load() }
     }
 
-    private func row(_ task: DashTask) -> some View {
-        let done = finishing.contains(task.id)
-        return HStack(alignment: .top, spacing: 12) {
-            Button { Task { await finish(task) } } label: {
-                Image(systemName: done != archive ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(done != archive ? accent : Color.secondary.opacity(0.5))
-                    .contentTransition(.symbolEffect(.replace))
+    private var chipRow: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(chips, id: \.0) { key, title, symbol in
+                    let n = key == "all" ? 0 : tasks.count { matches($0, key) }
+                    SlackChip(title: n > 0 ? "\(title) \(n)" : title, symbol: symbol, on: filter == key) {
+                        withAnimation(.snappy) { filter = key }
+                    }
+                }
             }
+            .padding(.horizontal, 16)
+        }
+        .scrollIndicators(.hidden)
+        .padding(.vertical, 10)
+    }
+
+    private func header(_ title: String, _ symbol: String, _ count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.subheadline.weight(.semibold))
+            Text(title).font(.headline.weight(.bold))
+            Text("\(count)").font(.subheadline).foregroundStyle(Slack.muted)
+        }
+        .foregroundStyle(Slack.strong)
+        .textCase(nil)
+    }
+
+    private func row(_ t: DashTask) -> some View {
+        Button { open = t } label: { DashRow(task: t, done: archive) { Task { await finish(t) } } }
             .buttonStyle(.plain)
-            .sensoryFeedback(.success, trigger: done)
-            TaskRow(task: task)
+            .listRowBackground(Slack.background)
+            .listRowSeparatorTint(Slack.line)
+            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button(archive ? "Undo" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(t) } }
+                    .tint(archive ? .gray : Color(white: 0.3))
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if !archive {
+                    Button("Edit", systemImage: "pencil") { open = t }.tint(.gray)
+                    if t.kind != "today" {
+                        Button("Today", systemImage: "sun.max") { Task { await move(t, kind: "today") } }.tint(.orange)
+                    } else {
+                        Button("Later", systemImage: "tray") { Task { await move(t, kind: "anytime") } }.tint(.indigo)
+                    }
+                }
+            }
+            .contextMenu {
+                Button(archive ? "Undo done" : "Mark done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(t) } }
+                Button("Open", systemImage: "doc.text") { open = t }
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = t.title }
+            }
+    }
+
+    private func undoToast(_ t: DashTask) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Slack.strong)
+            Text(t.title).lineLimit(1).foregroundStyle(Slack.strong)
+            Spacer(minLength: 8)
+            Button("Undo") { Task { await restore(t) } }.font(.body.weight(.bold)).foregroundStyle(Slack.link)
         }
-        .opacity(done ? 0.4 : 1)
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button(archive ? "Restore" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(task) } }
-                .tint(accent)
-        }
-        .contextMenu {
-            Button(archive ? "Restore" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(task) } }
-            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = task.title }
+        .font(.subheadline)
+        .padding(.horizontal, 16).frame(height: 48)
+        .glassEffect(.regular, in: .capsule)
+        .padding(.horizontal, 16).padding(.bottom, 12)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .task(id: t.id) {
+            try? await Task.sleep(for: .seconds(4))
+            withAnimation(.snappy) { if undo?.id == t.id { undo = nil } }
         }
     }
+
+    // MARK: Actions
 
     private func load() async {
         guard model.connected else { return }
         do {
-            tasks = try await model.lumo.get("/api/tasks", ["archive": archive ? "1" : "0"])
+            let fresh: [DashTask] = try await model.lumo.get("/api/tasks", ["archive": archive ? "1" : "0"])
+            if fresh.map(\.id) != tasks.map(\.id) || fresh.map(\.updated) != tasks.map(\.updated) { tasks = fresh }
             loaded = true
             error = nil
         } catch {
@@ -137,16 +186,36 @@ struct DashView: View {
         }
     }
 
-    private func finish(_ task: DashTask) async {
-        withAnimation(.snappy) { _ = finishing.insert(task.id) }
+    /// Done in the open list, back to open in the archive. Done offers an Undo for a few seconds.
+    private func finish(_ t: DashTask) async {
+        withAnimation(.snappy) { tasks.removeAll { $0.id == t.id } }
         do {
-            try await model.lumo.run("/api/tasks/\(task.id)/\(archive ? "restore" : "archive")")
-            try? await Task.sleep(for: .milliseconds(300))
-            withAnimation(.snappy) { tasks.removeAll { $0.id == task.id } }
+            try await model.lumo.run("/api/tasks/\(t.id)/\(archive ? "restore" : "archive")")
+            if !archive { withAnimation(.snappy) { undo = t } }
+        } catch {
+            self.error = error.localizedDescription
+            await load()
+        }
+    }
+
+    private func restore(_ t: DashTask) async {
+        withAnimation(.snappy) { undo = nil }
+        do {
+            try await model.lumo.run("/api/tasks/\(t.id)/restore")
         } catch {
             self.error = error.localizedDescription
         }
-        finishing.remove(task.id)
+        await load()
+    }
+
+    private func move(_ t: DashTask, kind: String) async {
+        do {
+            let _: Output = try await model.lumo.post("/api/tasks/\(t.id)",
+                                                      ["title": t.title, "body": t.body, "group": t.group, "kind": kind, "tags": t.tags])
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await load()
     }
 
     private func add(_ title: String, _ group: String, _ kind: String, _ idea: Bool) async {
@@ -159,68 +228,167 @@ struct DashView: View {
     }
 }
 
-/// A filter capsule: lavender when on, quiet grey when off.
-struct FilterPill: View {
-    @Environment(\.accent) private var accent
-    let title: String
-    let symbol: String?
-    let count: Int?
-    let on: Bool
-    let tap: () -> Void
+/// One task: a check circle, the bold title, a line of the description, then group, when and tags.
+struct DashRow: View {
+    let task: DashTask
+    let done: Bool
+    let check: () -> Void
 
     var body: some View {
-        Button(action: tap) {
-            HStack(spacing: 5) {
-                if let symbol { Image(systemName: symbol).font(.caption.weight(.semibold)) }
-                Text(title).font(.subheadline.weight(.medium))
-                if let count, count > 0 { Text("\(count)").font(.caption.weight(.semibold)).opacity(0.7) }
+        HStack(alignment: .top, spacing: 12) {
+            Button(action: check) {
+                Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22)).foregroundStyle(done ? Slack.strong : Slack.muted)
+                    .frame(width: 28, height: 28).contentShape(.rect)
             }
-            .foregroundStyle(on ? Color.primary : Color.secondary)
-            .padding(.horizontal, 13).padding(.vertical, 7)
-            .background(Color(uiColor: on ? .systemGray3 : .tertiarySystemFill), in: .capsule)
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(on ? 0.25 : 0.06)))
+            .buttonStyle(.plain)
+            .accessibilityLabel(done ? "Undo done" : "Mark done")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(task.title).font(.body.weight(.semibold)).foregroundStyle(done ? Slack.muted : Slack.strong)
+                    .strikethrough(done, color: Slack.muted).lineLimit(2)
+                if !task.body.isEmpty {
+                    Text(task.body).font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    Label(task.group.capitalized, systemImage: task.group == "office" ? "briefcase" : "person")
+                    Label(task.kind.capitalized, systemImage: DashView.kinds.first { $0.0 == task.kind }?.2 ?? "tray")
+                    ForEach(task.tagList.prefix(3), id: \.self) { t in
+                        Text(t == "idea" ? "💡 idea" : "#\(t)").foregroundStyle(t == "idea" ? Slack.lavender : Slack.link)
+                    }
+                }
+                .font(.caption).foregroundStyle(Slack.muted).lineLimit(1)
+            }
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: on)
+        .contentShape(.rect)
+    }
+}
+
+/// The full task: edit title, description, group, when and tags; mark it done or bring it back.
+struct TaskDetail: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let task: DashTask
+    let archived: Bool
+    let saved: @MainActor () async -> Void
+    let finish: @MainActor () async -> Void
+    @State private var title = ""
+    @State private var detail = ""
+    @State private var group = "personal"
+    @State private var kind = "anytime"
+    @State private var tags = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    private var changed: Bool {
+        title != task.title || detail != task.body || group != task.group || kind != task.kind || tags != task.tagList.joined(separator: ", ")
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    TextField("Task", text: $title, axis: .vertical)
+                        .font(.title2.weight(.heavy)).foregroundStyle(Slack.strong).lineLimit(1...4)
+                    HStack(spacing: 8) {
+                        Menu {
+                            Picker("Group", selection: $group) {
+                                Label("Personal", systemImage: "person").tag("personal")
+                                Label("Office", systemImage: "briefcase").tag("office")
+                            }
+                        } label: { pill(group.capitalized, group == "office" ? "briefcase" : "person") }
+                        Menu {
+                            Picker("When", selection: $kind) {
+                                ForEach(DashView.kinds, id: \.0) { Label($0.1, systemImage: $0.2).tag($0.0) }
+                            }
+                        } label: { pill(kind.capitalized, DashView.kinds.first { $0.0 == kind }?.2 ?? "tray") }
+                        Spacer()
+                        Text("#\(task.id)").font(.subheadline).foregroundStyle(Slack.muted)
+                    }
+                    field("Description") {
+                        TextField("Add details, links, notes…", text: $detail, axis: .vertical)
+                            .lineLimit(4...20).foregroundStyle(Slack.text)
+                    }
+                    field("Tags") {
+                        TextField("idea, rbi, home", text: $tags).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .foregroundStyle(Slack.text)
+                    }
+                    if !task.updated.isEmpty {
+                        Label("Updated \(task.updated)", systemImage: "clock").font(.footnote).foregroundStyle(Slack.muted)
+                    }
+                    if let error { ErrorPill(text: error) }
+                    Button { Task { await done() } } label: {
+                        Label(archived ? "Move back to open" : "Mark as done", systemImage: archived ? "arrow.uturn.backward" : "checkmark")
+                            .font(.body.weight(.bold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(Slack.green, in: .rect(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    Button { UIPasteboard.general.string = detail.isEmpty ? title : "\(title)\n\n\(detail)" } label: {
+                        Label("Copy", systemImage: "doc.on.doc").frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Slack.link)
+                }
+                .padding(20)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .slackCanvas()
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", systemImage: "checkmark") { Task { await save() } }
+                        .disabled(!changed || busy || title.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .onAppear {
+                title = task.title; detail = task.body; group = task.group; kind = task.kind
+                tags = task.tagList.joined(separator: ", ")
+            }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func pill(_ text: String, _ symbol: String) -> some View {
+        Label(text, systemImage: symbol)
+            .font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
+            .padding(.horizontal, 12).frame(height: 34)
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Slack.outline))
+    }
+
+    private func field<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.subheadline.weight(.bold)).foregroundStyle(Slack.muted)
+            content().slackCard(padding: 12)
+        }
+    }
+
+    private func save() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let clean = tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let _: Output = try await model.lumo.post("/api/tasks/\(task.id)", ["title": title.trimmingCharacters(in: .whitespaces),
+                                                                               "body": detail, "group": group, "kind": kind,
+                                                                               "tags": clean.joined(separator: ",")])
+            await saved()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func done() async {
+        if changed { await save() }
+        await finish()
+        dismiss()
     }
 }
 
 /// The capture bar at the bottom: type, pick office/personal and when, mark as an idea, return to add.
-/// The keyboard stays up so ideas can go in one after another.
-/// Sits in the tab bar's accessory slot, so it shares one line with the collapsed tab button.
-struct DashAccessory: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Button { open(idea: false) } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus").fontWeight(.semibold)
-                    Text("New task").foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.leading, 16)
-                .frame(maxHeight: .infinity)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            Button { open(idea: true) } label: {
-                Image(systemName: "lightbulb").fontWeight(.semibold).frame(width: 44, height: 36).contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, 6)
-        }
-    }
-
-    private func open(idea: Bool) {
-        model.captureIdea = idea
-        model.capturing = true
-    }
-}
-
+/// The keyboard stays up so tasks can go in one after another.
 struct QuickCapture: View {
-    @Environment(\.accent) private var accent
-    @Environment(AppModel.self) private var model
+    let close: () -> Void
     let add: @MainActor (String, String, String, Bool) async -> Void
     @AppStorage("dashGroup") private var group = "personal"
     @AppStorage("dashKind") private var kind = "anytime"
@@ -231,26 +399,23 @@ struct QuickCapture: View {
     var body: some View {
         let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(spacing: 8) {
-            if focused {
-                HStack(spacing: 8) {
-                    Menu {
-                        Picker("Group", selection: $group) {
-                            Label("Personal", systemImage: "person").tag("personal")
-                            Label("Office", systemImage: "briefcase").tag("office")
-                        }
-                    } label: { option(group.capitalized, group == "office" ? "briefcase" : "person", true) }
-                    Menu {
-                        Picker("When", selection: $kind) {
-                            ForEach(DashView.kinds, id: \.0) { Label($0.1, systemImage: $0.2).tag($0.0) }
-                        }
-                    } label: { option(kind.capitalized, DashView.kinds.first { $0.0 == kind }?.2 ?? "tray", true) }
-                    Button { idea.toggle() } label: { option("Idea", idea ? "lightbulb.fill" : "lightbulb", idea) }
-                        .buttonStyle(.plain)
-                    Spacer()
-                    Button { focused = false } label: { option("Close", "keyboard.chevron.compact.down", false) }
-                        .buttonStyle(.plain)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("Group", selection: $group) {
+                        Label("Personal", systemImage: "person").tag("personal")
+                        Label("Office", systemImage: "briefcase").tag("office")
+                    }
+                } label: { option(group.capitalized, group == "office" ? "briefcase" : "person", true) }
+                Menu {
+                    Picker("When", selection: $kind) {
+                        ForEach(DashView.kinds, id: \.0) { Label($0.1, systemImage: $0.2).tag($0.0) }
+                    }
+                } label: { option(kind.capitalized, DashView.kinds.first { $0.0 == kind }?.2 ?? "tray", true) }
+                Button { idea.toggle() } label: { option("Idea", idea ? "lightbulb.fill" : "lightbulb", idea) }
+                    .buttonStyle(.plain)
+                Spacer()
+                Button { focused = false } label: { option("Close", "keyboard.chevron.compact.down", false) }
+                    .buttonStyle(.plain)
             }
             HStack(alignment: .bottom, spacing: 10) {
                 TextField(idea ? "Capture an idea" : "New task", text: $title, axis: .vertical)
@@ -261,28 +426,22 @@ struct QuickCapture: View {
                     .padding(.horizontal, 16).padding(.vertical, 12)
                     .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 23))
                 Button { submit(text) } label: {
-                    Image(systemName: "arrow.up").font(.body.weight(.bold)).frame(width: 30, height: 30)
+                    Image(systemName: "arrow.up").font(.body.weight(.bold)).foregroundStyle(Slack.onSend).frame(width: 40, height: 40)
+                        .background(text.isEmpty ? Slack.muted.opacity(0.4) : Slack.send, in: .circle)
                 }
-                .buttonStyle(.glass)
-                .foregroundStyle(.primary)
-                .buttonBorderShape(.circle)
+                .buttonStyle(.plain)
                 .disabled(text.isEmpty)
-                .opacity(text.isEmpty ? 0.45 : 1)
             }
         }
-        .animation(.snappy(duration: 0.2), value: focused)
         .padding(.horizontal).padding(.bottom, 8)
-        .onAppear {
-            idea = model.captureIdea
-            focused = true
-        }
-        .onChange(of: focused) { if !focused { model.capturing = false } }
+        .onAppear { focused = true }
+        .onChange(of: focused) { if !focused { close() } }
     }
 
     private func option(_ title: String, _ symbol: String, _ on: Bool) -> some View {
         Label(title, systemImage: symbol)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(on ? accent : .secondary)
+            .foregroundStyle(on ? Slack.strong : Slack.muted)
             .padding(.horizontal, 11).padding(.vertical, 6)
             .glassEffect(.regular, in: .capsule)
     }
@@ -296,28 +455,5 @@ struct QuickCapture: View {
         let (g, k, i) = (group, kind, idea)
         Task { await add(text, g, k, i) }
         focused = true
-    }
-}
-
-struct TaskRow: View {
-    @Environment(\.accent) private var accent
-    let task: DashTask
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(task.title).font(.body)
-            if !task.body.isEmpty {
-                Text(task.body).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            HStack(spacing: 6) {
-                Image(systemName: task.group == "office" ? "briefcase" : "person")
-                Text(task.group.capitalized)
-                ForEach(task.tagList, id: \.self) { t in
-                    if t == "idea" { Label("Idea", systemImage: "lightbulb").foregroundStyle(accent) } else { Text("#\(t)") }
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
     }
 }
