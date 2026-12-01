@@ -8,12 +8,22 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use opencode_kit::model::Attachment;
-use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
+use opencode_kit::prompt::{AgentInput, FileInput, Mention, PathAttachment, SkillInput};
 use rune::TextEdit;
 use serde_json::Value;
 
-/// Largest file accepted as an attachment (20 MiB).
+/// Largest file accepted as an attachment (20 MiB), matching opencode-rune.
 pub const MAX_BYTES: usize = 20 << 20;
+
+/// Human-readable size for attachment metadata and errors.
+pub fn size_label(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * KB;
+    let n = bytes as f64;
+    if n >= MB { format!("{:.1} MB", n / MB) }
+    else if n >= KB { format!("{:.1} KB", n / KB) }
+    else { format!("{bytes} B") }
+}
 
 /// One entry from /api/command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +71,8 @@ pub enum Suggest {
 #[derive(Default)]
 pub struct Chat {
     pub files: Vec<Attachment>,
+    /// Files the model cannot take inline, referenced by their path on the server.
+    pub paths: Vec<PathAttachment>,
     pub commands: Vec<Command>,
     pub choices: Vec<Choice>,
     pub history: Vec<String>,
@@ -256,32 +268,56 @@ impl Chat {
         self.choices.iter().filter(|c| n.is_empty() || c.label.to_lowercase().contains(&n)).collect()
     }
 
-    /// A stable key for a file, so the same file is not added twice.
+    /// A composer chip id, matching session-view so the remove button the composer
+    /// renders finds the file it was drawn for.
     pub fn identity(a: &Attachment) -> String {
-        format!("{}|{}|{}", a.name, a.mime, a.bytes.len())
+        match &a.media {
+            Some(hash) => format!("{:x}:{hash}", std::ptr::from_ref(a) as usize),
+            None => format!("{:x}:{}", a.bytes.as_ptr() as usize, a.bytes.len()),
+        }
     }
 
-    /// Adds a file unless it is a duplicate or exceeds MAX_BYTES.
+    /// Adds a file unless it is a byte-identical duplicate or exceeds MAX_BYTES.
+    /// Identity is the file bytes, not its name, MIME and length: two files with
+    /// the same name and length but different contents both land.
     pub fn add_file(&mut self, a: Attachment) -> bool {
         if a.bytes.len() > MAX_BYTES {
             return false;
         }
-        let key = Self::identity(&a);
-        if self.files.iter().any(|f| Self::identity(f) == key) {
+        if self.files.iter().any(|f| f.bytes == a.bytes && f.media == a.media) {
             return false;
         }
         self.files.push(a);
         true
     }
 
-    /// Drops the file with this identity, if present.
+    /// Adds a path reference unless that path is already queued.
+    pub fn add_path(&mut self, p: PathAttachment) -> bool {
+        if self.paths.iter().any(|x| x.path == p.path) {
+            return false;
+        }
+        self.paths.push(p);
+        true
+    }
+
+    /// Drops the file with this chip id, if present.
     pub fn remove_file(&mut self, identity: &str) {
         self.files.retain(|f| Self::identity(f) != identity);
+    }
+
+    /// Drops the path reference with this path, if present.
+    pub fn remove_path(&mut self, path: &str) {
+        self.paths.retain(|p| p.path != path);
     }
 
     /// Moves the files out, leaving the list empty.
     pub fn take_files(&mut self) -> Vec<Attachment> {
         std::mem::take(&mut self.files)
+    }
+
+    /// Moves the path references out, leaving the list empty.
+    pub fn take_paths(&mut self) -> Vec<PathAttachment> {
+        std::mem::take(&mut self.paths)
     }
 
     /// Records a sent prompt: at most 100, never empty nor a repeat of the newest entry.
@@ -436,20 +472,56 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_and_oversize_attachments() {
+    fn cap_boundary_and_byte_identity_dedupe() {
         let mut c = Chat::default();
-        let a = att("a.txt", "text/plain", 4);
-        assert!(c.add_file(a.clone()));
+        // Exactly the cap is accepted; one byte more is not, and nothing else lands.
+        assert!(c.add_file(att("cap.bin", "application/octet-stream", MAX_BYTES)));
+        assert!(!c.add_file(att("over.bin", "application/octet-stream", MAX_BYTES + 1)));
         assert_eq!(c.files.len(), 1);
-        assert!(!c.add_file(a.clone()));
-        assert!(!c.add_file(att("big.bin", "application/octet-stream", MAX_BYTES + 1)));
-        assert_eq!(c.files.len(), 1);
-        assert_eq!(Chat::identity(&a), "a.txt|text/plain|4");
-        assert_eq!(c.take_files().len(), 1);
-        assert!(c.files.is_empty());
+        c.files.clear();
+
+        // Dedupe is on bytes, not name|mime|len: identical bytes collapse, but two
+        // files with the same name and length and different bytes both survive.
+        let a = Attachment { name: "a.txt".into(), mime: "text/plain".into(), bytes: Arc::from(&b"hello"[..]), media: None };
+        let twin = Attachment { name: "elsewhere/a.txt".into(), mime: "text/plain".into(), bytes: Arc::from(&b"hello"[..]), media: None };
+        let other = Attachment { name: "a.txt".into(), mime: "text/plain".into(), bytes: Arc::from(&b"world"[..]), media: None };
+        assert_eq!(a.bytes.len(), other.bytes.len());
         assert!(c.add_file(a.clone()));
-        c.remove_file(&Chat::identity(&a));
-        assert!(c.files.is_empty());
+        assert!(!c.add_file(twin));
+        assert!(c.add_file(other));
+        assert_eq!(c.files.len(), 2);
+
+        // The chip id matches session-view identity, so the composer remove button
+        // lands on the file the person clicked.
+        let id = Chat::identity(&a);
+        assert_eq!(id, format!("{:x}:{}", a.bytes.as_ptr() as usize, a.bytes.len()));
+        c.remove_file(&id);
+        assert_eq!(c.files.len(), 1);
+    }
+
+    #[test]
+    fn path_attachments_dedupe_by_path() {
+        let mut c = Chat::default();
+        let p = |path: &str| opencode_kit::prompt::PathAttachment {
+            name: "f.txt".into(), mime: "text/plain".into(), path: path.into(),
+        };
+        assert!(c.add_path(p("/a/f.txt")));
+        assert!(!c.add_path(p("/a/f.txt")));
+        assert!(c.add_path(p("/b/f.txt")));
+        assert_eq!(c.paths.len(), 2);
+        assert_eq!(c.take_paths().len(), 2);
+        assert!(c.paths.is_empty());
+        assert!(c.add_path(p("/a/f.txt")));
+        c.remove_path("/a/f.txt");
+        assert!(c.paths.is_empty());
+    }
+
+    #[test]
+    fn size_label_reads_in_human_units() {
+        assert_eq!(size_label(0), "0 B");
+        assert_eq!(size_label(999), "999 B");
+        assert_eq!(size_label(1024), "1.0 KB");
+        assert_eq!(size_label(MAX_BYTES), "20.0 MB");
     }
 
     #[test]

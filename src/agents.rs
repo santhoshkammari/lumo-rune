@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use opencode_kit::client::{Prompt, Server, message_id};
 use opencode_kit::model::{
-    Attachment, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
+    Attachment, AttachmentInput, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
 };
-use opencode_kit::prompt::attachment_inputs;
+use opencode_kit::prompt::{PathAttachment, attachment_inputs, path_lines};
 use rune::{FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
 use session_view::composer::{ComposerHost, is_stop_shortcut, land};
-use session_view::composer::attachments::{head, mime_for, name_of, push_unique};
+use session_view::composer::attachments::{from_path, head, mime_for, name_of, native_mime_for, push_unique};
 use session_view::TimelineHost;
 
 use crate::State;
@@ -61,6 +61,8 @@ pub struct Catalog {
     pub models: Vec<(ModelRef, String)>,
     /// Reasoning efforts per "provider/model".
     pub efforts: std::collections::HashMap<String, Vec<String>>,
+    /// Native input modalities per "provider/model", from /api/model capabilities.
+    pub inputs: std::collections::HashMap<String, Vec<String>>,
 }
 
 pub fn load_catalog(server: Server) -> Catalog {
@@ -81,7 +83,11 @@ pub fn load_catalog(server: Server) -> Catalog {
         .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
             m["variants"].as_array().map(|a| a.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()))
         .collect();
-    Catalog { agents, models, efforts }
+    let inputs = model_list.iter()
+        .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
+            m["inputs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()))
+        .collect();
+    Catalog { agents, models, efforts, inputs }
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
@@ -183,7 +189,7 @@ pub struct Oc {
     choices_load: Latest<Vec<Choice>>,
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
     children_at: Instant,
-    attach_load: Latest<Result<Vec<Attachment>, String>>,
+    attach_load: Latest<Loaded>,
     dock_shown: Option<String>,
     pub session_files: Vec<String>,
     session_files_load: Latest<Result<Vec<String>, String>>,
@@ -255,27 +261,84 @@ fn wire_media(media: &mut session_view::images::MediaStore, ready: &mut bool, se
     *ready = true;
 }
 
-/// Reads a picked file into an inline attachment, with the same cap opencode-rune uses.
-fn read_attachment(path: &Path) -> Result<Attachment, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", name_of(path)))?;
-    if bytes.len() > chat::MAX_BYTES {
-        return Err(format!("{} is over 20 MB", name_of(path)));
-    }
-    let head = head(path).unwrap_or_default();
-    Ok(Attachment {
-        mime: mime_for(path, &head).into(),
-        name: name_of(path),
-        bytes: bytes.into(),
-        media: None,
-    })
+/// How one picked file lands in the composer.
+#[derive(Debug, PartialEq, Eq)]
+enum Classify {
+    /// Native media the model reads, inlined with this MIME.
+    Native(&'static str),
+    /// Text sniffed from the head, inlined.
+    Text(&'static str),
+    /// Anything else: head-sniffed MIME, sent by path on the server.
+    Path(&'static str),
 }
 
-fn load_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<Attachment>, String> {
-    let mut out = Vec::with_capacity(paths.len());
-    for path in paths {
-        push_unique(&mut out, read_attachment(&path)?);
+/// One file after validation and reading.
+enum Landed {
+    Inline(Attachment),
+    Path(PathAttachment),
+}
+
+/// A whole picked/pasted batch. Errors stay with the file that caused them so one
+/// bad path never drops the rest of the batch.
+#[derive(Default, Debug)]
+pub struct Loaded {
+    pub inline: Vec<Attachment>,
+    pub paths: Vec<PathAttachment>,
+    pub errors: Vec<String>,
+}
+
+/// Pure gate for one file from facts already gathered. Mirrors opencode-rune's
+/// `attach_path`: native media only when the model reads it and it fits, otherwise
+/// a head-sniffed MIME that lands inline for text and by path for binary.
+fn classify(path: &Path, size: usize, head: &[u8], input: AttachmentInput) -> Result<Classify, String> {
+    if size > chat::MAX_BYTES {
+        return Err(format!("{} is over 20 MB ({}, {} bytes)", name_of(path), chat::size_label(size), size));
     }
-    Ok(out)
+    if let Some(mime) = native_mime_for(path, input) {
+        return Ok(Classify::Native(mime));
+    }
+    let mime = mime_for(path, head);
+    if mime == "text/plain" { Ok(Classify::Text(mime)) } else { Ok(Classify::Path(mime)) }
+}
+
+/// Validates and reads one file on its own: a folder, an unreadable file or an
+/// over-cap file is rejected without losing its siblings.
+fn load_one(path: &Path, input: AttachmentInput) -> Result<Landed, String> {
+    let name = name_of(path);
+    let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is a folder"));
+    }
+    let size = meta.len() as usize;
+    // Native media goes inline by extension; everything else gets a 4 KB sniff.
+    let sniff = if native_mime_for(path, input).is_some() { Vec::new() } else { head(path)? };
+    match classify(path, size, &sniff, input)? {
+        Classify::Native(mime) => {
+            let a = from_path(path)?;
+            debug_assert_eq!(a.mime, mime);
+            Ok(Landed::Inline(a))
+        }
+        Classify::Text(mime) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(Landed::Inline(Attachment { mime: mime.into(), name, bytes: bytes.into(), media: None }))
+        }
+        Classify::Path(mime) => Ok(Landed::Path(PathAttachment {
+            name, mime: mime.into(), path: path.to_string_lossy().into_owned(),
+        })),
+    }
+}
+
+/// Reads a batch of picked/pasted files, collecting successes and errors per file.
+fn load_paths((paths, input): (Vec<std::path::PathBuf>, AttachmentInput)) -> Loaded {
+    let mut out = Loaded::default();
+    for path in paths {
+        match load_one(&path, input) {
+            Ok(Landed::Inline(a)) => { push_unique(&mut out.inline, a); }
+            Ok(Landed::Path(p)) => { if !out.paths.iter().any(|x| x.path == p.path) { out.paths.push(p); } }
+            Err(e) => out.errors.push(e),
+        }
+    }
+    out
 }
 
 fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
@@ -496,12 +559,13 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.suggestion_sel = 0;
     }
 
-    /// Native, non-blocking file picker; bytes are read on a worker by `attach_load`.
+    /// Native, non-blocking file picker; files are validated on a worker by `attach_load`.
     pub fn pick_attachment_files(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions { title: "Attach images or files".into(), ..Default::default() };
-        tx.open_files(options, |s: &mut State, result, _| match result {
+        let input = self.attachment_input();
+        tx.open_files(options, move |s: &mut State, result, _| match result {
             Ok(Some(paths)) if !paths.is_empty() => {
-                s.oc.attach_load.request(paths, load_paths);
+                s.oc.attach_load.request((paths, input), load_paths);
             }
             Ok(_) => {}
             Err(e) => s.oc.note = format!("Attach failed: {e}"),
@@ -625,6 +689,21 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
     pub fn efforts(&self) -> (Vec<String>, String) {
         let m = self.current().map(|c| c.model.clone()).unwrap_or_default();
         (self.catalog.efforts.get(&format!("{}/{}", m.provider, m.id)).cloned().unwrap_or_default(), m.variant)
+    }
+
+    /// Native modalities the open session's model reads, used to gate inline media.
+    pub fn attachment_input(&self) -> AttachmentInput {
+        let Some(m) = self.current().map(|c| c.model.clone()).filter(|m| !m.id.is_empty()) else {
+            return AttachmentInput { image: true, pdf: true };
+        };
+        match self.catalog.inputs.get(&format!("{}/{}", m.provider, m.id)) {
+            Some(inputs) => AttachmentInput {
+                image: inputs.iter().any(|i| i == "image"),
+                pdf: inputs.iter().any(|i| i == "pdf"),
+            },
+            // Unknown model: keep the current behaviour instead of dropping media.
+            None => AttachmentInput { image: true, pdf: true },
+        }
     }
 
     pub fn set_effort(&mut self, variant: String) {
@@ -755,10 +834,11 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Err(e) => { oc.note = e; changed = true; }
         }
     }
-    if let Some(r) = oc.attach_load.take() {
-        match r {
-            Ok(files) => for f in files { push_unique(&mut oc.chat.files, f); },
-            Err(e) => oc.note = e,
+    if let Some(loaded) = oc.attach_load.take() {
+        for f in loaded.inline { push_unique(&mut oc.chat.files, f); }
+        for p in loaded.paths { oc.chat.add_path(p); }
+        if !loaded.errors.is_empty() {
+            oc.note = format!("Attach skipped: {}", loaded.errors.join("; "));
         }
         changed = true;
     }
@@ -971,22 +1051,29 @@ impl ComposerHost for State {
     fn composer_attachments(&self) -> &[Attachment] {
         &self.oc.chat.files
     }
+    fn composer_path_attachments(&self) -> &[PathAttachment] {
+        &self.oc.chat.paths
+    }
     fn composer_remove_attachment(&mut self, identity: &str) {
         self.oc.chat.remove_file(identity);
     }
+    fn composer_remove_path_attachment(&mut self, path: &str) {
+        self.oc.chat.remove_path(path);
+    }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
-        push_unique(&mut self.oc.chat.files, a)
+        self.oc.chat.add_file(a)
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
         if files.is_empty() { return false; }
-        self.oc.attach_load.request(files.to_vec(), load_paths);
+        let input = self.oc.attachment_input();
+        self.oc.attach_load.request((files.to_vec(), input), load_paths);
         true
     }
     fn composer_pick_attachment(&mut self, tx: &mut Tx) {
         self.oc.pick_attachment_files(tx);
     }
     fn composer_has_extra_payload(&self) -> bool {
-        !self.oc.chat.files.is_empty()
+        !self.oc.chat.files.is_empty() || !self.oc.chat.paths.is_empty()
     }
     fn composer_active_option(&self) -> Option<String> {
         self.oc.chat.suggestions.as_ref().map(|s| match s {
@@ -1011,7 +1098,7 @@ impl ComposerHost for State {
     fn composer_send(&mut self, tx: &mut Tx) {
         let text = self.oc.edit.text.trim().to_owned();
         let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return };
-        if text.is_empty() {
+        if text.is_empty() && self.oc.chat.paths.is_empty() {
             return;
         }
         if text == "/clear" {
@@ -1027,6 +1114,10 @@ impl ComposerHost for State {
         };
         let mut wire = chat::wire(&body, &self.oc.chat.choices);
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
+        let paths = self.oc.chat.take_paths();
+        if !paths.is_empty() {
+            wire.text = path_lines(&wire.text, &paths);
+        }
         let prompt = Prompt {
             id: Some(message_id()),
             text: wire.text.clone(),
@@ -1182,3 +1273,87 @@ pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    fn both() -> AttachmentInput { AttachmentInput { image: true, pdf: true } }
+    fn neither() -> AttachmentInput { AttachmentInput::default() }
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("lumo-attach-{tag}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn classify_sniffs_media_text_and_binary() {
+        assert_eq!(classify(Path::new("photo.png"), 10, &[], both()).unwrap(), Classify::Native("image/png"));
+        assert_eq!(classify(Path::new("photo.png"), 10, &[], neither()).unwrap(), Classify::Path("image/png"));
+        assert_eq!(classify(Path::new("paper.PDF"), 10, &[], both()).unwrap(), Classify::Native("application/pdf"));
+        assert_eq!(classify(Path::new("paper.pdf"), 10, &[], AttachmentInput { image: true, pdf: false }).unwrap(), Classify::Path("application/pdf"));
+        assert_eq!(classify(Path::new("notes.txt"), 10, b"hello world", both()).unwrap(), Classify::Text("text/plain"));
+        assert_eq!(classify(Path::new("blob.bin"), 10, b"\x00\x01\x02", both()).unwrap(), Classify::Path("application/octet-stream"));
+    }
+
+    #[test]
+    fn classify_rejects_over_cap_at_the_boundary() {
+        assert!(classify(Path::new("f.txt"), chat::MAX_BYTES, b"ok", both()).is_ok());
+        let err = classify(Path::new("f.txt"), chat::MAX_BYTES + 1, b"ok", both()).unwrap_err();
+        assert!(err.contains("over 20 MB"), "{err}");
+    }
+
+    #[test]
+    fn load_paths_isolates_per_file_errors() {
+        let dir = tmpdir("batch");
+        let good = dir.join("good.txt");
+        fs::write(&good, b"hello").unwrap();
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let missing = dir.join("missing.txt");
+        // The folder, the missing file and the duplicate never drop the good file.
+        let loaded = load_paths((vec![good.clone(), folder, missing, good], both()));
+        assert_eq!(loaded.inline.len(), 1, "{:?}", loaded.errors);
+        assert_eq!(loaded.inline[0].mime, "text/plain");
+        assert_eq!(loaded.errors.len(), 2, "{:?}", loaded.errors);
+        assert!(loaded.errors.iter().any(|e| e.contains("folder")));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_paths_keeps_same_named_files_with_different_bytes() {
+        let dir = tmpdir("names");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("f.txt"), b"one").unwrap();
+        fs::write(b.join("f.txt"), b"two").unwrap();
+        let loaded = load_paths((vec![a.join("f.txt"), b.join("f.txt")], both()));
+        assert_eq!(loaded.inline.len(), 2);
+        assert_eq!(loaded.inline[0].name, loaded.inline[1].name);
+        assert_ne!(loaded.inline[0].bytes, loaded.inline[1].bytes);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_paths_honours_model_modalities() {
+        let dir = tmpdir("media");
+        let png = dir.join("pixel.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let loaded = load_paths((vec![png.clone()], both()));
+        assert_eq!(loaded.inline.len(), 1);
+        assert_eq!(loaded.inline[0].mime, "image/png");
+        let loaded = load_paths((vec![png], neither()));
+        assert!(loaded.inline.is_empty());
+        assert_eq!(loaded.paths.len(), 1);
+        assert_eq!(loaded.paths[0].mime, "image/png");
+        fs::remove_dir_all(dir).ok();
+    }
+}
+
