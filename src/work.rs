@@ -608,7 +608,7 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!(
-            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_dispatch / lumo_post_channel (message an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
+            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_ask / lumo_post_channel (ask an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
             m.handle, m.display, m.persona));
     }
     prompt.push_str(&lines.join("\n"));
