@@ -163,7 +163,7 @@ struct DashView: View {
     }
 
     private func row(_ t: DashTask) -> some View {
-        Button { open = t } label: { DashRow(task: t, done: archive) { Task { await finish(t) } } }
+        Button { open = t } label: { DashRow(task: t, done: archive) }
             .buttonStyle(.plain)
             .listRowBackground(Slack.background)
             .listRowSeparatorTint(Slack.line)
@@ -267,17 +267,10 @@ struct DashView: View {
 struct DashRow: View {
     let task: DashTask
     let done: Bool
-    let check: () -> Void
 
+    /// No check circle: swipe right marks it done, swipe left moves or edits it.
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Button(action: check) {
-                Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 22)).foregroundStyle(done ? Slack.strong : Slack.muted)
-                    .frame(width: 28, height: 28).contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(done ? "Undo done" : "Mark done")
             VStack(alignment: .leading, spacing: 4) {
                 Text(task.title).font(.body.weight(.semibold)).foregroundStyle(done ? Slack.muted : Slack.strong)
                     .strikethrough(done, color: Slack.muted).lineLimit(2)

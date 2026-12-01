@@ -478,5 +478,6 @@ struct FuelBody: View {
 }
 
 func compact(_ n: Int) -> String {
-    n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
+    // en_GB so big counts read 1.2M / 3.4B, never lakh or crore from an Indian phone locale.
+    n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(Locale(identifier: "en_GB")))
 }

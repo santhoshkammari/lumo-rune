@@ -1,136 +1,165 @@
 import SwiftUI
 
-/// A worktree's changes: stage, read the diff, commit, pull and push.
+/// Code, Slack-style: the branch on top, changed files as a plain list, swipe to stage,
+/// tap for the diff, and a commit box at the bottom like a message box.
 struct CodeView: View {
-    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
     @State private var trees: [Worktree] = []
     @State private var tree = ""
     @State private var changes: [Change] = []
+    @State private var loaded = false
     @State private var error: String?
-    @State private var output: String?
+    @State private var toast: String?
     @State private var syncing = false
+    @State private var message = ""
+    @FocusState private var typing: Bool
 
     private var current: Worktree? { trees.first { $0.path == tree } }
     private var staged: [Change] { changes.filter(\.staged) }
     private var unstaged: [Change] { changes.filter(\.unstaged) }
+    private var params: [String: String] { ["repo": model.repo, "tree": tree] }
 
     var body: some View {
-        Group {
-            List {
-                Section { branchCard }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
-                if changes.isEmpty {
-                    ContentUnavailableView("Working tree clean", systemImage: "checkmark.seal", description: Text("Nothing to commit on \(current?.label ?? "this branch")."))
-                        .listRowBackground(Color.clear)
-                }
-                if !staged.isEmpty {
-                    Section {
-                        rows(staged)
-                    } header: {
-                        sectionHeader("Staged", count: staged.count, action: "Unstage all") { await stageAll(staged, on: false) }
-                    }
-                }
-                if !unstaged.isEmpty {
-                    Section {
-                        rows(unstaged)
-                    } header: {
-                        sectionHeader("Changes", count: unstaged.count, action: "Stage all") { await stageAll(unstaged, on: true) }
-                    }
+        List {
+            Section { branch }
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                .listRowBackground(Slack.background).listRowSeparator(.hidden)
+            if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
+            if !staged.isEmpty {
+                Section { ForEach(staged) { row($0) } } header: {
+                    header("Staged", staged.count, action: "Unstage all") { await stageAll(staged, on: false) }
                 }
             }
-            .navigationTitle("Code")
-            .navigationSubtitle(model.repoName)
-            .navigationDestination(for: Change.self) { ChangeDiffView(change: $0, tree: tree) }
-            .safeAreaInset(edge: .bottom) {
-                if !staged.isEmpty {
-                    Composer(placeholder: "Commit \(staged.count) staged file\(staged.count == 1 ? "" : "s")", symbol: "checkmark") { message in
-                        Task { await act { try await model.lumo.run("/api/commit", params.merging(["message": message]) { $1 }) } }
-                    }
+            if !unstaged.isEmpty {
+                Section { ForEach(unstaged) { row($0) } } header: {
+                    header("Changes", unstaged.count, action: "Stage all") { await stageAll(unstaged, on: true) }
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    RepoMenu { Image(systemName: "folder") }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button("Pull", systemImage: "arrow.down.circle") { Task { await sync("/api/pull") } }
-                        Button("Push", systemImage: "arrow.up.circle") { Task { await sync("/api/push") } }
-                    } label: {
-                        if syncing { ProgressView() } else { Image(systemName: "arrow.triangle.2.circlepath") }
-                    }
-                }
+            if loaded && changes.isEmpty {
+                ContentUnavailableView("All committed", systemImage: "checkmark.circle",
+                                       description: Text("Nothing changed on \(current?.label ?? "this branch")."))
+                    .listRowBackground(Slack.background).listRowSeparator(.hidden)
+            } else if !loaded {
+                ProgressView().frame(maxWidth: .infinity).padding(30).listRowBackground(Slack.background).listRowSeparator(.hidden)
             }
-            .alert("Git", isPresented: .constant(output != nil)) {
-                Button("OK") { output = nil }
-            } message: {
-                Text(output ?? "")
-            }
-            .refreshable { await loadTrees() }
-            .task(id: model.repo) { await loadTrees() }
-            .onChange(of: tree) { Task { await loadChanges() } }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .slackCanvas()
+        .animation(.snappy, value: changes.map(\.id))
+        .navigationTitle("Code")
+        .navigationSubtitle(model.repoName)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: Change.self) { ChangeDiffView(change: $0, tree: tree) }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Pull", systemImage: "arrow.down") { Task { await sync("/api/pull", "Pulled") } }
+                    Button("Push", systemImage: "arrow.up") { Task { await sync("/api/push", "Pushed") } }
+                } label: {
+                    if syncing { ProgressView() } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
+                if let toast { Toast(text: toast) { self.toast = nil } }
+                if !staged.isEmpty { commitBox }
+            }
+        }
+        .toolbar(.hidden, for: .tabBar)
+        .refreshable { await loadTrees() }
+        .task(id: model.repo) { await loadTrees() }
+        .onChange(of: tree) { Task { await loadChanges() } }
     }
 
-    private var branchCard: some View {
+    /// The branch you're on; tap to switch worktree.
+    private var branch: some View {
         Menu {
             Picker("Worktree", selection: $tree) {
-                ForEach(trees) { t in
-                    Text(t.dirty > 0 ? "\(t.label) · \(t.dirty) changed" : t.label).tag(t.path)
-                }
+                ForEach(trees) { t in Text(t.dirty > 0 ? "\(t.label) · \(t.dirty) changed" : t.label).tag(t.path) }
             }
         } label: {
             HStack(spacing: 12) {
-                IconTile(symbol: "arrow.triangle.branch")
+                Image(systemName: "arrow.triangle.branch").font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
+                    .frame(width: 40, height: 40).background(Slack.bubble, in: .rect(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(current?.label ?? "…").font(.headline).foregroundStyle(.primary)
-                    Text(tree == model.repo ? "Main checkout" : (tree as NSString).lastPathComponent)
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(current?.label ?? "…").font(.body.weight(.bold)).foregroundStyle(Slack.strong).lineLimit(1)
+                    Text(tree == model.repo ? "Main checkout · \(model.repoName)" : (tree as NSString).lastPathComponent)
+                        .font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
                 }
-                Spacer()
-                if !changes.isEmpty { Chip(text: "\(changes.count) changed", color: accent) }
-                Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if !changes.isEmpty { Text("\(changes.count)").font(.subheadline.weight(.semibold)).foregroundStyle(Slack.muted) }
+                Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
             }
-            .padding(14)
-            .background(Theme.card, in: .rect(cornerRadius: 18, style: .continuous))
+            .padding(12)
+            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 16))
         }
         .buttonStyle(.plain)
     }
 
-    private func sectionHeader(_ title: String, count: Int, action: String, run: @escaping () async -> Void) -> some View {
-        HStack {
-            Text("\(title) · \(count)")
+    private func header(_ title: String, _ count: Int, action: String, run: @escaping () async -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.headline.weight(.bold)).foregroundStyle(Slack.strong)
+            Text("\(count)").font(.subheadline).foregroundStyle(Slack.muted)
             Spacer()
-            Button(action) { Task { await run() } }.font(.caption.weight(.semibold)).textCase(nil)
+            Button(action) { Task { await run() } }.font(.subheadline.weight(.semibold)).foregroundStyle(Slack.link)
         }
+        .textCase(nil)
     }
 
-    private func rows(_ list: [Change]) -> some View {
-        ForEach(list) { change in
-            NavigationLink(value: change) { ChangeRow(change: change) }
-                .swipeActions(edge: .trailing) {
-                    if change.staged {
-                        Button("Unstage", systemImage: "minus.circle") { Task { await stage(change, on: false) } }.tint(.gray)
-                    } else {
-                        Button("Stage", systemImage: "plus.circle") { Task { await stage(change, on: true) } }.tint(Theme.open)
-                    }
+    private func row(_ change: Change) -> some View {
+        NavigationLink(value: change) { CodeFileRow(change: change) }
+            .listRowBackground(Slack.background)
+            .listRowSeparatorTint(Slack.line)
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if change.staged {
+                    Button("Unstage", systemImage: "minus") { Task { await stage(change, on: false) } }.tint(.gray)
+                } else {
+                    Button("Stage", systemImage: "plus") { Task { await stage(change, on: true) } }.tint(Color(white: 0.3))
                 }
-        }
+            }
+            .contextMenu {
+                Button(change.staged ? "Unstage" : "Stage", systemImage: change.staged ? "minus" : "plus") {
+                    Task { await stage(change, on: !change.staged) }
+                }
+                Button("Copy path", systemImage: "doc.on.doc") { UIPasteboard.general.string = change.path }
+            }
     }
 
-    private var params: [String: String] { ["repo": model.repo, "tree": tree] }
+    /// Write the commit message like a chat message; the arrow commits the staged files.
+    private var commitBox: some View {
+        let ready = !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(alignment: .bottom, spacing: 8) {
+            TextField("Commit \(Slackish.plural(staged.count, "staged file"))", text: $message, axis: .vertical)
+                .lineLimit(1...5).focused($typing).foregroundStyle(Slack.strong)
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                .glassEffect(.regular, in: .rect(cornerRadius: 22))
+            Button {
+                let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                message = ""; typing = false
+                Task { await commit(text) }
+            } label: {
+                Image(systemName: "arrow.up").font(.body.weight(.bold)).foregroundStyle(ready ? Slack.onSend : Slack.muted)
+                    .frame(width: 44, height: 44)
+                    .background(ready ? Slack.send : Slack.bubble, in: .circle)
+            }
+            .disabled(!ready)
+        }
+        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
+    }
 
     private func loadTrees() async {
         guard !model.repo.isEmpty else { return }
         do {
-            trees = try await model.lumo.get("/api/worktrees", ["repo": model.repo])
+            let list: [Worktree] = try await model.lumo.get("/api/worktrees", ["repo": model.repo])
+            if list != trees { trees = list }
             if !trees.contains(where: { $0.path == tree }) { tree = trees.first?.path ?? model.repo }
             await loadChanges()
         } catch {
             self.error = error.localizedDescription
+            loaded = true
         }
     }
 
@@ -138,11 +167,12 @@ struct CodeView: View {
         guard !model.repo.isEmpty, !tree.isEmpty else { return }
         do {
             let list: [Change] = try await model.lumo.get("/api/changes", params)
-            withAnimation(.snappy) { changes = list }
-            error = nil
+            if list != changes { changes = list }
+            if error != nil { error = nil }
         } catch {
             self.error = error.localizedDescription
         }
+        loaded = true
     }
 
     private func stage(_ change: Change, on: Bool) async {
@@ -157,12 +187,21 @@ struct CodeView: View {
         }
     }
 
-    private func sync(_ path: String) async {
+    private func commit(_ text: String) async {
+        let n = staged.count
+        await act {
+            try await model.lumo.run("/api/commit", params.merging(["message": text]) { $1 })
+            toast = "Committed \(Slackish.plural(n, "file"))"
+        }
+    }
+
+    private func sync(_ path: String, _ done: String) async {
         syncing = true
         defer { syncing = false }
         await act {
             let out: Output = try await model.lumo.post(path, params)
-            output = out.output.isEmpty ? "Done" : out.output
+            let line = out.output.split(separator: "\n").last.map(String.init) ?? ""
+            toast = line.isEmpty ? done : "\(done) · \(line)"
         }
     }
 
@@ -177,36 +216,56 @@ struct CodeView: View {
     }
 }
 
-/// A file with a GitHub-style status square: M modified, A added, D deleted, U untracked.
-struct ChangeRow: View {
-    @Environment(\.accent) private var accent
-    let change: Change
+/// A short glass capsule at the bottom that goes away by itself.
+struct Toast: View {
+    let text: String
+    let done: () -> Void
 
     var body: some View {
-        let code = change.code.trimmingCharacters(in: .whitespaces)
-        let (letter, color): (String, Color) =
-            code.contains("D") ? ("D", Theme.closed)
-            : code.contains("?") ? ("U", Theme.open)
-            : code.contains("A") ? ("A", Theme.open)
-            : code.contains("R") ? ("R", accent)
-            : ("M", accent)
-        HStack(spacing: 12) {
-            Text(letter)
-                .font(.caption.monospaced().weight(.heavy))
-                .foregroundStyle(color)
-                .frame(width: 24, height: 24)
-                .background(color.opacity(0.15), in: .rect(cornerRadius: 6, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text((change.path as NSString).lastPathComponent).font(.callout.weight(.medium)).lineLimit(1)
-                let folder = (change.path as NSString).deletingLastPathComponent
-                if !folder.isEmpty {
-                    Text(folder).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                }
-            }
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Slack.strong)
+            Text(text).lineLimit(2).foregroundStyle(Slack.strong)
+            Spacer(minLength: 0)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .glassEffect(.regular, in: .capsule)
+        .padding(.horizontal, 16)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .task(id: text) {
+            try? await Task.sleep(for: .seconds(4))
+            withAnimation(.snappy) { done() }
         }
     }
 }
 
+/// A changed file: a letter for what happened (M, A, D, R, U), the name, then the folder.
+struct CodeFileRow: View {
+    let change: Change
+
+    private var letter: String {
+        let code = change.code.trimmingCharacters(in: .whitespaces)
+        return code.contains("D") ? "D" : code.contains("?") ? "U" : code.contains("A") ? "A" : code.contains("R") ? "R" : "M"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(letter).font(.footnote.monospaced().weight(.heavy)).foregroundStyle(Slack.strong)
+                .frame(width: 30, height: 30).background(Slack.bubble, in: .rect(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 2) {
+                Text((change.path as NSString).lastPathComponent).font(.body.weight(.semibold))
+                    .foregroundStyle(letter == "D" ? Slack.muted : Slack.strong).strikethrough(letter == "D").lineLimit(1)
+                let folder = (change.path as NSString).deletingLastPathComponent
+                if !folder.isEmpty {
+                    Text(folder).font(.caption.monospaced()).foregroundStyle(Slack.muted).lineLimit(1).truncationMode(.head)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// One file's working-tree diff.
 struct ChangeDiffView: View {
     @Environment(AppModel.self) private var model
     let change: Change
@@ -219,6 +278,8 @@ struct ChangeDiffView: View {
         } content: { patch, _ in
             DiffText(lines: patch.components(separatedBy: "\n"))
         }
+        .slackCanvas()
+        .toolbar(.hidden, for: .tabBar)
         .navigationTitle((change.path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
     }

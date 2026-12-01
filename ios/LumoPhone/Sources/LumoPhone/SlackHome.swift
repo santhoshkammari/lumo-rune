@@ -42,6 +42,14 @@ struct SlackHome: View {
             .slackCanvas()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
+            // The sidebar's Jump-to rows push here, so Back lands on Home.
+            .onChange(of: model.go) { _, route in
+                guard let route else { return }
+                model.go = nil
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) { path = NavigationPath([route]) }
+            }
             // Slack: a right swipe anywhere on Home opens the workspace sidebar. Home is the stack's
             // root, so there is no swipe-back here to fight.
             .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { g in

@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// Diff colours: the only colour on the neutral canvas, kept soft.
+enum Diff {
+    static let added = Color(uiColor: Slack.rgb(0x3FB950))
+    static let removed = Color(uiColor: Slack.rgb(0xF85149))
+}
+
 /// One file's slice of a unified diff.
 struct FilePatch: Identifiable, Hashable {
     let path: String
@@ -29,63 +35,46 @@ struct FilePatch: Identifiable, Hashable {
     }
 }
 
-/// The five green/red squares GitHub draws next to a file.
-struct DiffStatBlocks: View {
-    let added: Int
-    let removed: Int
-
-    var body: some View {
-        let total = max(added + removed, 1)
-        let green = added == 0 ? 0 : max(1, Int((Double(added) / Double(total) * 5).rounded()))
-        let red = removed == 0 ? 0 : min(5 - green, max(1, Int((Double(removed) / Double(total) * 5).rounded())))
-        HStack(spacing: 2) {
-            ForEach(0..<5, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(i < green ? Theme.open : i < green + red ? Theme.closed : Color.secondary.opacity(0.25))
-                    .frame(width: 7, height: 7)
-            }
-        }
-    }
-}
-
-/// All files in a PR, GitHub mobile style.
+/// A PR's files as a plain list: name, folder, and +/− counts.
 struct PatchFilesView: View {
     let title: String
     let files: [FilePatch]
 
     var body: some View {
+        let added = files.reduce(0) { $0 + $1.added }
+        let removed = files.reduce(0) { $0 + $1.removed }
         List {
-            Section {
-                ForEach(files) { file in
-                    NavigationLink(value: file) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(file.name).font(.callout.weight(.semibold))
-                            HStack(spacing: 8) {
-                                if !file.folder.isEmpty {
-                                    Text(file.folder).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                                }
-                                Spacer()
-                                Text("+\(file.added)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(Theme.open)
-                                Text("−\(file.removed)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(Theme.closed)
-                                DiffStatBlocks(added: file.added, removed: file.removed)
+            ForEach(files) { file in
+                NavigationLink(value: file) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(file.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
+                            if !file.folder.isEmpty {
+                                Text(file.folder).font(.caption.monospaced()).foregroundStyle(Slack.muted).lineLimit(1).truncationMode(.head)
                             }
                         }
+                        Spacer(minLength: 4)
+                        Text("+\(file.added)").font(.footnote.monospaced().weight(.semibold)).foregroundStyle(Diff.added)
+                        Text("−\(file.removed)").font(.footnote.monospaced().weight(.semibold)).foregroundStyle(Diff.removed)
                     }
+                    .padding(.vertical, 2)
                 }
-            } header: {
-                let added = files.reduce(0) { $0 + $1.added }
-                let removed = files.reduce(0) { $0 + $1.removed }
-                Text("\(files.count) files  ·  +\(added)  −\(removed)")
+                .listRowBackground(Slack.background)
+                .listRowSeparatorTint(Slack.line)
             }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .slackCanvas()
+        .toolbar(.hidden, for: .tabBar)
         .navigationTitle(title)
+        .navigationSubtitle("\(Slackish.plural(files.count, "file")) · +\(added) −\(removed)")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
 /// A unified diff, line by line, full width, wrapped or scrolled sideways.
 struct DiffText: View {
-    @Environment(\.accent) private var accent
     let lines: [String]
     @AppStorage("wrapDiff") private var wrap = true
     private let limit = 4000
@@ -99,12 +88,12 @@ struct DiffText: View {
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(foreground(line))
                             .fixedSize(horizontal: !wrap, vertical: true)
-                            .padding(.horizontal, 12).padding(.vertical, 1.5)
+                            .padding(.horizontal, 12).padding(.vertical, line.hasPrefix("@@") ? 6 : 1.5)
                             .frame(minWidth: geo.size.width, maxWidth: wrap ? geo.size.width : .infinity, alignment: .leading)
                             .background(background(line))
                     }
                     if lines.count > limit {
-                        Text("… \(lines.count - limit) more lines").font(.caption).foregroundStyle(.secondary).padding()
+                        Text("… \(lines.count - limit) more lines").font(.caption).foregroundStyle(Slack.muted).padding()
                     }
                 }
                 .textSelection(.enabled)
@@ -118,15 +107,14 @@ struct DiffText: View {
     }
 
     private func foreground(_ line: String) -> Color {
-        if line.hasPrefix("@@") { return accent }
-        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("index ") { return .secondary }
-        return .primary
+        if line.hasPrefix("@@") || line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("index ") { return Slack.muted }
+        return Slack.text
     }
 
     private func background(_ line: String) -> Color {
-        if line.hasPrefix("+") && !line.hasPrefix("+++") { return Theme.open.opacity(0.15) }
-        if line.hasPrefix("-") && !line.hasPrefix("---") { return Theme.closed.opacity(0.15) }
-        if line.hasPrefix("@@") { return accent.opacity(0.08) }
+        if line.hasPrefix("+") && !line.hasPrefix("+++") { return Diff.added.opacity(0.14) }
+        if line.hasPrefix("-") && !line.hasPrefix("---") { return Diff.removed.opacity(0.14) }
+        if line.hasPrefix("@@") { return Slack.raised }
         return .clear
     }
 }
@@ -136,6 +124,8 @@ struct FilePatchView: View {
 
     var body: some View {
         DiffText(lines: file.lines)
+            .slackCanvas()
+            .toolbar(.hidden, for: .tabBar)
             .navigationTitle(file.name)
             .navigationBarTitleDisplayMode(.inline)
     }
