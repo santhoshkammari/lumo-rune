@@ -35,6 +35,20 @@ final class AppModel {
     /// Dash capture bar open (keyboard up); `captureIdea` starts it as an idea.
     var capturing = false
     var captureIdea = false
+    /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
+    var drawer = false
+    /// The selected tab, and the last non-search one (Search's X goes back to it).
+    var tab = "home" { didSet { if tab != "search" { lastTab = tab } } }
+    var lastTab = "home"
+    var me: Member?
+    var channels: [Channel] = []
+    var feed: [Slackish.Item] = []
+    var feedLoaded = false
+    var boardError: String?
+    /// Agents plus the human, for @mentions.
+    var people: [Member] { (me.map { [$0] } ?? []) + agents }
+    var meHandle: String { me?.handle ?? Theme.human }
+    var meName: String { me.map { $0.display.isEmpty ? $0.handle : $0.display } ?? "You" }
 
     init() {
         let d = UserDefaults.standard
@@ -56,6 +70,9 @@ final class AppModel {
         activeID = connection.id
         repos = []
         agents = []
+        channels = []
+        feed = []
+        feedLoaded = false
         reachable = false
         Task { await refresh() }
     }
@@ -64,15 +81,66 @@ final class AppModel {
         guard connected else { return }
         do {
             let list: [Repo] = try await lumo.get("/api/repos")
-            repos = list
-            reachable = true
+            if list.map(\.path) != repos.map(\.path) { repos = list }
+            if !reachable { reachable = true }
             if !list.contains(where: { $0.path == repo }) { repo = list.first?.path ?? "" }
             let members: [Member] = try await lumo.get("/api/members")
-            agents = members.filter { $0.kind == "agent" }
+            let agents = members.filter { $0.kind == "agent" }
+            if agents != self.agents { self.agents = agents }
+            let me = members.first { $0.kind == "human" }
+            if me != self.me { self.me = me }
         } catch {
-            reachable = false
+            if reachable { reachable = false }
         }
     }
+
+    func loadChannels() async {
+        guard connected else { return }
+        do {
+            let list: [Channel] = try await lumo.get("/api/channels")
+            if list != channels { channels = list }
+            if boardError != nil { boardError = nil }
+            if !reachable { reachable = true }
+        } catch {
+            let message = error.localizedDescription
+            if boardError != message { boardError = message }
+        }
+    }
+
+    /// Every channel's messages, flattened, for Activity, DM previews and message search.
+    func loadFeed() async {
+        guard connected else { return }
+        await loadChannels()
+        let lumo = lumo, list = channels
+        let items = await withTaskGroup(of: [Slackish.Item].self) { group in
+            for c in list {
+                group.addTask {
+                    let msgs: [BoardMessage] = (try? await lumo.get("/api/channels/\(c.id)/messages")) ?? []
+                    return msgs.map { m in
+                        Slackish.Item(channelID: c.id, channelName: c.name, dm: c.dm, unread: c.unread > 0, messageID: m.id,
+                                      author: m.author, body: m.body, at: m.at, replies: m.replies)
+                    }
+                }
+            }
+            var all: [Slackish.Item] = []
+            for await part in group { all += part }
+            return all
+        }
+        let sorted = items.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+        if sorted != feed { feed = sorted }
+        if !feedLoaded { feedLoaded = true }
+    }
+
+    /// Opens (creating if needed) the DM with an agent.
+    func dm(with handle: String) async throws -> Channel {
+        if let c = channels.first(where: { $0.dm && $0.title == handle }) { return c }
+        let opened: OpenedDM = try await lumo.post("/api/dms", ["handle": handle])
+        let c = Channel(id: opened.id, name: "dm-\(handle)", topic: "", dm: true, unread: 0)
+        await loadChannels()
+        return c
+    }
+
+    func member(_ handle: String) -> Member? { people.first { $0.handle == handle } }
 
     private func save() {
         let d = UserDefaults.standard
@@ -83,21 +151,48 @@ final class AppModel {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @State private var tab = "home"
 
     var body: some View {
-        TabView(selection: $tab) {
-            Tab("Home", systemImage: "house", value: "home") { HomeView() }
-            Tab("Dash", systemImage: "checklist", value: "dash") { NavigationStack { DashView() } }
-            Tab("PRs", systemImage: "arrow.triangle.pull", value: "prs") { PRsView() }
-            Tab("Agents", systemImage: "cpu", value: "agents") { AgentsView() }
-            Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
+        @Bindable var model = model
+        // The drawer's close drag lives on the drawer and the dimmed app only. A drag on the whole
+        // app would fight the system swipe-back and every horizontal scroll.
+        let close = DragGesture(minimumDistance: 20).onEnded { g in
+            if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: tab == "dash" && !model.capturing) { DashAccessory() }
-        .scrollDismissesKeyboard(.interactively)
+        ZStack(alignment: .leading) {
+            TabView(selection: $model.tab) {
+                Tab("Home", systemImage: "house", value: "home") { SlackHome() }
+                Tab("DMs", systemImage: "bubble.left.and.bubble.right", value: "dms") { DMsView() }
+                Tab("Activity", systemImage: "bell", value: "activity") { ActivityView() }
+                Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
+                Tab(value: "search", role: .search) { SearchView() }
+            }
+            .tint(Slack.tabTint)
+            .tabBarMinimizeBehavior(.never)
+            .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
+            .overlay {
+                if model.drawer {
+                    Color.black.opacity(0.45).ignoresSafeArea()
+                        .offset(x: Slack.drawerWidth * 0.86)
+                        .onTapGesture { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
+                        .gesture(close)
+                        .transition(.opacity)
+                }
+            }
+            if model.drawer {
+                WorkspaceDrawer()
+                    .frame(width: Slack.drawerWidth)
+                    .gesture(close)
+                    .transition(.move(edge: .leading))
+                    .zIndex(1)
+            }
+        }
+        .background(Slack.background)
         .id(model.activeID)
-        .task(id: model.activeID) { await model.refresh() }
+        .task(id: model.activeID) {
+            await model.refresh()
+            await model.loadFeed()
+        }
         .sheet(isPresented: .constant(!model.connected)) {
             ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
         }
