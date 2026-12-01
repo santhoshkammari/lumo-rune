@@ -1,5 +1,5 @@
 //! The workspace side of the app, read straight from the files ws-vision used, with no servers:
-//! the board (channels, DMs, agents) in `board.db`, tasks via the `dash` CLI over `dash.csv`,
+//! the board (channels, DMs, agents) in `board.db`, tasks in `dash.csv` (see `crate::dash`),
 //! and token fuel from OpenCode's own database. Agents answer through `opencode run`.
 
 use std::collections::{HashMap, HashSet};
@@ -12,11 +12,14 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 
 pub const HUMAN: &str = "santhosh";
-const OPENCODE: &str = "/home/ntlpt24/.opencode/bin/opencode";
 
-/// The opencode binary the app runs turns with.
+/// The opencode binary the app runs turns with: `LUMO_OPENCODE`, else `$HOME/.opencode/bin/opencode`.
 pub fn opencode_bin() -> PathBuf {
-    PathBuf::from(OPENCODE)
+    env_path("LUMO_OPENCODE", dirs_home().join(".opencode/bin/opencode"))
+}
+
+fn env_path(name: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(name).map(PathBuf::from).unwrap_or(fallback)
 }
 
 /// How one agent turn reads and writes the board: which board.db to use, which opencode to run,
@@ -34,15 +37,43 @@ impl TurnDeps {
         Self {
             board_db: board_db(),
             opencode: opencode_bin(),
-            workspace: PathBuf::from(WORKSPACE),
+            workspace: workspace(),
         }
     }
 }
 
-pub const WORKSPACE: &str = "/home/ntlpt24/Master/Projects/workspace";
+/// The workspace root: `LUMO_WORKSPACE`, else `$HOME/Master/Projects/workspace`.
+pub fn workspace() -> PathBuf {
+    env_path("LUMO_WORKSPACE", dirs_home().join("Master/Projects/workspace"))
+}
+
+static WORKSPACE_STR: OnceLock<String> = OnceLock::new();
+
+fn workspace_str() -> &'static str {
+    WORKSPACE_STR.get_or_init(|| workspace().to_string_lossy().into_owned()).as_str()
+}
+
+/// Drop-in for the old `WORKSPACE` constant so callers can migrate to `workspace()` at their own
+/// pace. Converts to a `PathBuf` or `String` with the same env override applied.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceRoot;
+
+pub static WORKSPACE: WorkspaceRoot = WorkspaceRoot;
+
+impl AsRef<std::ffi::OsStr> for WorkspaceRoot {
+    fn as_ref(&self) -> &std::ffi::OsStr { std::ffi::OsStr::new(workspace_str()) }
+}
+
+impl From<WorkspaceRoot> for PathBuf {
+    fn from(_: WorkspaceRoot) -> Self { workspace() }
+}
+
+impl From<WorkspaceRoot> for String {
+    fn from(_: WorkspaceRoot) -> Self { workspace_str().to_string() }
+}
 
 pub fn board_db() -> PathBuf {
-    std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("ws-vision/.run/board.db"))
+    std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| workspace().join("ws-vision/.run/board.db"))
 }
 
 pub(crate) fn opencode_db() -> PathBuf {
@@ -344,7 +375,7 @@ pub fn valid_handle(h: &str) -> bool {
 
 /// True while ws-vision's own board service runs; it then answers mentions itself.
 pub fn board_service_up() -> bool {
-    let pid = std::fs::read_to_string(Path::new(WORKSPACE).join("ws-vision/.run/board.pid")).unwrap_or_default();
+    let pid = std::fs::read_to_string(workspace().join("ws-vision/.run/board.pid")).unwrap_or_default();
     let pid = pid.trim();
     !pid.is_empty() && Path::new("/proc").join(pid).exists()
 }
@@ -680,148 +711,11 @@ pub fn parse_run(out: &str) -> (String, String, Option<String>) {
 
 // ---------- dash ----------
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Task {
-    pub id: u32,
-    pub group: String,
-    pub title: String,
-    pub body: String,
-    pub kind: String,
-    pub tags: String,
-    pub updated: String,
-}
-
-pub(crate) fn dash(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("dash").args(args).output().map_err(|e| format!("dash: {e}"))?;
-    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
-}
-
-/// The CSV the `dash` CLI reads and writes.
-fn dash_db() -> PathBuf {
-    std::env::var_os("DASH_DB").or_else(|| std::env::var_os("SLATE_DB"))
-        .map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("dash.csv"))
-}
-
-/// Minimal RFC4180 reader: task bodies contain quoted commas and newlines.
-fn csv_rows(text: &str) -> Vec<Vec<String>> {
-    let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
-    let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        if quoted {
-            match c {
-                '"' if chars.peek() == Some(&'"') => { chars.next(); field.push('"'); }
-                '"' => quoted = false,
-                _ => field.push(c),
-            }
-            continue;
-        }
-        match c {
-            '"' if field.is_empty() => quoted = true,
-            ',' => row.push(std::mem::take(&mut field)),
-            '\n' => { row.push(std::mem::take(&mut field)); rows.push(std::mem::take(&mut row)); }
-            '\r' => {}
-            _ => field.push(c),
-        }
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
-    rows
-}
-
-/// Read-only task views parse dash.csv directly: no CLI spawn, and both views read the same
-/// file in one pass. Writes still go through `dash`.
-pub fn tasks(archive: bool) -> Result<Vec<Task>, String> {
-    let fallback = |archive: bool| {
-        let mut args = vec!["list", "--json", "-n", "400"];
-        if archive {
-            args.extend(["--view", "archive"]);
-        }
-        dash(&args).map(|out| parse_tasks(&out))
-    };
-    let Ok(text) = std::fs::read_to_string(dash_db()) else { return fallback(archive) };
-    let mut rows = csv_rows(&text).into_iter();
-    let header = rows.next().unwrap_or_default();
-    let col = |name: &str| header.iter().position(|h| h == name);
-    let (Some(id), Some(group), Some(title), Some(body), Some(kind), Some(tags), Some(state), Some(updated)) =
-        (col("id"), col("group"), col("title"), col("body"), col("type"), col("tags"), col("state"), col("updated"))
-    else { return fallback(archive) };
-    let want = if archive { "closed" } else { "open" };
-    let get = |r: &[String], i: usize| r.get(i).cloned().unwrap_or_default();
-    let mut out: Vec<Task> = rows.filter(|r| get(r, state) == want).map(|r| Task {
-        id: get(&r, id).parse().unwrap_or(0),
-        group: get(&r, group), title: get(&r, title), body: get(&r, body),
-        kind: get(&r, kind), tags: get(&r, tags), updated: get(&r, updated),
-    }).collect();
-    out.sort_by(|a, b| b.updated.cmp(&a.updated));
-    out.truncate(400);
-    Ok(out)
-}
-
-pub fn parse_tasks(json: &str) -> Vec<Task> {
-    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
-    v.as_array().map(|a| a.iter().map(|t| Task {
-        id: t["id"].as_u64().unwrap_or(0) as u32,
-        group: s(&t["group"]),
-        title: s(&t["title"]),
-        body: s(&t["body"]),
-        kind: s(&t["type"]),
-        tags: s(&t["tags"]),
-        updated: s(&t["updated"]),
-    }).collect()).unwrap_or_default()
-}
-
-pub fn add_task(title: &str, group: &str, kind: &str, tags: &str) -> Result<String, String> {
-    let mut args = vec!["add", title, "-g", group, "-t", kind];
-    if !tags.is_empty() {
-        args.extend(["-T", tags]);
-    }
-    dash(&args)
-}
-
-/// Fields to change on a task; empty title or no tags leave those as they are.
-#[derive(Clone, Debug, Default)]
-pub struct TaskChange {
-    pub title: String,
-    pub body: String,
-    pub group: &'static str,
-    pub kind: &'static str,
-    pub add_tags: Vec<String>,
-    pub remove_tags: Vec<String>,
-}
-
-pub fn edit_task(id: u32, c: &TaskChange) -> Result<String, String> {
-    let id = id.to_string();
-    let mut args: Vec<&str> = vec!["edit", &id];
-    if !c.title.is_empty() {
-        args.extend(["--title", &c.title, "-b", &c.body]);
-    }
-    if !c.group.is_empty() {
-        args.extend(["-g", c.group]);
-    }
-    if !c.kind.is_empty() {
-        args.extend(["-t", c.kind]);
-    }
-    let (add, remove) = (c.add_tags.join(","), c.remove_tags.join(","));
-    if !add.is_empty() {
-        args.extend(["--add-tag", &add]);
-    }
-    if !remove.is_empty() {
-        args.extend(["--remove-tag", &remove]);
-    }
-    dash(&args)
-}
-
-pub fn archive_task(id: u32) -> Result<String, String> {
-    dash(&["archive", &id.to_string(), "-c", "done in Lumo"])
-}
-
-pub fn restore_task(id: u32) -> Result<String, String> {
-    dash(&["restore", &id.to_string()])
-}
+// The store lives in `crate::dash`: direct dash.csv reads and writes, no CLI spawn.
+#[allow(unused_imports)] // kept as a compatibility re-export for callers outside this crate
+pub use crate::dash::{add_task, archive_task, edit_task, parse_tasks, restore_task, tasks, Task, TaskChange};
+#[allow(unused_imports)] // used by the CSV test below
+pub(crate) use crate::dash::csv_rows;
 
 // ---------- fuel ----------
 
@@ -1096,7 +990,7 @@ fn find_skills(dir: &std::path::Path, workflow: bool, out: &mut Vec<Skill>) {
 
 /// OpenCode skills and workflows in the workspace, by name.
 pub fn skills(_: ()) -> Vec<Skill> {
-    let root = std::path::Path::new(WORKSPACE).join("opencode");
+    let root = workspace().join("opencode");
     let mut out = vec![];
     find_skills(&root.join("skills"), false, &mut out);
     find_skills(&root.join("workflows"), true, &mut out);
@@ -1121,7 +1015,7 @@ pub struct Usage {
 
 // ---------- local time without a date crate ----------
 
-fn utc_offset() -> i64 {
+pub(crate) fn utc_offset() -> i64 {
     static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| {
         let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();

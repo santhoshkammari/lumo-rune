@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, oklch, row, text};
+use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
 pub(crate) mod space_view;
@@ -337,7 +337,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .build(k).key("side-collapse");
     let add = row().key("sidebar-top-row").w_full().h(32.0).center_y().gap(4.0)
         .child(SidebarRow::new("Add folder").icon(&glyphs::PLUS).height(32.0)
-            .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder").grow(1.0))
+            .on_select(|s: &mut State, tx: &mut Tx| s.add_folder(tx)).build(k).key("add-folder").grow(1.0))
         .child(toggle);
 
     let (chans, dms) = space_view::space_rows(s, k);
@@ -928,11 +928,8 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
         return panel(k).grow(1.0).h_full().center().child(empty("Pull request not found", "It may have been removed.", k));
     };
     let open = p.status == prs::Status::Open;
-    let reviewing = s.review_job.is_pending();
     let thread_label = if s.talk.is_empty() { "Thread".to_string() } else { format!("Thread {}", s.talk.len()) };
     let mut actions = row().gap(6.0).center_y()
-        .child(Button::new(if reviewing { "Reviewing…" } else { "AI review" }).variant(ButtonVariant::Neutral).icon(&glyphs::SPARKLE)
-            .disabled(reviewing).on_press(move |s: &mut State| s.review_pr(id)).build(k).key("ai"))
         .child(Button::new(thread_label).variant(if s.pr_thread { ButtonVariant::Neutral } else { ButtonVariant::Ghost }).icon(&AT_THREAD)
             .help("The PR's thread: tag any agent; each reply runs in a new session with the full thread and PR context")
             .on_press(|s: &mut State| s.pr_thread = !s.pr_thread).build(k).key("thread"));
@@ -1010,12 +1007,6 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
             .child(caption(&s.pr_files.len().to_string(), k)))
         .child(files.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     let mut right = col().grow(1.0).min_w(0.0).min_h(0.0);
-    if let Some(review) = s.reviews.get(&id) {
-        right = right.child(col().w_full().max_h(260.0).padding(12.0).gap(6.0).hover_group().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).fill(k.c.layer_01)
-            .child(row().gap(6.0).center_y().child(icon(&glyphs::SPARKLE, 14.0).color(violet())).child(text("AI review · inkling").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(el().grow(1.0)).child(crate::rich::copy_button(review, "review-copy".into(), k)))
-            .child(col().w_full().child(crate::rich::markdown(review, k)).scroll(ScrollSpec::default()).shrink().min_h(0.0)));
-    }
     right = if s.pr_thread {
         right.child(talk_panel(s, Pane::Pr(id), k).grow(1.0).min_h(0.0))
     } else {
@@ -1248,7 +1239,7 @@ fn welcome(k: &Kit) -> El {
         .child(row().size(44.0, 44.0).center().radius(k.radius.lg).fill(k.c.layer_02).child(icon(&glyphs::FOLDER_OPEN, 22.0).color(k.c.icon_base)))
         .child(text("Open a folder to begin").font(k.ty.body_medium).color(k.c.text_base))
         .child(text("Lumo shows its changes, worktrees and pull requests.").font(k.ty.small).color(k.c.text_muted))
-        .child(Button::new("Add folder").variant(ButtonVariant::Submit).icon(&glyphs::PLUS).on_press(|s: &mut State| s.add_folder()).build(k).key("welcome-add"))
+        .child(Button::new("Add folder").variant(ButtonVariant::Submit).icon(&glyphs::PLUS).on_press_tx(|s: &mut State, tx: &mut Tx| s.add_folder(tx)).build(k).key("welcome-add"))
 }
 
 fn nothing_open(k: &Kit) -> El {

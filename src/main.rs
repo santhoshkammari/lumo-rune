@@ -5,7 +5,6 @@
 mod access;
 mod agents;
 mod chat;
-mod ai;
 mod convo;
 mod git;
 mod fuel;
@@ -23,6 +22,7 @@ mod space;
 mod tools;
 mod view;
 mod work;
+mod dash;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -93,8 +93,6 @@ pub struct State {
     pr_title: TextEdit,
     pr_files: Vec<FileDiff>,
     pr_file: usize,
-    reviews: HashMap<u32, String>,
-    review_job: Latest<(u32, String)>,
     /// The open PR shows its thread instead of the diff.
     pr_thread: bool,
     side: Side,
@@ -109,15 +107,12 @@ pub struct State {
     /// Key of the PR whose patch produced `pr_files`, so re-opening a tab does not re-diff.
     pr_patch_key: Option<(u32, String, String)>,
     stat_job: Latest<(String, String)>,
-    /// Desktop folder picker (zenity) runs off the UI thread.
-    folder_job: Latest<Result<Option<PathBuf>, String>>,
     /// Repo duplication runs off the UI thread; reflink makes it near-instant.
     duplicate_job: Latest<Result<PathBuf, String>>,
     stat_cache: HashMap<String, String>,
     /// Worktree dirty counts, requested only when the worktree picker opens.
     dirty_job: Latest<HashMap<PathBuf, usize>>,
     dirty_cache: HashMap<PathBuf, usize>,
-    review_hash: HashMap<u32, u64>,
     /// Derived display data recomputed in `poll`, never in the render function.
     cache: view::ViewCache,
     /// Built once per theme change, reused by every frame.
@@ -265,19 +260,15 @@ impl State {
             pr_title: TextEdit::new(""),
             pr_files: vec![],
             pr_file: 0,
-            reviews: HashMap::new(),
-            review_job: Latest::default(),
             refresh_job: Latest::default(),
             diff_job: Latest::default(),
             pr_patch_job: Latest::default(),
             pr_patch_key: None,
             stat_job: Latest::default(),
-            folder_job: Latest::default(),
             duplicate_job: Latest::default(),
             stat_cache: HashMap::new(),
             dirty_job: Latest::default(),
             dirty_cache: HashMap::new(),
-            review_hash: HashMap::new(),
             cache: view::ViewCache::default(),
             kit: theme::Theme::default().kit(),
             waker: None,
@@ -373,9 +364,6 @@ impl State {
         let filter = self.pr_filter;
         let (syncing, job, detail) = (std::mem::take(&mut self.syncing), std::mem::take(&mut self.job), std::mem::take(&mut self.detail));
         let theme = self.theme.clone();
-        self.review_job.cancel();
-        self.reviews.clear();
-        self.review_hash.clear();
         self.cache = view::ViewCache::default();
         syncing.cancel();
         job.cancel();
@@ -435,17 +423,17 @@ impl State {
         projects::save(&self.config, &self.repos);
     }
 
-    fn add_folder(&mut self) {
-        if self.folder_job.is_pending() {
-            return;
-        }
+    fn add_folder(&mut self, tx: &mut Tx) {
         self.status = "Choosing folder…".into();
-        self.folder_job.request((), |_| {
-            let Some(picked) = projects::pick_folder()? else {
-                return Ok(None);
-            };
-            projects::ensure_repo(&picked)?;
-            Ok(Some(picked))
+        projects::pick_folder(tx, |s: &mut State, picked| {
+            match picked {
+                Ok(Some(p)) => match projects::ensure_repo(&p) {
+                    Ok(()) => s.register(p),
+                    Err(e) => s.status = e,
+                },
+                Ok(None) => {},
+                Err(e) => s.status = e,
+            }
         });
     }
 
@@ -725,12 +713,8 @@ impl State {
     fn talk_context(&mut self, pane: Pane) -> (String, PathBuf) {
         let repo = self.repo.display().to_string();
         let info = match pane {
-            Pane::Pr(n) => self.prs.iter().find(|p| p.id == n).map(|p| {
-                let review = self.reviews.get(&n).map(|r| format!("- AI review of this PR:
-{r}
-")).unwrap_or_default();
-                (format!("#{n} {} (local, {})", p.title, p.status.label()), p.source.clone(), p.target.clone(), review)
-            }),
+            Pane::Pr(n) => self.prs.iter().find(|p| p.id == n).map(|p|
+                (format!("#{n} {} (local, {})", p.title, p.status.label()), p.source.clone(), p.target.clone(), String::new())),
             Pane::New => match (&self.base, &self.head) {
                 (Some(b), Some(h)) => Some((format!("new, not yet opened: {}", self.pr_title.text), h.clone(), b.clone(), "- The PR is being drafted; help shape it.
 ".to_string())),
@@ -823,23 +807,6 @@ impl State {
         self.diff.set_files(one);
     }
 
-    fn review_pr(&mut self, id: u32) {
-        let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
-        let patch = git::range_patch(&self.repo, &p.target, &p.source);
-        let digest = ai::patch_hash(&patch);
-        if let Some(cached) = ai::cached_review(digest) {
-            self.reviews.insert(id, cached);
-        }
-        if self.review_hash.get(&id) == Some(&digest) {
-            return;
-        }
-        self.review_hash.insert(id, digest);
-        self.review_job.request((id, patch), |(id, patch)| {
-            let digest = ai::patch_hash(&patch);
-            (id, ai::review_cached(digest, &patch).unwrap_or_else(|e| format!("Review failed: {e}")))
-        });
-    }
-
     fn create_pr(&mut self) {
         let (Some(base), Some(head)) = (self.base.clone(), self.head.clone()) else { return };
         if base == head {
@@ -898,7 +865,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
     s.detail.set_waker(waker.clone());
-    s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
     s.oc.session_job.set_waker(waker.clone());
     s.refresh_job.set_waker(waker.clone());
@@ -906,7 +872,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.pr_patch_job.set_waker(waker.clone());
     s.stat_job.set_waker(waker.clone());
     s.dirty_job.set_waker(waker.clone());
-    s.folder_job.set_waker(waker.clone());
     s.duplicate_job.set_waker(waker.clone());
     // `new()` requested this before a waker existed; re-issue so the first refresh wakes the UI.
     s.refresh_job.cancel();
@@ -969,14 +934,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.dirty_cache = counts;
         changed = true;
     }
-    if let Some(picked) = s.folder_job.take() {
-        match picked {
-            Ok(Some(p)) => s.register(p),
-            Ok(None) => {},
-            Err(e) => s.status = e,
-        }
-        changed = true;
-    }
     if let Some(copy) = s.duplicate_job.take() {
         match copy {
             Ok(c) => s.register(c),
@@ -1008,10 +965,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if need_refresh {
         s.refresh();
-    }
-    if let Some((id, text)) = s.review_job.take() {
-        s.reviews.insert(id, text);
-        changed = true;
     }
     if let Some(d) = s.detail.take() {
         if d.pane.is_some() && d.pane == s.shown.as_ref().and_then(|x| x.pane) {

@@ -682,7 +682,7 @@ fn agents_view(s: &State, k: &Kit) -> El {
             .child(model_picker(s, k))
             .child(effort_picker(s, k))
             .child(access_picker(s, k))
-            .child(f("Folder", "/home/ntlpt24/Master/Projects/workspace", &ws.a_dir, "ag-dir", |s| &mut s.ws.a_dir))
+            .child(f("Folder", &work::workspace().to_string_lossy(), &ws.a_dir, "ag-dir", |s| &mut s.ws.a_dir))
             .child(f("Role prompt", "What this agent owns and how it works", &ws.a_persona, "ag-persona", |s| &mut s.ws.a_persona))
             .child(row().w_full().gap(8.0).child(el().grow(1.0))
                 .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.ws.agent = None).build(k).key("ag-cancel"))

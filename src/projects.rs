@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
+use rune::{FileDialogOptions, FileDialogResult, Tx};
+
 pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("LUMO_CONFIG") {
         return PathBuf::from(p);
@@ -62,14 +64,25 @@ pub fn name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
 }
 
-/// Asks the desktop for a folder; `None` when cancelled or no picker is installed.
-pub fn pick_folder() -> Result<Option<PathBuf>, String> {
-    let out = Command::new("zenity")
-        .args(["--file-selection", "--directory", "--title=Open a folder in Lumo"])
-        .output()
-        .map_err(|_| "No folder picker found. Install zenity, or start Lumo with a folder path.".to_string())?;
-    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok((out.status.success() && !picked.is_empty()).then(|| PathBuf::from(picked)))
+/// Options for Rune's native folder dialog.
+fn folder_options() -> FileDialogOptions {
+    FileDialogOptions { title: "Open a folder in Lumo".into(), ..Default::default() }
+}
+
+/// Keeps the old result shape: `Ok(None)` on cancel, a path on selection, `Err` only when
+/// the dialog itself could not be shown.
+fn folder_outcome(result: FileDialogResult) -> Result<Option<PathBuf>, String> {
+    result.map_err(|e| e.to_string())
+}
+
+/// Shows Rune's native folder picker and delivers the result to `on_answer` on a later frame,
+/// the same way attachments are picked in `agents.rs`. `S` is the app state the callback casts
+/// to, just as with [`rune::Tx::open_folder`].
+pub fn pick_folder<S: 'static>(
+    tx: &mut Tx,
+    on_answer: impl FnOnce(&mut S, Result<Option<PathBuf>, String>) + 'static,
+) {
+    tx.open_folder(folder_options(), move |s, result, _| on_answer(s, folder_outcome(result)));
 }
 
 /// Makes the folder a git repository when it is not one yet.
@@ -165,5 +178,16 @@ mod tests {
     #[test]
     fn names_a_folder_by_its_last_part() {
         assert_eq!(name(Path::new("/a/b/demo")), "demo");
+    }
+
+    #[test]
+    fn folder_dialog_maps_cancel_selection_and_failure() {
+        assert_eq!(folder_outcome(Ok(None)), Ok(None));
+        let picked = PathBuf::from("/work/project");
+        assert_eq!(folder_outcome(Ok(Some(picked.clone()))), Ok(Some(picked)));
+        assert!(folder_outcome(Err(rune::FileDialogError("no portal".into()))).is_err());
+        let options = folder_options();
+        assert_eq!(options.title, "Open a folder in Lumo");
+        assert!(options.filters.is_empty() && options.file_name.is_none());
     }
 }
