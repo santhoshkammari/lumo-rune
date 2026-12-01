@@ -15,6 +15,7 @@ struct DashView: View {
     @State private var open: DashTask?
     @State private var undo: DashTask?
     @State private var capturing = false
+    @FocusState private var searching: Bool
 
     static let kinds = [("today", "Today", "sun.max"), ("quick", "Quick", "bolt"), ("anytime", "Anytime", "tray")]
 
@@ -76,7 +77,10 @@ struct DashView: View {
                 if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { bottomBar }
             }
         }
-        .toolbar(.hidden, for: .tabBar)
+        // Like a chat: the tab bar stays until you start typing, then the box takes its place.
+        .toolbar(searching || capturing ? .hidden : .visible, for: .tabBar)
+        .animation(.snappy, value: searching)
+        .scrollDismissesKeyboard(.interactively)
         .animation(.snappy, value: capturing)
         .sheet(item: $open) { t in
             TaskDetail(task: t, archived: archive, saved: { await load() }, finish: { await finish(t) })
@@ -115,7 +119,7 @@ struct DashView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Slack.muted)
                     TextField(archive ? "Search done tasks" : "Search tasks", text: $query)
-                        .submitLabel(.search).foregroundStyle(Slack.strong)
+                        .submitLabel(.search).foregroundStyle(Slack.strong).focused($searching)
                     if !query.isEmpty {
                         Button("Clear", systemImage: "xmark.circle.fill") { query = "" }
                             .labelStyle(.iconOnly).foregroundStyle(Slack.muted)
