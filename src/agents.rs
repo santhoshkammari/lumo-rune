@@ -65,7 +65,7 @@ pub struct Catalog {
     pub models: Vec<(ModelRef, String)>,
     /// Reasoning efforts per "provider/model".
     pub efforts: std::collections::HashMap<String, Vec<String>>,
-    /// Native input modalities per "provider/model", from /api/model capabilities.
+    /// Native input modalities per "provider/model" (also used by the drop overlay label).
     pub inputs: std::collections::HashMap<String, Vec<String>>,
 }
 
@@ -89,7 +89,8 @@ pub fn load_catalog(server: Server) -> Catalog {
         .collect();
     let inputs = model_list.iter()
         .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
-            m["inputs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()))
+            m["inputs"].as_array().or_else(|| m["capabilities"]["input"].as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()))
         .collect();
     Catalog { agents, models, efforts, inputs }
 }
