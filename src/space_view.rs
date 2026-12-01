@@ -286,7 +286,14 @@ fn channel_view(s: &State, k: &Kit) -> El {
     };
     let title = if ch.dm { format!("@{}", ch.name.trim_start_matches("dm-")) } else { format!("#{}", ch.name) };
     let sub = if !ch.topic.is_empty() { ch.topic.clone() } else { format!("Agents: {}", s.cache.channel_agents) };
+    let sources: Vec<String> = ws.board.messages.iter()
+        .flat_map(|m| crate::rich::image_sources(&m.body))
+        .take(24)
+        .collect();
     let mut list = col().w_full().pb(12.0);
+    if let Some(g) = crate::media::gallery(&sources, "channel-gallery", k) {
+        list = list.child(g.px(18.0).pt(8.0).pb(8.0));
+    }
     if ws.board.messages.is_empty() {
         list = list.child(empty("No messages yet", "Say something, or tag an agent with @name.", k));
     }

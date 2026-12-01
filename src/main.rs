@@ -25,6 +25,7 @@ mod theme;
 mod providers;
 mod reply_image;
 mod rich;
+mod media;
 mod serve;
 mod session;
 mod space;
@@ -148,6 +149,10 @@ pub struct State {
     talk_stop: routing::StopGate,
     talk_stopping: Vec<String>,
     peeked: Option<rich::Peek>,
+    /// The image open in the lightbox, with its gallery strip.
+    viewing: Option<media::Viewing>,
+    /// Zoom and pan of the open lightbox.
+    zoom: rune_kit::ImageZoom,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
     /// The Ctrl+K search, while open.
@@ -355,6 +360,8 @@ impl State {
             talk_stop: routing::StopGate::default(),
             talk_stopping: Vec::new(),
             peeked: None,
+            viewing: None,
+            zoom: rune_kit::ImageZoom::new(),
             ctx: None,
             palette: None,
             toast: None,
@@ -974,7 +981,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.refresh_job.cancel();
     s.refresh();
     s.ov.setup(waker.clone(), false);
-    rich::setup(waker.clone());
+    media::setup(waker.clone());
     s.ws.set_waker(waker);
     s.sync();
 }
@@ -986,9 +993,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.toast.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(3)) {
         s.toast = None;
         changed = true;
-    }    changed |= agents::poll(s, now, tx);
-    s.talk_stop.observe(Instant::now(), s.talk_busy());
-    changed |= palette::poll(s);
+    }
+    changed |= media::poll(s, now, tx);    changed |= agents::poll(s, now, tx);
+    s.talk_stop.observe(Instant::now(), s.talk_busy());    changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
         if key == s.talk_key && s.has_repo() {
             s.talk = convo::load(&s.talk_store(), &key);

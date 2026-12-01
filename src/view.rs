@@ -1438,6 +1438,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.ws.space == crate::space::Space::Agents {
         overlays.extend(agents_overlays(s, cx));
     }
+    overlays.extend(crate::media::viewer(s, k, cx));
 
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
