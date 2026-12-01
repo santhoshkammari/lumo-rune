@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::agents::{Menu, SessionAction, Status};
-use crate::chat::{Child, Kind, Suggest};
-use rune::{Align, Side, Tx};
+use crate::chat::{Chat, Child, CommandItem, Kind, Suggest};
+use rune::{Align, Key, KeyEvent, Side, Tx};
 use session_view::TimelineHost;
 
 /// Menu lists stay bounded so a paint never walks a huge catalogue.
@@ -99,8 +99,56 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
             .on_drop_hover(crate::dropzone::hover))
 }
 
+/// The muted hint at a command row's end: its description, then its shortcut trail.
+fn command_hint(item: &CommandItem) -> String {
+    let keys = item.keys.join(" ");
+    match (!item.description.is_empty(), !keys.is_empty()) {
+        (true, true) => format!("{}  {}", item.description, keys),
+        (true, false) => item.description.clone(),
+        (false, true) => keys,
+        (false, false) => String::new(),
+    }
+}
+
+/// The slash rows for a query, with the lit row id resolved from the caret state.
+fn command_rows(chat: &Chat, query: &str, active: &crate::chat::CommandActive) -> (Vec<CommandItem>, Option<String>) {
+    let rows = Chat::rank_commands(&Chat::command_items(&chat.commands), query);
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let lit = active.resolve(&ids);
+    (rows, lit)
+}
+
+/// Keys for the commands menu's own search field: arrows wrap, Tab/Enter picks
+/// over the written draft, and Backspace on an empty search backs out.
+fn slash_search_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape || (ev.key == Key::Backspace && s.oc.slash_search.text.is_empty()) {
+        s.oc.menu = None;
+        s.oc.command_active.clear();
+        tx.instant();
+        return true;
+    }
+    let (rows, _) = command_rows(&s.oc.chat, &s.oc.slash_search.text, &s.oc.command_active);
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    match ev.key {
+        Key::Up | Key::Down => {
+            if s.oc.command_active.step(&ids, ev.key == Key::Down).is_some() {
+                tx.instant();
+            }
+            true
+        }
+        Key::Enter | Key::Tab => {
+            if let Some(id) = s.oc.command_active.resolve(&ids) {
+                s.oc.pick_command_item(&id, true);
+                tx.instant();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The inline picker shown while the draft starts with `/` or contains `@`.
-/// Empty hits render nothing, so the composer is never covered by a dead card.
+/// It carries a label, an empty state and muted shortcut trails; @ rows are unchanged.
 fn suggestion_view(s: &State, k: &Kit) -> Option<El> {
     let oc = &s.oc;
     let suggest = oc.chat.suggestions.as_ref()?;
@@ -110,10 +158,15 @@ fn suggestion_view(s: &State, k: &Kit) -> Option<El> {
     match suggest {
         Suggest::Slash { needle } => {
             title = "Commands";
-            for cmd in oc.chat.command_hits(needle).into_iter().take(SUGGEST_CAP) {
-                let name = cmd.name.clone();
-                list = list.child(menu_row(format!("/{}", name), cmd.description.clone(), false,
-                    format!("oc-sug-cmd-{count}"), k, move |s: &mut State| s.oc.pick_command(&name)));
+            let (rows, lit) = command_rows(&oc.chat, needle, &oc.command_active);
+            if rows.is_empty() {
+                list = list.child(caption("No matching items", k).px(10.0).py(6.0));
+            }
+            for item in rows.into_iter().take(SUGGEST_CAP) {
+                let id = item.id.clone();
+                let on = lit.as_deref() == Some(id.as_str());
+                list = list.child(menu_row(format!("/{}", item.name), command_hint(&item), on,
+                    format!("oc-sug-cmd-{count}"), k, move |s: &mut State| s.oc.pick_command(&id)));
                 count += 1;
             }
         }
@@ -128,7 +181,9 @@ fn suggestion_view(s: &State, k: &Kit) -> Option<El> {
             }
         }
     }
-    if count == 0 {
+    // An @ with no hits leaves the composer alone; a slash with no hits still
+    // shows its labelled card with an explicit empty state instead of dead rows.
+    if count == 0 && matches!(suggest, Suggest::At { .. }) {
         return None;
     }
     let card = col()
@@ -294,14 +349,24 @@ fn menu_content(s: &State, m: Menu, k: &Kit) -> El {
             ));
         }
         Menu::Slash => {
-            let needle = oc.slash_search.text.to_lowercase();
+            let needle = oc.slash_search.text.clone();
             c = c.child(TextInput::new(&oc.slash_search).placeholder("Search commands")
-                .on_edit(|s: &mut State| &mut s.oc.slash_search).build(k).key("oc-slash-search"));
+                .on_edit(|s: &mut State| {
+                    s.oc.command_active.clear();
+                    &mut s.oc.slash_search
+                })
+                .on_key(slash_search_key)
+                .build(k).key("oc-slash-search"));
+            let (rows, lit) = command_rows(&oc.chat, &needle, &oc.command_active);
             let mut list = col().w_full().gap(1.0);
-            for (i, cmd) in oc.chat.command_hits(&needle).into_iter().take(MENU_CAP).enumerate() {
-                let name = cmd.name.clone();
-                list = list.child(menu_row(format!("/{}", name), cmd.description.clone(), false,
-                    format!("oc-sug-cmd-{i}"), k, move |s: &mut State| s.oc.pick_command(&name)));
+            if rows.is_empty() {
+                list = list.child(caption("No matching items", k).px(10.0).py(6.0));
+            }
+            for (i, item) in rows.into_iter().take(MENU_CAP).enumerate() {
+                let id = item.id.clone();
+                let on = lit.as_deref() == Some(id.as_str());
+                list = list.child(menu_row(format!("/{}", item.name), command_hint(&item), on,
+                    format!("oc-sug-cmd-{i}"), k, move |s: &mut State| s.oc.pick_command_item(&id, true)));
             }
             c = c.child(list.scroll(ScrollSpec::default()).max_h(320.0));
         }

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use opencode_kit::client::{PathAttachment, Prompt, Server, UploadError, message_id};
+use opencode_kit::client::{EventHub, Incoming, PathAttachment, Prompt, Server, UploadError, message_id};
+
 use opencode_kit::model::{
     Attachment, AttachmentInput, Delivery, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
 
@@ -20,7 +21,7 @@ use session_view::composer::attachments::{from_path, head, mime_for, name_of, na
 use session_view::TimelineHost;
 
 use crate::State;
-use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::chat::{self, Chat, Choice, CommandActive, CommandItem, Kind, SlashAction, Suggest};
 use crate::uploads;
 use crate::composer_mode::{self, Effect, Event, Mode};
 use crate::chat_keys::{ChatKey, chat_key};
@@ -205,10 +206,15 @@ pub struct Oc {
     /// Search buffer for the prompt-history popover's pinned field (visual state only).
     pub history_search: TextEdit,
     pub suggestion_sel: usize,
+    /// Which slash row is lit: the first until keys or the pointer choose one.
+    pub command_active: CommandActive,
     pub hovered_subagent: Option<String>,
     child_parent: Option<String>,
     media_ready: bool,
-    commands_load: Latest<Vec<chat::Command>>,
+    commands_load: Latest<(String, Vec<chat::Command>)>,
+    event_waker: Option<Waker>,
+    command_hub: Option<EventHub>,
+    command_events: Option<(String, std::sync::mpsc::Receiver<Incoming>)>,
     choices_load: Latest<Vec<Choice>>,
     history_load: Latest<(Vec<String>, Vec<String>)>,
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
@@ -261,10 +267,14 @@ impl Default for Oc {
             at_search: TextEdit::new(""),
             history_search: TextEdit::new(""),
             suggestion_sel: 0,
+            command_active: CommandActive::default(),
             hovered_subagent: None,
             child_parent: None,
             media_ready: false,
             commands_load: Latest::default(),
+            event_waker: None,
+            command_hub: None,
+            command_events: None,
             choices_load: Latest::default(),
             history_load: Latest::default(),
             children_load: Latest::default(),
@@ -534,6 +544,7 @@ fn talk_fp(t: &Transcript) -> TalkFp {
 
 impl Oc {
     pub fn set_waker(&mut self, w: Waker) {
+        self.event_waker = Some(w.clone());
         self.list_load.set_waker(w.clone());
         self.talk_load.set_waker(w.clone());
         self.made.set_waker(w.clone());
@@ -566,14 +577,52 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
     server.read(path).map(|v| Chat::parse_choices(&v, kind)).unwrap_or_default()
 }
 
-    /// Loads slash commands and @ choices once, off-thread; the catalogs are small and cached.
+    /// Directory the slash catalog is scoped to: the active session's folder.
+    fn command_dir(&self) -> String {
+        self.current().map(|c| c.directory.clone()).unwrap_or_default()
+    }
+
+    /// Fetches `/api/command` for the active directory when it changes or a
+    /// `command.updated` event invalidated the mark. A locationless catalog is
+    /// still fetched for a draft with no session yet.
+    fn sync_commands(&mut self) {
+        if self.commands_load.is_pending() {
+            return;
+        }
+        let Some(server) = self.server.clone() else { return };
+        let dir = self.command_dir();
+        if !self.chat.commands_dirty && self.chat.commands_dir.as_deref() == Some(dir.as_str()) {
+            return;
+        }
+        self.chat.commands_dir = Some(dir.clone());
+        self.chat.commands_dirty = false;
+        self.commands_load.request((server, dir), |(server, dir)| {
+            let list = if dir.is_empty() {
+                server.read("/api/command").map(|v| Chat::parse_commands(&v)).unwrap_or_default()
+            } else {
+                let path = format!("/api/command?location%5Bdirectory%5D={}", opencode_search::query::percent_encode(&dir));
+                server.read(&path).map(|v| Chat::parse_commands(&v)).unwrap_or_default()
+            };
+            (dir, list)
+        });
+    }
+
+    /// Opens one `command.updated` subscription on the server's shared event stream.
+    fn watch_command_events(&mut self) {
+        let (Some(server), Some(wake)) = (self.server.clone(), self.event_waker.clone()) else { return };
+        if self.command_hub.as_ref().is_some_and(|hub| hub.base() == server.base) {
+            return;
+        }
+        let hub = EventHub::start(server.clone(), Duration::from_secs(45));
+        let rx = hub.subscribe_to("command.updated", wake);
+        self.command_events = Some((server.base.clone(), rx));
+        self.command_hub = Some(hub);
+    }
+
+    /// Loads slash commands for the active directory and @ choices once, off-thread.
     pub fn ensure_extras(&mut self) {
         let Some(server) = self.server.clone() else { return };
-        if self.chat.commands_at.is_none() && !self.commands_load.is_pending() {
-            self.commands_load.request(server.clone(), |s| {
-                s.read("/api/command").map(|v| Chat::parse_commands(&v)).unwrap_or_default()
-            });
-        }
+        self.sync_commands();
         if self.chat.choices_at.is_none() && !self.choices_load.is_pending() {
             self.choices_load.request(server, |s| {
                 let mut out = Self::choice_list(&s, "/api/agent", Kind::Agent);
@@ -601,15 +650,84 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         });
     }
 
-    pub fn pick_command(&mut self, name: &str) {
+    /// Picks a row from the inline slash popover.
+    pub fn pick_command(&mut self, id: &str) {
+        self.pick_command_item(id, false);
+    }
+
+    /// Picks a row inline or from the commands menu: no-arg builtins run locally,
+    /// every other row fills `/name ` (caret after the space), before a menu draft.
+    pub fn pick_command_item(&mut self, id: &str, menu: bool) {
         self.menu = None;
-        if name == "clear" {
-            let dir = self.current().map(|c| c.directory.clone()).unwrap_or_default();
-            self.new_session(dir);
+        let items = Chat::command_items(&self.chat.commands);
+        let Some(item) = items.iter().find(|i| i.id == id) else {
+            // An unlisted local command such as /clear still fills as before.
+            if id != "clear" {
+                self.insert_slash(&format!("/{id} "));
+            }
+            self.chat.suggestions = None;
+            self.command_active.clear();
             return;
+        };
+        let draft = self.edit.text.clone();
+        match Chat::pick_action(item, menu, &draft) {
+            SlashAction::Run(builtin) => self.run_builtin(builtin),
+            SlashAction::Insert(text) => self.insert_slash(&text),
         }
-        self.edit = TextEdit::new(format!("/{name} "));
+        self.chat.suggestions = None;
+        self.command_active.clear();
+        self.suggestion_sel = 0;
+    }
+
+    fn insert_slash(&mut self, text: &str) {
+        self.edit = TextEdit::new(text.to_owned());
+        let caret = self.edit.text.len();
+        self.edit.set_caret(caret);
         self.edit.focused = true;
+    }
+
+    /// Runs a no-arg builtin locally where Lumo has the action; otherwise the
+    /// filled `/name ` goes to the server on send.
+    fn run_builtin(&mut self, id: &'static str) {
+        match id {
+            "new" | "clear" => {
+                let dir = self.command_dir();
+                self.new_session(dir);
+            }
+            "undo" | "redo" => {
+                if let (Some(server), Some(session)) = (self.server.clone(), self.active.clone()) {
+                    let path = format!("/api/session/{session}/{id}");
+                    let _ = server.write("POST", &path, Some(serde_json::json!({})));
+                }
+            }
+            "compact" => {
+                if let (Some(server), Some(session)) = (self.server.clone(), self.active.clone()) {
+                    let _ = server.compact(&session);
+                }
+            }
+            "terminal" => {
+                self.edit.insert("!");
+                self.edit.focused = true;
+            }
+            "model" => self.toggle_menu(Menu::Model),
+            _ => self.insert_slash(&format!("/{id} ")),
+        }
+    }
+
+    /// Runs an argument-taking builtin on send, with the trimmed words. `false`
+    /// leaves the `/name args` to the server.
+    fn run_slash_command(&mut self, id: &'static str, args: &str) -> bool {
+        let words = args.trim();
+        match id {
+            "agent" if !words.is_empty() => {
+                let Some(agent) = self.agent_ids().into_iter().find(|a| a.eq_ignore_ascii_case(words)) else {
+                    return false;
+                };
+                self.set_agent(agent);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn pick_choice(&mut self, c: &Choice) {
@@ -1035,6 +1153,25 @@ fn handle_picked_files(oc: &mut Oc, result: FileDialogFilesResult, focus: bool) 
     }
 }
 
+/// Drains `command.updated` events: a matching location or a locationless one drops the
+/// cached directory so `sync_commands` refetches on this frame or the next `/` open.
+fn drain_command_events(oc: &mut Oc) -> bool {
+    let Some((base, rx)) = oc.command_events.take() else { return false };
+    let mut changed = false;
+    for msg in rx.try_iter() {
+        if let Incoming::Event { ty, data } = msg
+            && ty == "command.updated"
+        {
+            let dir = data["eventLocation"]["directory"].as_str();
+            oc.chat.invalidate_commands(dir);
+            changed = true;
+        }
+    }
+    oc.command_events = Some((base, rx));
+    changed
+
+}
+
 /// Takes finished loads and refreshes on a timer: the open session every second while it
 /// works, the list every three seconds.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -1049,6 +1186,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 wire_media(&mut s.ov.media, &mut oc.media_ready, &server);
                 oc.server = Some(server);
+                oc.watch_command_events();
                 oc.list = list;
                 oc.needs = needs;
                 oc.ensure_extras();
@@ -1085,10 +1223,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         oc.catalog = c;
         changed = true;
     }
-    if let Some(c) = oc.commands_load.take() {
-        oc.chat.commands = c;
-        oc.chat.commands_at = Some(Instant::now());
-        changed = true;
+    if let Some((dir, list)) = oc.commands_load.take() {
+        // A result for a directory we've since left is stale; keep the old catalog.
+        if oc.chat.commands_dir.as_deref() == Some(dir.as_str()) {
+            oc.chat.commands = list;
+            oc.chat.commands_at = Some(Instant::now());
+            changed = true;
+        }
     }
     if let Some(c) = oc.choices_load.take() {
         oc.chat.choices = c;
@@ -1214,9 +1355,15 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if oc.children_at.elapsed() > Duration::from_secs(4) && !oc.children_load.is_pending() {
             oc.refresh_children();
         }
-        if oc.chat.commands_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300))
-            || oc.chat.choices_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300)) {
+        changed |= drain_command_events(oc);
+        oc.sync_commands();
+        // The TTL is only a safety net; `command.updated` and a directory change
+        // are what actually invalidate the catalog.
+        if oc.chat.commands_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300)) {
             oc.chat.commands_at = None;
+            oc.chat.commands_dir = None;
+        }
+        if oc.chat.choices_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300)) {
             oc.chat.choices_at = None;
             oc.ensure_extras();
         }
@@ -1248,12 +1395,25 @@ fn move_selection(sel: &mut usize, down: bool, count: usize) {
 }
 
 /// The active suggestion as (is_slash, id), or None when the list has no hit at the cursor.
-fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
-    match chat.suggestions.as_ref()? {
-        Suggest::Slash { needle } => chat.command_hits(needle)
-            .get(sel).map(|cmd| (true, cmd.name.clone())),
-        Suggest::At { needle, .. } => chat.choice_hits(needle)
-            .get(sel).map(|choice| (false, choice.id.clone())),
+/// The fuzzy-ranked rows for an open inline slash query.
+fn slash_rows(chat: &Chat, needle: &str) -> Vec<CommandItem> {
+    Chat::rank_commands(&Chat::command_items(&chat.commands), needle)
+}
+
+fn slash_ids(rows: &[CommandItem]) -> Vec<String> {
+    rows.iter().map(|r| r.id.clone()).collect()
+}
+
+/// The lit row as (is_slash, id). A slash row holds its chosen id while the
+/// results keep it, otherwise the first ranked row is lit.
+fn active_suggestion(oc: &Oc) -> Option<(bool, String)> {
+    match oc.chat.suggestions.as_ref()? {
+        Suggest::Slash { needle } => {
+            let ids = slash_ids(&slash_rows(&oc.chat, needle));
+            oc.command_active.resolve(&ids).map(|id| (true, id))
+        }
+        Suggest::At { needle, .. } => oc.chat.choice_hits(needle)
+            .get(oc.suggestion_sel).map(|choice| (false, choice.id.clone())),
     }
 }
 
@@ -1369,6 +1529,7 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if e.key == Key::Escape && s.oc.chat.suggestions.is_some() {
         s.oc.chat.suggestions = None;
+        s.oc.command_active.clear();
         return true;
     }
     if shell_key(s, e) {
@@ -1548,6 +1709,17 @@ impl ComposerHost for State {
         }
         self.oc.chat.update_suggestions(&text, caret);
         self.oc.suggestion_sel = 0;
+        // A changed query follows the first row again, as Desktop's list does,
+        // until keys or the pointer choose one.
+        let needle = match &self.oc.chat.suggestions {
+            Some(Suggest::Slash { needle }) => Some(needle.clone()),
+            _ => None,
+        };
+        self.oc.command_active = match needle {
+            Some(needle) => slash_rows(&self.oc.chat, &needle)
+                .first().map(|r| CommandActive::First(r.id.clone())).unwrap_or_default(),
+            None => CommandActive::default(),
+        };
     }
     fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
         session_view::dock::face(self, p)
@@ -1607,6 +1779,21 @@ impl ComposerHost for State {
             self.oc.new_session(dir);
             return;
         }
+        // `/name args` naming a local arg command runs with the trimmed words;
+        // anything else keeps going to the server as a slash command.
+        if let Some((name, args)) = chat::Chat::slash(&text)
+            && let Some(builtin) = chat::Chat::builtin_by_name(&name)
+            && builtin.args
+            && self.oc.run_slash_command(builtin.id, &args)
+        {
+            let focused = self.oc.edit.focused;
+            self.oc.edit = TextEdit::new("");
+            self.oc.edit.focused = focused;
+            self.oc.chat.suggestions = None;
+            self.oc.command_active.clear();
+            return;
+        }
+
         let busy = self.oc.busy();
         let mode = self.oc.routing.mode;
         let target = routing::delivery_target(
@@ -1683,6 +1870,7 @@ impl ComposerHost for State {
         self.oc.edit = TextEdit::new("");
         self.oc.edit.focused = focused;
         self.oc.chat.suggestions = None;
+        self.oc.command_active.clear();
         let ticket = self.oc.routing.outbox.track(PendingSend {
             ticket: 0,
             session: id.clone(),
@@ -1768,19 +1956,32 @@ impl ComposerHost for State {
             return true;
         }
         if self.oc.chat.suggestions.is_some() && (ev.key == Key::Up || ev.key == Key::Down) {
-            let n = match &self.oc.chat.suggestions {
-                Some(Suggest::Slash { needle }) => self.oc.chat.command_hits(needle).len(),
-                Some(Suggest::At { needle, .. }) => self.oc.chat.choice_hits(needle).len(),
-                None => 0,
+            let slash_needle = match &self.oc.chat.suggestions {
+                Some(Suggest::Slash { needle }) => Some(needle.clone()),
+                _ => None,
             };
-            if n > 0 {
-                move_selection(&mut self.oc.suggestion_sel, ev.key == Key::Down, n);
+            let handled = if let Some(needle) = slash_needle {
+                let ids = slash_ids(&slash_rows(&self.oc.chat, &needle));
+                self.oc.command_active.step(&ids, ev.key == Key::Down).is_some()
+            } else {
+                let n = match &self.oc.chat.suggestions {
+                    Some(Suggest::At { needle, .. }) => self.oc.chat.choice_hits(needle).len(),
+                    _ => 0,
+                };
+                if n > 0 {
+                    move_selection(&mut self.oc.suggestion_sel, ev.key == Key::Down, n);
+                    true
+                } else {
+                    false
+                }
+            };
+            if handled {
                 tx.instant();
                 return true;
             }
         }
         if self.oc.chat.suggestions.is_some() && (ev.key == Key::Enter || ev.key == Key::Tab) {
-            let picked = active_suggestion(&self.oc.chat, self.oc.suggestion_sel);
+            let picked = active_suggestion(&self.oc);
             if let Some((slash, id)) = picked {
                 apply_pick(&mut self.oc, slash, &id);
                 tx.instant();
