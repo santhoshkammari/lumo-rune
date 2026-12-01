@@ -83,7 +83,7 @@ pub fn skills() -> Response {
 }
 
 pub fn usage() -> Response {
-    Response::from_result(work::usage(()).map(|list| {
+    Response::from_result(crate::fuel::load(()).map(|list| {
         json!(list
             .iter()
             .map(|u| json!({
