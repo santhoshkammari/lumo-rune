@@ -25,6 +25,7 @@ mod rich;
 mod serve;
 mod session;
 mod space;
+mod suggest;
 mod tools;
 mod view;
 mod work;
