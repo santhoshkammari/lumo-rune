@@ -269,14 +269,15 @@ impl Chat {
         self.choices.iter().filter(|c| n.is_empty() || c.label.to_lowercase().contains(&n)).collect()
     }
 
-    /// A composer chip id, matching session-view so the remove button the composer
-    /// renders finds the file it was drawn for.
-    pub fn identity(a: &Attachment) -> String {
-        match &a.media {
-            Some(hash) => format!("{:x}:{hash}", std::ptr::from_ref(a) as usize),
-            None => format!("{:x}:{}", a.bytes.as_ptr() as usize, a.bytes.len()),
-        }
+    /// The id the shared composer chips emit for a file: byte address and length, or its
+    /// media ref. This must agree with session_view::images::identity, since that is the
+    /// key a chip's X sends back through composer_remove_attachment.
+    pub fn chip_identity(a: &Attachment) -> String {
+        session_view::images::identity(a)
     }
+
+    /// Legacy alias used by the inline attachment path.
+    pub fn identity(a: &Attachment) -> String { Self::chip_identity(a) }
 
     /// Adds a file unless it is a byte-identical duplicate or exceeds MAX_BYTES.
     /// Identity is the file bytes, not its name, MIME and length: two files with
@@ -294,16 +295,14 @@ impl Chat {
 
     /// Adds a path reference unless that path is already queued.
     pub fn add_path(&mut self, p: PathAttachment) -> bool {
-        if self.paths.iter().any(|x| x.path == p.path) {
-            return false;
-        }
+        if self.paths.iter().any(|x| x.path == p.path) { return false; }
         self.paths.push(p);
         true
     }
 
-    /// Drops the file with this chip id, if present.
+    /// Drops the file whose chip id this is, if present.
     pub fn remove_file(&mut self, identity: &str) {
-        self.files.retain(|f| Self::identity(f) != identity);
+        self.files.retain(|f| Self::chip_identity(f) != identity);
     }
 
     /// Drops the path reference with this path, if present.
@@ -495,6 +494,7 @@ mod tests {
         // The chip id matches session-view identity, so the composer remove button
         // lands on the file the person clicked.
         let id = Chat::identity(&a);
+        assert_eq!(Chat::chip_identity(&a), id);
         assert_eq!(id, format!("{:x}:{}", a.bytes.as_ptr() as usize, a.bytes.len()));
         c.remove_file(&id);
         assert_eq!(c.files.len(), 1);
@@ -537,6 +537,7 @@ mod tests {
         assert!(c.add_path(p.clone()));
         c.remove_path("/tmp/a.png");
         assert!(c.paths.is_empty());
+
     }
 
     #[test]
@@ -599,5 +600,55 @@ mod tests {
         assert_eq!(w.skills[0].id, "review");
         assert_eq!(w.files.len(), 1);
         assert_eq!(w.files[0].uri, "file:///tmp/a.png");
+    }
+
+    #[test]
+    fn chip_removal_uses_upstream_byte_identity() {
+        let mut c = Chat::default();
+        let a = att("same.txt", "text/plain", 4);
+        // Same name, mime and length, but different bytes: the shared chips give these two
+        // different ids, so a click on one X must not remove both (nor nothing at all).
+        let b = Attachment {
+            name: "same.txt".into(),
+            mime: "text/plain".into(),
+            bytes: Arc::from(vec![9u8; 4]),
+            media: None,
+        };
+        let id_a = session_view::images::identity(&a);
+        let id_b = session_view::images::identity(&b);
+        assert_ne!(id_a, id_b);
+        assert!(c.add_file(a));
+        assert!(c.add_file(b));
+        assert_eq!(c.files.len(), 2);
+
+        c.remove_file(&id_a);
+        assert_eq!(c.files.len(), 1);
+        assert_eq!(session_view::images::identity(&c.files[0]), id_b);
+        c.remove_file(&id_b);
+        assert!(c.files.is_empty());
+    }
+
+    #[test]
+    fn dedupe_is_by_bytes_not_filename() {
+        let mut c = Chat::default();
+        let a = att("a.txt", "text/plain", 4);
+        assert!(c.add_file(a.clone()));
+        // Same bytes under a different name are the same attachment upstream.
+        assert!(!c.add_file(Attachment { name: "b.txt".into(), ..a.clone() }));
+        assert_eq!(c.files.len(), 1);
+    }
+
+    #[test]
+    fn sends_only_the_files_left_after_removal() {
+        let mut c = Chat::default();
+        let keep = att("keep.txt", "text/plain", 3);
+        let drop = att("drop.txt", "text/plain", 5);
+        let drop_id = session_view::images::identity(&drop);
+        assert!(c.add_file(keep.clone()));
+        assert!(c.add_file(drop));
+        c.remove_file(&drop_id);
+        let sent = c.take_files();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(session_view::images::identity(&sent[0]), session_view::images::identity(&keep));
     }
 }
