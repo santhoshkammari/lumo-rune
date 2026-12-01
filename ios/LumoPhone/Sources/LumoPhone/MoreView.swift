@@ -45,7 +45,9 @@ struct ConnectionsView: View {
                 Button("Add Connection", systemImage: "plus.circle.fill") { adding = true }
             }
         }
-        .navigationTitle("Connections")
+        .scrollContentBackground(.hidden)
+        .slackCanvas()
+        .navigationTitle("Workspaces")
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
     }
@@ -60,79 +62,72 @@ struct ConnectionsView: View {
     }
 }
 
-struct ChatView: View {
-    @Environment(AppModel.self) private var model
-    @State private var generation = 0
-
-    var body: some View {
-        let lumo = model.lumo
-        let generation = generation
-        ConversationView(
-            placeholder: "Ask Lumo anything",
-            style: .bubbles,
-            load: {
-                let notes: [Note] = try await lumo.get("/api/chat")
-                return notes.enumerated().map { ChatLine(id: "\(generation)-\($0.offset)", author: $0.element.author, body: $0.element.body, at: $0.element.at ?? 0) }
-            },
-            send: { text in let _: [Note] = try await lumo.post("/api/chat", ["body": text]) }
-        )
-        .id(generation)
-        .navigationTitle("Lumo")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            Button("New chat", systemImage: "square.and.pencil") {
-                Task {
-                    try? await lumo.run("/api/chat/new")
-                    self.generation += 1
-                }
-            }
-        }
-    }
-}
-
 /// Board agents: each one runs as its own OpenCode agent, model and reasoning effort.
+/// Tap an agent to message it; the info button edits it.
 struct MembersView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: Member?
     @State private var adding = false
+    @State private var opened: Channel?
+    @State private var opening: String?
+    @State private var error: String?
 
     var body: some View {
-        List {
-            Section {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if let error { ErrorPill(text: error).padding(.horizontal) }
                 ForEach(model.agents) { m in
-                    Button { editing = m } label: { AgentRow(member: m) }
+                    HStack(spacing: 0) {
+                        Button { Task { await open(m.handle) } } label: { AgentRow(member: m, busy: opening == m.handle) }
+                            .buttonStyle(.plain)
+                            .disabled(opening != nil)
+                        Button { editing = m } label: {
+                            Image(systemName: "info.circle").font(.title3).foregroundStyle(Slack.muted).frame(width: 48, height: 56)
+                        }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Edit \(m.display)")
+                    }
+                    .padding(.leading, 16).padding(.trailing, 4)
                 }
-            } footer: {
-                Text("Tag @handle in any channel or DM it. Each agent keeps its own session per channel.")
+                AddRow(title: "Add teammates") { adding = true }
+                Text("Tag @handle in any channel, or tap an agent to DM it. Each agent keeps its own session per channel.")
+                    .font(.footnote).foregroundStyle(Slack.muted).padding(16)
             }
         }
+        .slackCanvas()
         .navigationTitle("Agents")
-        .toolbar {
-            Button("New agent", systemImage: "plus") { adding = true }
-        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("New agent", systemImage: "plus") { adding = true } }
         .refreshable { await model.refresh() }
+        .navigationDestination(item: $opened) { ChannelScreen(channel: $0) }
         .sheet(item: $editing) { AgentEditor(member: $0) }
         .sheet(isPresented: $adding) { AgentEditor(member: nil) }
+    }
+
+    private func open(_ handle: String) async {
+        opening = handle
+        defer { opening = nil }
+        do { opened = try await model.dm(with: handle); error = nil } catch { self.error = error.localizedDescription }
     }
 }
 
 struct AgentRow: View {
     let member: Member
+    var busy = false
 
     var body: some View {
         HStack(spacing: 12) {
-            Avatar(name: member.handle, size: 40)
+            Avatar(name: member.handle, size: 40).overlay { if busy { ProgressView() } }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(member.display).font(.body.weight(.semibold))
-                    Text("@\(member.handle)").font(.caption).foregroundStyle(.secondary)
+                    Text(member.display.isEmpty ? member.handle : member.display).font(.body.weight(.bold)).foregroundStyle(Slack.strong)
+                    TypeBadge(text: "Agent")
                 }
-                Text(member.runsAs).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text("@\(member.handle) · \(member.runsAs)").font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
             }
-            Spacer()
-            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
         }
+        .padding(.vertical, 8)
         .contentShape(.rect)
     }
 }
@@ -302,33 +297,40 @@ struct SkillsView: View {
             let list: [Skill] = try await model.lumo.get("/api/skills")
             return list
         } content: { skills, _ in
-            let shown = skills.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.description.localizedCaseInsensitiveContains(query) }
-            List {
-                ForEach([false, true], id: \.self) { workflow in
-                    let list = shown.filter { $0.workflow == workflow }
-                    if !list.isEmpty {
-                        Section(workflow ? "Workflows" : "Skills") {
+            let shown = skills.filter { Slackish.matches(query, $0.name, $0.description) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach([false, true], id: \.self) { workflow in
+                        let list = shown.filter { $0.workflow == workflow }
+                        if !list.isEmpty {
+                            Text(workflow ? "Workflows" : "Skills").font(.headline.weight(.bold)).foregroundStyle(Slack.strong)
+                                .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
                             ForEach(list) { s in
                                 HStack(alignment: .top, spacing: 12) {
-                                    IconTile(symbol: workflow ? "arrow.triangle.branch" : "book.closed.fill")
+                                    Image(systemName: workflow ? "arrow.triangle.branch" : "book.closed")
+                                        .font(.system(size: 16, weight: .medium)).foregroundStyle(Slack.tabTint)
+                                        .frame(width: 34, height: 34).background(Slack.chipOn, in: .rect(cornerRadius: 8))
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(s.name).font(.callout.weight(.semibold))
-                                        Text(s.description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                                        Text(s.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
+                                        Text(s.description).font(.subheadline).foregroundStyle(Slack.muted).lineLimit(3)
                                     }
                                 }
+                                .padding(.horizontal, 16).padding(.vertical, 8)
                             }
                         }
                     }
+                    if shown.isEmpty { ContentUnavailableView.search(text: query).padding(.top, 40) }
                 }
             }
-            .searchable(text: $query)
+            .searchable(text: $query, prompt: "Search skills")
         }
+        .slackCanvas()
         .navigationTitle("Skills")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
 struct UsageView: View {
-    @Environment(\.accent) private var accent
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -336,35 +338,49 @@ struct UsageView: View {
             let list: [Usage] = try await model.lumo.get("/api/usage")
             return list
         } content: { usage, _ in
-            List(usage) { u in
-                Section {
-                    if !u.error.isEmpty { Text(u.error).font(.caption).foregroundStyle(.red) }
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 18) {
-                            ForEach(u.windows, id: \.name) { w in
-                                VStack(spacing: 6) {
-                                    Gauge(value: min(w.used, 100), in: 0...100) {
-                                        EmptyView()
-                                    } currentValueLabel: {
-                                        Text("\(Int(w.used))").font(.system(.body, design: .rounded).weight(.bold))
-                                    }
-                                    .gaugeStyle(.accessoryCircularCapacity)
-                                    .tint(w.used > 80 ? Theme.closed : accent)
-                                    Text(w.name).font(.caption.weight(.semibold))
-                                    Text(ago(w.reset).isEmpty ? "" : "resets \(timeLabel(w.reset))").font(.caption2).foregroundStyle(.secondary)
-                                }
-                                .frame(minWidth: 84)
-                            }
-                        }
-                        .padding(.vertical, 4)
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(usage) { u in UsageCard(usage: u) }
+                    if usage.isEmpty {
+                        ContentUnavailableView("No usage yet", systemImage: "gauge.with.needle", description: Text("Limits show up after the first AI call."))
                     }
-                    .scrollIndicators(.hidden)
-                } header: {
-                    HStack { Text(u.provider); Spacer(); Text(u.plan) }
+                }
+                .padding(16)
+            }
+        }
+        .slackCanvas()
+        .navigationTitle("AI usage")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct UsageCard: View {
+    let usage: Usage
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(usage.provider).font(.headline.weight(.bold)).foregroundStyle(Slack.strong)
+                if !usage.plan.isEmpty { TypeBadge(text: usage.plan) }
+                Spacer()
+            }
+            if !usage.error.isEmpty { Text(usage.error).font(.caption).foregroundStyle(.red) }
+            ForEach(usage.windows, id: \.name) { w in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(w.name).font(.subheadline.weight(.semibold)).foregroundStyle(Slack.text)
+                        Spacer()
+                        Text("\(Int(w.used))%").font(.subheadline.monospacedDigit().weight(.bold))
+                            .foregroundStyle(w.used > 80 ? Theme.closed : Slack.strong)
+                    }
+                    ProgressView(value: min(w.used, 100), total: 100).tint(w.used > 80 ? Theme.closed : Slack.send)
+                    if !ago(w.reset).isEmpty {
+                        Text("Resets \(timeLabel(w.reset))").font(.caption).foregroundStyle(Slack.muted)
+                    }
                 }
             }
         }
-        .navigationTitle("AI usage")
+        .slackCard()
     }
 }
 
@@ -379,61 +395,74 @@ struct FuelView: View {
         } content: { (f: Fuel, _) in
             FuelBody(f: f, hours: $hours)
         }
+        .slackCanvas()
         .navigationTitle("Fuel")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
+/// Tokens, calls and models over the last day, week or month, as Slack-style cards.
 struct FuelBody: View {
-    @Environment(\.accent) private var accent
     let f: Fuel
     @Binding var hours: Int
 
     var body: some View {
-        List {
-            Section {
-                Picker("Range", selection: $hours) { Text("24 hours").tag(24); Text("7 days").tag(168); Text("30 days").tag(720) }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
-            }
-            Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Tokens").font(.caption).foregroundStyle(.secondary)
-                    Text(compact(f.tokens)).font(.system(.largeTitle, design: .rounded).weight(.bold))
-                    chart.frame(height: 140)
-                }
-                .padding(.vertical, 6)
-            }
-            Section {
-                LabeledContent("Output tokens", value: compact(f.output))
-                LabeledContent("Calls", value: "\(f.calls)")
-                LabeledContent("Sessions", value: "\(f.sessions)")
-                LabeledContent("Prompts", value: "\(f.prompts)")
-                if f.cost > 0 { LabeledContent("Cost", value: f.cost.formatted(.currency(code: "USD"))) }
-            }
-            if !f.models.isEmpty {
-                Section("Models") {
-                    ForEach(f.models) { m in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(m.model).font(.callout.weight(.medium)).lineLimit(1)
-                                Spacer()
-                                Text(compact(m.tokens)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            ProgressView(value: Double(m.tokens), total: Double(max(f.tokens, 1))).tint(accent)
-                            Text("\(m.calls) calls").font(.caption2).foregroundStyle(.secondary)
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    ForEach([(24, "24 hours"), (168, "7 days"), (720, "30 days")], id: \.0) { h, label in
+                        SlackChip(title: label, on: hours == h) { hours = h }
                     }
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tokens").font(.subheadline).foregroundStyle(Slack.muted)
+                    Text(compact(f.tokens)).font(.system(size: 40, weight: .heavy, design: .rounded)).foregroundStyle(Slack.strong)
+                    chart.frame(height: 140).padding(.top, 6)
+                }
+                .slackCard()
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    stat("text.bubble", "Output tokens", compact(f.output))
+                    stat("bolt", "Calls", "\(f.calls)")
+                    stat("bolt.horizontal.circle", "Sessions", "\(f.sessions)")
+                    stat("paperplane", "Prompts", "\(f.prompts)")
+                    if f.cost > 0 { stat("dollarsign.circle", "Cost", f.cost.formatted(.currency(code: "USD"))) }
+                }
+                if !f.models.isEmpty {
+                    Text("Models").font(.headline.weight(.bold)).foregroundStyle(Slack.strong).padding(.top, 6)
+                    VStack(spacing: 14) {
+                        ForEach(f.models) { m in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(m.model).font(.subheadline.weight(.semibold)).foregroundStyle(Slack.text).lineLimit(1)
+                                    Spacer()
+                                    Text(compact(m.tokens)).font(.subheadline.monospacedDigit()).foregroundStyle(Slack.muted)
+                                }
+                                ProgressView(value: Double(m.tokens), total: Double(max(f.tokens, 1))).tint(Slack.send)
+                                Text(Slackish.plural(m.calls, "call")).font(.caption).foregroundStyle(Slack.muted)
+                            }
+                        }
+                    }
+                    .slackCard()
+                }
             }
+            .padding(16)
         }
+    }
+
+    private func stat(_ symbol: String, _ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 17)).foregroundStyle(Slack.strong)
+            Text(value).font(.title2.weight(.bold)).foregroundStyle(Slack.strong).lineLimit(1).minimumScaleFactor(0.6)
+            Text(title).font(.subheadline).foregroundStyle(Slack.muted)
+        }
+        .slackCard()
     }
 
     private var chart: some View {
         let bars = Array(f.perHour.enumerated())
         return Chart(bars, id: \.offset) { (bar: EnumeratedSequence<[Int]>.Element) in
             BarMark(x: .value("Hour", bar.offset), y: .value("Tokens", bar.element))
-                .foregroundStyle(accent.gradient)
+                .foregroundStyle(Slack.lavender.gradient)
                 .cornerRadius(2)
         }
         .chartXAxis(.hidden)

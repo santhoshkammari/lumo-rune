@@ -53,37 +53,38 @@ struct SlackHeader<Content: View>: View {
 
 /// A tab title in the header ("DMs", "Activity", "More") with the avatar at the right.
 struct HeaderTitle: View {
-    @Environment(AppModel.self) private var model
     let title: String
+    @State private var preferences = false
 
     var body: some View {
         SlackHeader {
             HStack {
                 Text(title).font(.system(size: 30, weight: .heavy)).foregroundStyle(.white).padding(.leading, 10)
                 Spacer()
-                Button { model.drawer = false } label: { MeAvatar(size: 34) }
+                Button { preferences = true } label: { MeAvatar(size: 34) }
                     .buttonStyle(.plain)
                     .padding(6)
-                    .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)), in: .circle)
+                    .glassEffect(.regular.tint(Slack.aubergine.opacity(0.5)).interactive(), in: .circle)
+                    .accessibilityLabel("You")
             }
             .frame(height: 48)
         }
+        .sheet(isPresented: $preferences) { PreferencesView() }
     }
 }
 
-/// The round workspace icon: the Lumo loop on a light disc, ringed like Slack's.
+/// The round workspace icon: the Lumo loop on its own graphite plate, cut to a circle and ringed.
 struct WorkspaceLogo: View {
     var size: CGFloat = 46
 
     var body: some View {
-        ZStack {
-            Circle().fill(.white)
-            LumoMark(size: size * 0.72)
-        }
-        .frame(width: size, height: size)
-        .padding(3)
-        .background(Circle().fill(Color(uiColor: Slack.rgb(0x3A0E3D))))
-        .overlay(Circle().strokeBorder(.white.opacity(0.18)))
+        // The plate's rounded corners fall outside the circle, so scale it up a touch before clipping.
+        LumoMark(size: size * 1.12)
+            .frame(width: size, height: size)
+            .clipShape(.circle)
+            .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+            .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+            .contentShape(.circle)
     }
 }
 
@@ -341,6 +342,8 @@ struct PersonAvatar: View {
     var body: some View {
         if handle == model.meHandle || Theme.isHuman(handle) {
             MeAvatar(size: size)
+        } else if handle == "lumo" {
+            LumoMark(size: size)
         } else {
             Avatar(name: handle, size: size)
         }
@@ -369,7 +372,8 @@ struct SlackMessageRow: View {
     let compact: Bool
 
     private var name: String {
-        if message.author == model.meHandle { return model.meName }
+        if message.author == model.meHandle || Theme.isHuman(message.author) { return model.meName }
+        if message.author == "lumo" { return "Lumo" }
         return model.member(message.author).map { $0.display.isEmpty ? $0.handle : $0.display } ?? message.author
     }
 
@@ -385,6 +389,7 @@ struct SlackMessageRow: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(name).font(.body.weight(.bold)).foregroundStyle(Slack.strong)
                         if model.member(message.author)?.kind == "agent" { TypeBadge(text: "Agent") }
+                        if message.author == "lumo" { TypeBadge(text: "App") }
                         Text(Slackish.clock(message.at)).font(.caption).foregroundStyle(Slack.muted)
                     }
                 }
@@ -431,7 +436,7 @@ extension View {
             switch route {
             case .channel(let c): ChannelScreen(channel: c)
             case .code: CodeView()
-            case .chat: ChatView()
+            case .chat: LumoChatScreen()
             case .dash: DashView()
             case .prs: PRsView()
             case .sessions: AgentsView()
@@ -443,6 +448,14 @@ extension View {
             case .browse: BrowseChannels()
             }
         }
+    }
+
+    /// An outlined, slightly raised card.
+    func slackCard(padding: CGFloat = 14) -> some View {
+        self.padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Slack.raised, in: .rect(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Slack.outline))
     }
 
     /// The near-black Slack canvas behind a screen.

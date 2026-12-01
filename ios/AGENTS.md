@@ -23,7 +23,7 @@ lumo-rune/
       Slack.swift         Slack theme (aubergine header, colours) + components (tiles, chips, section headers, rows, message row) + Route
       SlackLogic.swift    Foundation-only logic: Home sections/sort/filter, mentions, day labels, activity, search (tested in ios/LumoLogic)
       SlackHome.swift     Home tab: header, banner, tiles, Unreads/Channels/DMs/Agents sections, add-channel popover, new message
-      ChannelScreen.swift channel/DM: glass name capsule, Welcome header, day separators, Slack composer (@, /, Aa, emoji), details
+      ChannelScreen.swift SlackThread (shared conversation view) + ChannelScreen (channel/DM) + LumoChatScreen (/api/chat) + composer + details
       SlackTabs.swift     DMs, Activity, More and Search tabs
       WorkspaceDrawer.swift  workspace (connection) switcher, Preferences, Help
       DashView.swift      Dash tab: filter pills, swipe to finish, quick capture bar for tasks and ideas
@@ -89,6 +89,9 @@ This is a personal sideloaded app, not an App Store build.
 
 - Slack iOS, dark: aubergine gradient header (`Slack.header`) on a #1A1D21 canvas, five tabs Home / DMs / Activity / More / Search (search role), lavender selected tab.
 - Home: workspace logo (opens the drawer) and a glass capsule with the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Add channel" / "+ Start a new message" / "+ Add teammates"; a floating "+".
-- Channels: back circle + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
+- Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
 - Liquid Glass for floating controls only. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
-- Pushed screens keep their own look: PRs like GitHub mobile, sessions and chat like Messages. They must not wrap themselves in a NavigationStack; every tab owns one and pushes `Route`s via `.slackRoutes()`.
+- Every conversation (channel, DM, Lumo chat) is a `SlackThread`: sends show at once (faded) and scroll to the bottom, "X is working" shows while an agent owes a reply (`Slackish.awaitedReply`), no animation keyed on the draft.
+- Swipe-back must work everywhere: never `navigationBarBackButtonHidden()`, never a DragGesture on a whole screen or on RootView (the drawer's close drag lives on the dim overlay and the drawer only).
+- Polls only assign state when the value changed; Home counts refresh once a minute.
+- Pushed screens keep their own look: PRs like GitHub mobile, sessions like Messages; Fuel, AI usage, Skills and Agents use Slack cards on `slackCanvas`. They must not wrap themselves in a NavigationStack; every tab owns one and pushes `Route`s via `.slackRoutes()`.
