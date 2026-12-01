@@ -332,11 +332,11 @@ impl Ws {
         match tab {
             Tab::Agents => self.reload_board(),
             Tab::Skills if self.skills.is_empty() => self.skills_load.request((), work::skills),
-            Tab::Usage => self.usage_load.request((), work::usage),
+            Tab::Usage => self.usage_load.request((), crate::fuel::load),
             Tab::Fuel => {
                 self.reload_fuel();
                 if !self.usage_load.is_pending() && !self.usage.as_ref().is_ok_and(|u| !u.is_empty()) {
-                    self.usage_load.request((), work::usage);
+                    self.usage_load.request((), crate::fuel::load);
                 }
             }
             _ => {}
@@ -879,7 +879,7 @@ impl Ws {
             self.card_at = Some(Instant::now());
             self.card_load.request(24, work::fuel);
             if !self.usage_load.is_pending() {
-                self.usage_load.request((), work::usage);
+                self.usage_load.request((), crate::fuel::load);
             }
         }
         if let Some(sk) = self.skills_load.take() {

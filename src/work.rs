@@ -1119,34 +1119,6 @@ pub struct Usage {
     pub windows: Vec<(String, f64, f64)>,
 }
 
-pub fn parse_usage(text: &str) -> Vec<Usage> {
-    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-    let Some(list) = v["providers"].as_array() else { return vec![] };
-    list.iter().map(|p| Usage {
-        id: p["providerId"].as_str().unwrap_or("").to_string(),
-        configured: p["configured"].as_bool().unwrap_or(false),
-        provider: p["providerName"].as_str().or(p["providerId"].as_str()).unwrap_or("").to_string(),
-        plan: p["plan"].as_str().unwrap_or("").to_string(),
-        error: p["error"].as_str().unwrap_or("").to_string(),
-        windows: p["windows"].as_object().map(|w| w.iter().map(|(n, x)| (n.replace('_', " "), x["usedPercent"].as_f64().unwrap_or(0.0), x["resetAt"].as_f64().unwrap_or(0.0) / 1000.0)).collect()).unwrap_or_default(),
-    }).collect()
-}
-
-pub fn usage(_: ()) -> Result<Vec<Usage>, String> {
-    // The ai-usage skill moved from `skills/` to `workflows/`; accept either so Fuel keeps
-    // showing Claude, Copilot and the other subscription windows after the move.
-    let script = ["workflows", "skills"].iter()
-        .map(|dir| format!("{WORKSPACE}/opencode/{dir}/ai-usage/usage.py"))
-        .find(|path| Path::new(path).is_file())
-        .ok_or_else(|| "ai-usage: usage.py not found in workflows/ or skills/".to_string())?;
-    let out = Command::new("/home/ntlpt24/main/bin/python").arg(script).arg("--json").stdin(Stdio::null()).output().map_err(|e| format!("ai-usage: {e}"))?;
-    let list = parse_usage(&String::from_utf8_lossy(&out.stdout));
-    if list.is_empty() {
-        return Err(format!("ai-usage: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no providers")));
-    }
-    Ok(list)
-}
-
 // ---------- local time without a date crate ----------
 
 fn utc_offset() -> i64 {
@@ -1185,12 +1157,7 @@ mod more_tests {
     use super::*;
 
     #[test]
-    fn usage_and_frontmatter_parse() {
-        let u = parse_usage(r#"{"providers":[{"providerId":"claude","providerName":"Claude","configured":true,"plan":"pro","windows":{"5h":{"usedPercent":50.0,"resetAt":1000}}},{"providerId":"x","configured":false}]}"#);
-        assert_eq!(u.len(), 2, "unconfigured providers are kept so Settings can list them");
-        assert!(u[0].configured && !u[1].configured);
-        assert_eq!(u[1].id, "x");
-        assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
+    fn frontmatter_parse() {
         assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
     }
 
