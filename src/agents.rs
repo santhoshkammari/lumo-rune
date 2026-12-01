@@ -1010,7 +1010,7 @@ impl ComposerHost for State {
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         let plan = chat::compose_plan(&self.oc.edit.text, State::now_secs(), "agents");
-        let text = match plan {
+        let (body, pills, sigil) = match plan {
             chat::ComposeAction::Ignore => return,
             chat::ComposeAction::CreateTask { draft } => {
                 self.create_task(draft);
@@ -1024,7 +1024,7 @@ impl ComposerHost for State {
                 tx.instant();
                 return;
             }
-            chat::ComposeAction::Send { body, mode, at, .. } => {
+            chat::ComposeAction::Send { body, mode, at, pills, sigil } => {
                 if mode == chat::SendMode::Later {
                     if let Some(at) = at {
                         self.oc.chat.scheduled.push(chat::Scheduled {
@@ -1039,56 +1039,10 @@ impl ComposerHost for State {
                 if mode == chat::SendMode::Continue {
                     self.set_status("Sent — the session continues");
                 }
-                body
+                (body, pills, sigil)
             }
         };
-        let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return };
-        if text.is_empty() {
-            return;
-        }
-        if text == "/clear" {
-            // A fresh session in the same folder takes this one's place; the old one stays listed.
-            let dir = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
-            self.oc.edit = TextEdit::new("");
-            self.oc.new_session(dir);
-            return;
-        }
-        let (command, body) = match chat::Chat::slash(&text) {
-            Some((name, args)) if name != "clear" => (Some(name), args),
-            _ => (None, text.clone()),
-        };
-        let mut wire = chat::wire_rich(&body, &self.oc.chat.choices);
-        wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
-        let prompt = Prompt {
-            id: Some(message_id()),
-            text: wire.text.clone(),
-            files: wire.files,
-            agents: wire.agents,
-            skills: wire.skills,
-            display_text: Some(if command.is_some() { text.clone() } else { wire.display.clone() }),
-            command,
-            ..Default::default()
-        };
-        let mid = message_id();
-        let echo = match &prompt.command {
-            Some(cmd) => format!("/{cmd} {}", wire.display),
-            None => wire.display,
-        };
-        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text: echo });
-        }
-
-        self.oc.chat.remember(&text);
-
-        let focused = self.oc.edit.focused;
-        self.oc.edit = TextEdit::new("");
-        self.oc.edit.focused = focused;
-        self.oc.chat.suggestions = None;
-        self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
-            server.send(&id, &prompt).map(|_| ()).map_err(err)
-        });
-        self.oc.talk_at = Instant::now() - Duration::from_secs(4);
-        land(self, &id, &mid, "prompt", tx);
+        self.send_agents_body(&body, &pills, sigil, tx);
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
         self.oc.stop();
@@ -1207,6 +1161,66 @@ impl session_view::dock::DockHost for State {
     }
     fn dock_waiting(&self, id: &str) -> bool {
         pending_request(id).is_some()
+    }
+}
+
+impl State {
+
+    /// Sends a pre-planned body, also used for messages released from `@later`. False when
+    /// no session or server was ready, so the caller can keep the message queued.
+    pub(crate) fn send_agents_body(&mut self, body: &str, pills: &[chat::Pill], sigil: chat::Sigil, tx: &mut Tx) -> bool {
+        let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return false };
+        if body.is_empty() {
+            return false;
+        }
+        if body == "/clear" {
+            // A fresh session in the same folder takes this one's place; the old one stays listed.
+            let dir = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
+            self.oc.edit = TextEdit::new("");
+            self.oc.new_session(dir);
+            return true;
+        }
+        let (command, text) = match chat::Chat::slash(body) {
+            Some((name, args)) if name != "clear" => (Some(name), args),
+            _ => (None, body.to_owned()),
+        };
+        let mut wire = chat::wire(&text, &self.oc.chat.choices);
+        wire.pills = pills.to_vec();
+        let note = chat::context_note(sigil, pills);
+        wire.text.push_str(&note);
+        wire.display.push_str(&note);
+        wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
+        let prompt = Prompt {
+            id: Some(message_id()),
+            text: wire.text.clone(),
+            files: wire.files,
+            agents: wire.agents,
+            skills: wire.skills,
+            display_text: Some(if command.is_some() { body.to_owned() } else { wire.display.clone() }),
+            command,
+            ..Default::default()
+        };
+        let mid = message_id();
+        let echo = match &prompt.command {
+            Some(cmd) => format!("/{cmd} {}", wire.display),
+            None => wire.display,
+        };
+        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
+            t.messages.push(Message::User { id: mid.clone(), text: echo });
+        }
+
+        self.oc.chat.remember(body);
+
+        let focused = self.oc.edit.focused;
+        self.oc.edit = TextEdit::new("");
+        self.oc.edit.focused = focused;
+        self.oc.chat.suggestions = None;
+        self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
+            server.send(&id, &prompt).map(|_| ()).map_err(err)
+        });
+        self.oc.talk_at = Instant::now() - Duration::from_secs(4);
+        land(self, &id, &mid, "prompt", tx);
+        true
     }
 }
 

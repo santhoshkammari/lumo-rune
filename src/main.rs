@@ -696,7 +696,8 @@ impl State {
             self.talk = convo::load(&self.talk_store(), &key);
         }
         self.talk_key = key.clone();
-        self.talk_draft = TextEdit::new(self.oc.chat.load_draft(&key));
+        let saved = self.oc.chat.take_draft(&key).unwrap_or_default();
+        self.talk_draft = TextEdit::new(&saved);
     }
 
     /// Folder of `branch`'s worktree, else the repo.
@@ -815,10 +816,10 @@ impl State {
         self.status = format!("Assist: {body}");
     }
 
-    /// Posts the draft in the open PR's conversation and starts every agent it tags.
+    /// Plans the channel/PR draft and posts it, starting every agent it tags.
     fn send_talk(&mut self, pane: Pane) {
         let plan = chat::compose_plan(&self.talk_draft.text, Self::now_secs(), "talk");
-        let (body, mode, at) = match plan {
+        let (body, mode, at, pills, sigil) = match plan {
             chat::ComposeAction::Ignore => return,
             chat::ComposeAction::CreateTask { draft } => {
                 self.create_task(draft);
@@ -830,7 +831,7 @@ impl State {
                 self.status = format!("Assist: {body}");
                 return;
             }
-            chat::ComposeAction::Send { body, mode, at, .. } => (body, mode, at),
+            chat::ComposeAction::Send { body, mode, at, pills, sigil } => (body, mode, at, pills, sigil),
         };
         if !self.has_repo() {
             return;
@@ -850,6 +851,13 @@ impl State {
         }
         self.talk_draft.clear();
         self.oc.chat.save_draft(&self.talk_key, "");
+        self.send_talk_body(pane, &body, &pills, sigil);
+    }
+
+    /// Posts a pre-planned body (also used for scheduled messages) to the thread.
+    fn send_talk_body(&mut self, pane: Pane, body: &str, pills: &[chat::Pill], sigil: chat::Sigil) -> bool {
+        let mut body = body.to_owned();
+        body.push_str(&chat::context_note(sigil, pills));
         let store = self.talk_store();
         let key = self.talk_key.clone();
         if body == "/clear" {
@@ -857,7 +865,7 @@ impl State {
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             convo::rename(&store, &key, &format!("{key}-cleared-{stamp}"));
             self.talk.clear();
-            return;
+            return false;
         }
         let github = match pane {
             Pane::Gh(n) => self.remote.github.clone().map(|g| (g, "pr", n)),
@@ -889,6 +897,7 @@ impl State {
                 Ok(reply)
             });
         }
+        true
     }
 
     fn show_pr_file(&mut self) {
@@ -971,33 +980,51 @@ fn setup(s: &mut State, waker: Waker) {
     s.sync();
 }
 
-/// Sends messages whose `@later` time has arrived, then drops them from the queue.
-fn flush_scheduled(s: &mut State, now: i64, tx: &mut Tx) -> bool {
+/// Releases messages whose `@later` deadline has passed. Deadlines are epoch seconds, the
+/// same clock `compose_plan` uses; the rune frame clock starts at zero and must not be mixed in.
+fn flush_scheduled(s: &mut State, tx: &mut Tx) -> bool {
+    let now = State::now_secs();
     let due: Vec<chat::Scheduled> = s.oc.chat.scheduled.iter().filter(|m| m.at <= now).cloned().collect();
     if due.is_empty() {
         return false;
     }
     s.oc.chat.scheduled.retain(|m| m.at > now);
-    let (key, talk, edit) = (s.talk_key.clone(), s.talk_draft.text.clone(), s.oc.edit.text.clone());
+    let (key, talk_edit, oc_edit) = (s.talk_key.clone(), s.talk_draft.clone(), s.oc.edit.clone());
+    let mut sent = false;
     for m in due {
-        if m.context == "agents" {
-            s.oc.edit = TextEdit::new(&m.body);
-            session_view::composer::ComposerHost::composer_send(s, tx);
+        let ok = if m.context == "agents" {
+            match chat::compose_scheduled(&m.body, "agents") {
+                chat::ComposeAction::Send { body, pills, sigil, .. } => s.send_agents_body(&body, &pills, sigil, tx),
+                _ => false,
+            }
         } else if let Some(pane) = Pane::parse(&m.context) {
             s.talk_key = m.context.clone();
-            s.talk_draft = TextEdit::new(&m.body);
-            s.send_talk(pane);
+            match chat::compose_scheduled(&m.body, "talk") {
+                chat::ComposeAction::Send { body, pills, sigil, .. } => s.send_talk_body(pane, &body, &pills, sigil),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if ok {
+            sent = true;
+        } else {
+            s.set_status("Scheduled message kept — send target was not ready");
+            s.oc.chat.scheduled.push(chat::Scheduled { at: State::now_secs() + 60, ..m });
         }
     }
-    s.talk_key = key;
-    s.talk_draft = TextEdit::new(&talk);
-    s.oc.edit = TextEdit::new(&edit);
-    true
+    s.talk_key = key.clone();
+    s.talk_draft = talk_edit;
+    s.oc.edit = oc_edit;
+    if s.has_repo() {
+        s.talk = convo::load(&s.talk_store(), &key);
+    }
+    sent
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
-    let mut changed = flush_scheduled(s, now as i64, tx);
+    let mut changed = flush_scheduled(s, tx);
     changed |= s.ws.poll();
     changed |= agents::poll(s, now, tx);
     changed |= palette::poll(s);

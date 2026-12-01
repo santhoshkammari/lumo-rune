@@ -169,7 +169,8 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
             chat::Action::Assist => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-assist", &k, |s: &mut State| s.assist_agents(chat::AssistOp::Tidy))),
             chat::Action::Later => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-later", &k, |s: &mut State| s.insert_agents(" @later 10m"))),
             chat::Action::Continue => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-continue", &k, |s: &mut State| s.insert_agents(" @continue"))),
-            chat::Action::Preview => items.push(action_button(chat::action_label(*a), chat::action_hint(*a), "oc-preview", &k, |s: &mut State| s.preview = !s.preview)),
+            // Preview renders the talk thread; the Agents timeline is owned upstream.
+            chat::Action::Preview => {}
             chat::Action::Mention | chat::Action::Attach => {}
         }
     }

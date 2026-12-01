@@ -59,8 +59,9 @@ pub fn classify(text: &str) -> Sigil {
     match first {
         '@' => {
             let rest = &t[first.len_utf8()..];
-            let assist = rest.eq_ignore_ascii_case("assist")
-                || rest.strip_prefix("assist").is_some_and(|r| r.starts_with(char::is_whitespace));
+            let lower = rest.to_ascii_lowercase();
+            let assist = lower == "assist"
+                || lower.strip_prefix("assist").is_some_and(|r| r.starts_with(char::is_whitespace));
             if assist { Sigil::Assist } else { Sigil::Agent }
         }
         '/' => Sigil::Command,
@@ -98,7 +99,10 @@ pub fn pills(text: &str) -> Vec<Pill> {
     let mut at = 0;
     while let Some(i) = text[at..].find("[[") {
         let s = at + i;
-        let Some(len) = text[s + 2..].find("]]") else { break };
+        let Some(len) = text[s + 2..].find("]]") else {
+            at = s + 2;
+            continue;
+        };
         let e = s + 2 + len;
         let value = text[s + 2..e].trim();
         if !value.is_empty() {
@@ -122,7 +126,8 @@ pub fn pills(text: &str) -> Vec<Pill> {
         for word in t.split_whitespace() {
             if let Some(v) = word.strip_prefix('#') {
                 let v = v.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-                if !v.is_empty() {
+                if v.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && v.chars().any(char::is_alphabetic) {
                     out.push(Pill { kind: PillKind::Channel, label: v.into(), value: v.into() });
                 }
             }
@@ -134,6 +139,7 @@ pub fn pills(text: &str) -> Vec<Pill> {
                 if let Some(rel) = t[i + 1..].find(':') {
                     let name = &t[i + 1..i + 1 + rel];
                     if !name.is_empty() && name.len() <= 32
+                        && name.chars().any(char::is_alphabetic)
                         && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
                         out.push(Pill { kind: PillKind::Emoji, label: name.into(), value: name.into() });
                         i += rel + 2;
@@ -147,10 +153,55 @@ pub fn pills(text: &str) -> Vec<Pill> {
     out
 }
 
-/// Adds structured pills to the wire form, leaving `@` mention encoding intact.
-pub fn wire_rich(text: &str, choices: &[Choice]) -> Wire {
+fn sigil_name(s: Sigil) -> &'static str {
+    match s {
+        Sigil::Plain => "plain",
+        Sigil::Agent => "agent",
+        Sigil::Command => "command",
+        Sigil::Shell => "shell",
+        Sigil::Question => "question",
+        Sigil::Channel => "channel",
+        Sigil::Doc => "doc",
+        Sigil::Emoji => "emoji",
+        Sigil::Task => "task",
+        Sigil::Assist => "assist",
+    }
+}
+
+/// The explicit context line a composer appends so pills and modes reach the model, not just
+/// the local echo. An ordinary plain draft adds nothing.
+pub fn context_note(sigil: Sigil, ps: &[Pill]) -> String {
+    if sigil == Sigil::Plain && ps.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if sigil != Sigil::Plain {
+        parts.push(format!("mode: {}", sigil_name(sigil)));
+    }
+    for p in ps {
+        let kind = match p.kind {
+            PillKind::Task => "task",
+            PillKind::Channel => "channel",
+            PillKind::Doc => "doc",
+            PillKind::Emoji => "emoji",
+            PillKind::Session => "session",
+            PillKind::File => "file",
+        };
+        parts.push(format!("{kind}: {}", p.label));
+    }
+    format!("\n[composer {}]", parts.join(" | "))
+}
+
+/// Encodes `@` mentions and appends the structured pills and mode as an explicit context
+/// line, so they are actually part of the prompt rather than local-only data.
+pub fn wire_rich(text: &str, choices: &[Choice], sigil: Sigil) -> Wire {
     let mut w = wire(text, choices);
     w.pills = pills(text);
+    let note = context_note(sigil, &w.pills);
+    if !note.is_empty() {
+        w.text.push_str(&note);
+        w.display.push_str(&note);
+    }
     w
 }
 
@@ -178,7 +229,11 @@ fn later_seconds(s: &str) -> Option<i64> {
         else if let Some(v) = s.strip_suffix('m') { (v, 60) }
         else if let Some(v) = s.strip_suffix('h') { (v, 3600) }
         else { (s, 60) };
-    n.trim().parse::<i64>().ok().map(|n| n * mult)
+    let n = n.trim().parse::<i64>().ok()?;
+    if n <= 0 {
+        return None;
+    }
+    n.checked_mul(mult)
 }
 
 /// Reads a trailing `@later 10m` or `@continue` control and strips it from the body.
@@ -205,10 +260,15 @@ pub fn send_plan(text: &str, now: i64) -> SendPlan {
                 && after.chars().next().is_none_or(char::is_whitespace) {
                 let mut tokens = after.split_whitespace();
                 let dur = tokens.next();
-                let tail: Vec<&str> = tokens.collect();
-                at = dur.map(later_seconds).unwrap_or(Some(300)).map(|d| now + d);
-                body = format!("{} {}", before.trim(), tail.join(" ")).trim().to_owned();
-                mode = SendMode::Later;
+                let secs = match dur { None => Some(300), Some(d) => later_seconds(d) };
+                if let Some(secs) = secs {
+                    if let Some(deadline) = now.checked_add(secs) {
+                        let tail: Vec<&str> = tokens.collect();
+                        at = Some(deadline);
+                        body = format!("{} {}", before.trim(), tail.join(" ")).trim().to_owned();
+                        mode = SendMode::Later;
+                    }
+                }
             }
         }
     }
@@ -334,7 +394,7 @@ pub enum ComposeAction {
     /// Nothing to do (an empty draft).
     Ignore,
     /// Send a prompt; `mode` and `at` describe when and how.
-    Send { body: String, mode: SendMode, at: Option<i64>, pills: Vec<Pill> },
+    Send { body: String, mode: SendMode, at: Option<i64>, pills: Vec<Pill>, sigil: Sigil },
     /// Create a dash task instead of sending a prompt.
     CreateTask { draft: TaskDraft },
     /// Rewrite the draft in place for the person to review before sending.
@@ -342,10 +402,22 @@ pub enum ComposeAction {
 }
 
 fn assist_op(text: &str) -> AssistOp {
-    let t = text.to_ascii_lowercase();
-    if t.contains("short") { AssistOp::Shorten }
-    else if t.contains("bullet") || text.contains('\n') { AssistOp::Bullets }
-    else { AssistOp::Tidy }
+    let first = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    match first.as_str() {
+        "shorten" | "short" => AssistOp::Shorten,
+        "bullets" | "bullet" => AssistOp::Bullets,
+        _ => AssistOp::Tidy,
+    }
+}
+
+fn strip_assist_prefix(t: &str) -> &str {
+    if let Some(rest) = t.strip_prefix('~') {
+        return rest.trim();
+    }
+    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("@assist") {
+        return t[7..].trim();
+    }
+    t.trim()
 }
 
 /// Classifies a draft into one action, shared by the Agents and channel/PR composers.
@@ -356,31 +428,32 @@ pub fn compose_plan(text: &str, now: i64, _context: &str) -> ComposeAction {
     }
     if trimmed == "/clear" {
         return ComposeAction::Send {
-            body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+            body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(), sigil: Sigil::Command,
         };
     }
-    match classify(trimmed) {
+    let sigil = classify(trimmed);
+    match sigil {
         Sigil::Task => match task_draft(trimmed) {
             Some(draft) => ComposeAction::CreateTask { draft },
             None => ComposeAction::Send {
-                body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+                body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(), sigil,
             },
         },
         Sigil::Assist => {
-            let op = assist_op(trimmed);
-            let mut raw = trimmed.strip_prefix('~')
-                .or_else(|| trimmed.strip_prefix("@assist"))
-                .unwrap_or(trimmed)
-                .trim();
+            let raw = strip_assist_prefix(trimmed);
+            let op = assist_op(raw);
+            let mut body_text = raw;
             for word in ["shorten", "short", "bullets", "bullet", "tidy", "rewrite"] {
-                let lower = raw.to_ascii_lowercase();
+                let lower = body_text.to_ascii_lowercase();
                 if lower.strip_prefix(word).is_some_and(|r| r.starts_with(char::is_whitespace)) {
-                    raw = raw[word.len()..].trim();
+                    body_text = body_text[word.len()..].trim();
                     break;
                 }
             }
-            let body = assist(raw, op);
-            ComposeAction::Assist { op, body }
+            if body_text.is_empty() {
+                return ComposeAction::Ignore;
+            }
+            ComposeAction::Assist { op, body: assist(body_text, op) }
         }
         _ => {
             let plan = send_plan(trimmed, now);
@@ -392,8 +465,21 @@ pub fn compose_plan(text: &str, now: i64, _context: &str) -> ComposeAction {
                 mode: plan.mode,
                 at: plan.at,
                 pills: pills(trimmed),
+                sigil,
             }
         }
+    }
+}
+
+/// A scheduled message has already been planned: send it verbatim, without re-reading control
+/// tokens that may still sit in its body.
+pub fn compose_scheduled(text: &str, _context: &str) -> ComposeAction {
+    let body = text.trim();
+    if body.is_empty() {
+        return ComposeAction::Ignore;
+    }
+    ComposeAction::Send {
+        body: body.into(), mode: SendMode::Now, at: None, pills: pills(body), sigil: Sigil::Plain,
     }
 }
 
@@ -963,6 +1049,7 @@ mod tests {
         assert_eq!(classify("@assist"), Sigil::Assist);
         assert_eq!(classify("@assistdo it"), Sigil::Agent);
         assert_eq!(classify("~assist tidy"), Sigil::Assist);
+        assert_eq!(classify("@Assist tidy this"), Sigil::Assist);
     }
 
     #[test]
@@ -984,8 +1071,9 @@ mod tests {
     #[test]
     fn pill_wire_rich_keeps_mention_encoding() {
         let choices = vec![Choice { id: "kiwi".into(), label: "kiwi".into(), kind: Kind::Agent }];
-        let w = wire_rich("hi @kiwi in #general", &choices);
-        assert_eq!(w.text, "hi @kiwi in #general");
+        let w = wire_rich("hi @kiwi in #general", &choices, Sigil::Agent);
+        assert_eq!(w.text, "hi @kiwi in #general\n[composer mode: agent | channel: general]");
+        assert_eq!(w.display, w.text);
         assert_eq!(w.agents.len(), 1);
         assert_eq!(w.agents[0].name, "kiwi");
         assert_eq!(w.pills.len(), 1);
@@ -998,6 +1086,9 @@ mod tests {
         assert!(pills("see http://x/#frag and a@b").is_empty());
         assert!(pills("plain words").is_empty());
         assert!(pills("[[ ]]").is_empty());
+        assert!(pills("meeting 12:30:00 today").is_empty());
+        assert!(pills("issue #123 is fixed").is_empty());
+        assert_eq!(pills("[[one]] then [[unclosed then [[two]]").len(), 2);
     }
 
     #[test]
@@ -1038,6 +1129,10 @@ mod tests {
         assert_eq!(send_plan("ok @later 30s", 0).at, Some(30));
         assert_eq!(send_plan("ok @later 1h", 0).at, Some(3600));
         assert_eq!(send_plan("ok @later", 0).at, Some(300));
+        let bad = send_plan("ok @later 1.5h", 0);
+        assert_eq!(bad.mode, SendMode::Now);
+        assert_eq!(bad.body, "ok @later 1.5h");
+        assert_eq!(send_plan("ok @later -5m", 0).mode, SendMode::Now);
     }
 
     #[test]
@@ -1112,14 +1207,20 @@ mod tests {
     #[test]
     fn composer_plan_routes_send_controls() {
         let p = compose_plan("ship @kiwi @later 10m #general", 1000, "talk");
-        let ComposeAction::Send { body, mode, at, pills } = p else { panic!("expected a send") };
+        let ComposeAction::Send { body, mode, at, pills, sigil } = p else { panic!("expected a send") };
+        assert_eq!(sigil, Sigil::Plain);
         assert_eq!(body, "ship @kiwi #general");
         assert_eq!(mode, SendMode::Later);
         assert_eq!(at, Some(1600));
         assert!(pills.iter().any(|x| x.kind == PillKind::Channel));
         assert_eq!(compose_plan("", 0, "talk"), ComposeAction::Ignore);
         assert_eq!(compose_plan("/clear", 0, "talk"), ComposeAction::Send {
-            body: "/clear".into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+            body: "/clear".into(), mode: SendMode::Now, at: None, pills: Vec::new(), sigil: Sigil::Command,
+        });
+        let scheduled = compose_scheduled("ship it @later 10m", "talk");
+        assert_eq!(scheduled, ComposeAction::Send {
+            body: "ship it @later 10m".into(), mode: SendMode::Now, at: None,
+            pills: Vec::new(), sigil: Sigil::Plain,
         });
     }
 }
