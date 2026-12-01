@@ -368,6 +368,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "channels", c, "messages"]) => board::messages(id(c)?),
         ("POST", ["api", "channels", c, "messages"]) => board::send(id(c)?, req)?,
         ("POST", ["api", "channels", c, "clear"]) => board::clear(id(c)?),
+        ("GET", ["api", "channels", c, "working"]) => board::working(id(c)?),
         ("GET", ["api", "members"]) => board::members(),
         ("POST", ["api", "dms"]) => board::open_dm(req)?,
         ("POST", ["api", "members"]) => board::save_agent(req)?,

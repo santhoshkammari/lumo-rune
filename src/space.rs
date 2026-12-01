@@ -803,6 +803,11 @@ impl Ws {
             if let Some(e) = r.as_ref().err().filter(|e| e.as_str() != work::BUSY) {
                 let _ = work::post(ch, &handle, &format!("⚠️ my turn failed: {e}"));
             }
+            // A message sent while this turn ran was refused as busy; answer it now.
+            let since = self.turn_started.get(&(handle.clone(), ch)).copied().unwrap_or(0);
+            if r.is_ok() && !work::board_service_up() && work::addressed_since(&work::board_db(), &handle, ch, since) {
+                self.start_agent(handle.clone(), ch);
+            }
             self.messages_changed = true;
             self.reload_board();
             changed = true;
