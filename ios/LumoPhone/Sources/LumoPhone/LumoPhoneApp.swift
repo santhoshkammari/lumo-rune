@@ -40,6 +40,8 @@ final class AppModel {
     /// The selected tab, and the last non-search one (Search's X goes back to it).
     var tab = "home" { didSet { if tab != "search" { lastTab = tab } } }
     var lastTab = "home"
+    /// A screen the sidebar asked for; More pushes it and clears this.
+    var go: Route?
     var me: Member?
     var channels: [Channel] = []
     var feed: [Slackish.Item] = []
