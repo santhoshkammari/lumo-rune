@@ -238,8 +238,6 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
         plus_menu,
         mode,
         trigger(s.oc.agent_name(), "oc-agent", k, Menu::Agent, open(Menu::Agent), &p),
-        trigger(short(&s.oc.model_label(), 60), "oc-model", k, Menu::Model, open(Menu::Model), &p),
-
     ];
     let model_label = s.oc.model_label();
     let (provider, model) = crate::composer_chrome::model_parts(&model_label);
