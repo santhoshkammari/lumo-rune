@@ -476,11 +476,9 @@ extension View {
 /// as agents come and go (each starts at a slot picked from its handle and takes the next free one).
 enum Mascot {
     static let cast = [
-        "🐱", "🦊", "🐼", "🐸", "🐨", "🐙", "🐧", "🐰", "🐵", "🦝", "🐯", "🐻", "🦄", "🐳", "🐝", "🦖",
-        "🐶", "🐹", "🐭", "🦁", "🐮", "🐷", "🐔", "🐤", "🦆", "🦅", "🦇", "🐺", "🐗", "🐴", "🐛", "🦋",
-        "🐌", "🐞", "🐢", "🐍", "🦎", "🦕", "🦑", "🦐", "🦀", "🐡", "🐠", "🐬", "🦭", "🐊", "🦓", "🦍",
-        "🦧", "🐘", "🦛", "🦏", "🐪", "🦒", "🦘", "🦬", "🐏", "🦙", "🐐", "🦌", "🦩", "🦚", "🦜", "🦢",
-        "🦤", "🐿️", "🦔", "🦦", "🦥", "🦨", "🦡", "🐓", "🦃", "🕊️", "🐇", "🐈", "🐕", "🦮", "🐉", "🐲",
+        "🐐", "🐑", "🦌", "🐱", "🐶", "🦊", "🐼", "🐨", "🐰", "🐻", "🐯", "🦁", "🐧", "🐴", "🦄", "🐮",
+        "🐵", "🦒", "🐘", "🦘", "🦙", "🦦", "🐬", "🐳", "🦭", "🦝", "🐺", "🦬", "🐏", "🐕", "🐈", "🐻‍❄️",
+        "🦆", "🦢", "🦩", "🦚", "🦜", "🕊️", "🦔", "🦫", "🐫", "🦓", "🐂", "🐃", "🐎", "🐥", "🦮", "🐄",
     ]
 
     static func slot(_ handle: String) -> Int {
@@ -501,44 +499,21 @@ enum Mascot {
     }
 }
 
-/// While an agent works, its character climbs up behind the message box like a cat on a wall,
-/// sways and looks around, with a small "on it" bubble.
+/// While an agent works: its animal, its name and a pulsing ellipsis, just above the message box.
 struct PeekingAgent: View {
     @Environment(AppModel.self) private var model
     let handle: String
     let name: String
-    @State private var up = false
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            Group {
-                if let m = model.mascot(handle) { Text(m).font(.system(size: 38)) } else { Avatar(name: handle, size: 34) }
-            }
-                .phaseAnimator([0, 1, 2, 3, 4, 5]) { face, phase in
-                    face
-                        .rotationEffect(.degrees([0, -12, 0, 12, 0, 0][phase]), anchor: .bottom)
-                        .offset(y: [0, -3, 0, -3, -9, 0][phase])
-                        .scaleEffect(x: phase == 2 ? -1 : 1)
-                } animation: { phase in
-                    phase == 4 ? .spring(duration: 0.3, bounce: 0.6) : .easeInOut(duration: 0.5)
-                }
-                .offset(y: up ? 10 : 56)
-            HStack(spacing: 4) {
-                Text("\(name) is on it").font(.caption.weight(.semibold)).foregroundStyle(Slack.strong)
-                Image(systemName: "ellipsis").font(.caption.weight(.bold)).foregroundStyle(Slack.muted)
-                    .symbolEffect(.variableColor.iterative, options: .repeating)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .glassEffect(.regular, in: .capsule)
-            .padding(.bottom, 14)
-            .opacity(up ? 1 : 0)
-            .scaleEffect(up ? 1 : 0.6, anchor: .bottomLeading)
-            Spacer(minLength: 0)
+        HStack(spacing: 8) {
+            if let m = model.mascot(handle) { Text(m).font(.system(size: 22)) } else { Avatar(name: handle, size: 24) }
+            Text("\(name) is on it").font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
+            Image(systemName: "ellipsis").font(.subheadline.weight(.bold)).foregroundStyle(Slack.muted)
+                .symbolEffect(.variableColor.iterative, options: .repeating)
         }
-        .frame(height: 52, alignment: .bottom)
-        .clipped()
-        .padding(.leading, 30)
-        .onAppear { withAnimation(.spring(duration: 0.55, bounce: 0.45).delay(0.05)) { up = true } }
-        .accessibilityLabel("\(name) is working")
+        .padding(.horizontal, 20).padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }

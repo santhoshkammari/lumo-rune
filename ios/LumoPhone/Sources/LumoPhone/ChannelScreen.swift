@@ -66,7 +66,8 @@ struct SlackThread<Header: View>: View {
                 if let waiting {
                     PeekingAgent(handle: waiting, name: Self.name(waiting, model))
                         .id(waiting)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(1)
+                        .transition(.opacity)
                 }
                 SlackComposer(placeholder: placeholder, draft: $draft, focused: focused, inChannel: inChannel, send: send)
             }
