@@ -21,6 +21,8 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
     var server: String
     var token: String
 
+    static let defaultToken = "123"
+
     var host: String { server.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "") }
 }
 
@@ -53,6 +55,11 @@ final class AppModel {
         var list = (d.data(forKey: "connections")).flatMap { try? JSONDecoder().decode([Connection].self, from: $0) } ?? []
         if list.isEmpty, let token = d.string(forKey: "token"), !token.isEmpty {
             list = [Connection(name: "Laptop", server: d.string(forKey: "server") ?? "http://192.168.1.52:7744", token: token)]
+        }
+        // The laptop's password is 123 by default; move saved workspaces over once.
+        if !d.bool(forKey: "token123") {
+            list = list.map { var c = $0; c.token = Connection.defaultToken; return c }
+            d.set(true, forKey: "token123")
         }
         connections = list
         activeID = d.string(forKey: "activeConnection").flatMap(UUID.init) ?? list.first?.id
@@ -205,7 +212,7 @@ struct ConnectionEditor: View {
     var first = false
     @State private var name = ""
     @State private var server = "http://"
-    @State private var token = ""
+    @State private var token = Connection.defaultToken
 
     var body: some View {
         NavigationStack {
@@ -227,10 +234,10 @@ struct ConnectionEditor: View {
                     TextField("Name", text: $name)
                     TextField("http://192.168.1.52:7744", text: $server)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    SecureField("Token", text: $token)
+                    SecureField("Password (default 123)", text: $token)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 } footer: {
-                    Text("Run `lumo-rune serve` on the laptop. The token is in ~/.config/lumo/serve.token.")
+                    Text("Paste the URL `lumo-rune serve` prints. The password is 123 unless you changed ~/.config/lumo/serve.token.")
                 }
             }
             .navigationTitle(first ? "" : connection == nil ? "New Connection" : "Edit Connection")
@@ -241,7 +248,7 @@ struct ConnectionEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(first ? "Connect" : "Save", systemImage: "checkmark") { save() }
-                        .disabled(token.isEmpty || server.count < 10)
+                        .disabled(server.count < 10)
                 }
             }
             .onAppear {
@@ -258,7 +265,8 @@ struct ConnectionEditor: View {
     private func save() {
         let clean = Connection(id: connection?.id ?? UUID(), name: name.isEmpty ? "Laptop" : name,
                                server: server.trimmingCharacters(in: .whitespaces),
-                               token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+                               token: token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Connection.defaultToken
+                                   : token.trimmingCharacters(in: .whitespacesAndNewlines))
         if let i = model.connections.firstIndex(where: { $0.id == clean.id }) {
             model.connections[i] = clean
         } else {
