@@ -199,7 +199,7 @@ fn image_for(src: &str) -> Option<Image> {
     Some(img)
 }
 
-fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
+pub fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
     if let Some(name) = url.strip_prefix("lumo:channel/") {
         return s.ws.open_channel_named(name);
     }
