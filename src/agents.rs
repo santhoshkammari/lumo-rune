@@ -20,6 +20,7 @@ use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::suggest;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -474,6 +475,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
             return;
         }
         self.edit = TextEdit::new(format!("/{name} "));
+        self.chat.close_popover();
         self.edit.focused = true;
     }
 
@@ -481,17 +483,18 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.menu = None;
         let label = format!("@{}", c.label);
         let id = format!("{:?}:{}", c.kind, c.id);
-        let range = match self.chat.suggestions.take() {
-            Some(Suggest::At { start, needle }) => Some(start..start + 1 + needle.len()),
-            _ => None,
-        };
-        if let Some(range) = range {
-            let at = range.start + label.len();
-            self.edit.replace_with_pill(range, id, &label);
-            self.edit.set_caret(at);
-        } else {
-            self.edit.insert(&label);
-        }
+        // The pill replaces the last @ before the caret that isn't already a pill, with one
+        // trailing space; when there is only a pill, it is inserted at the caret instead.
+        let caret = self.edit.range().1.min(self.edit.text.len());
+        let pills: Vec<_> = self.edit.pills().map(|(r, _)| r).collect();
+        let range = suggest::mention_landing(&self.edit.text, caret, &pills);
+        let after_pill = range.start + label.len();
+        self.edit.replace_with_pill(range, id, &label);
+        self.edit.insert(" ");
+        self.edit.set_caret(after_pill + 1);
+        self.chat.shown.remember(c.id.clone(), c.clone());
+        self.chat.suggestions = None;
+        self.chat.close_popover();
         self.edit.focused = true;
         self.suggestion_sel = 0;
     }
@@ -839,7 +842,9 @@ fn apply_pick(oc: &mut Oc, slash: bool, id: &str) {
         oc.pick_command(id);
         return;
     }
-    if let Some(choice) = oc.chat.choices.iter().find(|c| c.id == id).cloned() {
+    if let Some(choice) = oc.chat.choices.iter().find(|c| c.id == id).cloned()
+        .or_else(|| oc.chat.shown.get(id).cloned())
+    {
         oc.pick_choice(&choice);
     }
 }
@@ -849,13 +854,34 @@ fn move_selection(sel: &mut usize, down: bool, count: usize) {
     *sel = if down { (*sel + 1) % count } else { (*sel + count - 1) % count };
 }
 
+/// The row ids currently offered, in the order the view renders them.
+fn suggestion_ids(chat: &Chat) -> Vec<String> {
+    match chat.suggestions.as_ref() {
+        Some(Suggest::Slash { needle }) => chat.command_hits(needle).iter().map(|c| c.name.clone()).collect(),
+        Some(Suggest::At { needle, .. }) => chat.choice_hits(needle).iter().map(|c| c.id.clone()).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// The active suggestion as (is_slash, id), or None when the list has no hit at the cursor.
+/// The machine's First/Chosen highlight wins; the numeric selection is the fallback.
 fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
+    let active = chat.active_id().map(str::to_owned);
     match chat.suggestions.as_ref()? {
-        Suggest::Slash { needle } => chat.command_hits(needle)
-            .get(sel).map(|cmd| (true, cmd.name.clone())),
-        Suggest::At { needle, .. } => chat.choice_hits(needle)
-            .get(sel).map(|choice| (false, choice.id.clone())),
+        Suggest::Slash { needle } => {
+            let hits = chat.command_hits(needle);
+            let cmd = active.as_deref()
+                .and_then(|id| hits.iter().find(|c| c.name == id).copied())
+                .or_else(|| hits.get(sel).copied())?;
+            Some((true, cmd.name.clone()))
+        }
+        Suggest::At { needle, .. } => {
+            let hits = chat.choice_hits(needle);
+            let choice = active.as_deref()
+                .and_then(|id| hits.iter().find(|c| c.id == id).copied())
+                .or_else(|| hits.get(sel).copied())?;
+            Some((false, choice.id.clone()))
+        }
     }
 }
 
@@ -989,14 +1015,21 @@ impl ComposerHost for State {
         !self.oc.chat.files.is_empty()
     }
     fn composer_active_option(&self) -> Option<String> {
-        self.oc.chat.suggestions.as_ref().map(|s| match s {
-            Suggest::Slash { .. } => format!("oc-sug-cmd-{}", self.oc.suggestion_sel),
-            Suggest::At { .. } => format!("oc-sug-ctx-{}", self.oc.suggestion_sel),
-        })
+        let prefix = match self.oc.chat.suggestions.as_ref()? {
+            Suggest::Slash { .. } => "cmd",
+            Suggest::At { .. } => "ctx",
+        };
+        let ids = suggestion_ids(&self.oc.chat);
+        let sel = self.oc.chat.active_id()
+            .and_then(|a| ids.iter().position(|id| id == a))
+            .unwrap_or(self.oc.suggestion_sel);
+        Some(format!("oc-sug-{}-{}", prefix, sel))
     }
     fn composer_on_change(&mut self, _tx: &mut Tx) {
         let (text, caret) = { let e = &self.oc.edit; (e.text.clone(), e.range().1) };
         self.oc.chat.update_suggestions(&text, caret);
+        let ids = suggestion_ids(&self.oc.chat);
+        self.oc.chat.feed_results(&ids);
         self.oc.suggestion_sel = 0;
     }
     fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
@@ -1078,6 +1111,10 @@ impl ComposerHost for State {
             };
             if n > 0 {
                 move_selection(&mut self.oc.suggestion_sel, ev.key == Key::Down, n);
+                let ids = suggestion_ids(&self.oc.chat);
+                if let Some(id) = ids.get(self.oc.suggestion_sel) {
+                    self.oc.chat.point(id);
+                }
                 tx.instant();
                 return true;
             }
