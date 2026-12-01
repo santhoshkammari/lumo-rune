@@ -15,6 +15,7 @@ mod fuel;
 mod projects;
 mod prs;
 mod remote;
+mod routing;
 mod ctx;
 mod palette;
 mod theme;
@@ -136,6 +137,10 @@ pub struct State {
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
+    /// Bodies submitted while this conversation's agents are busy, in stable order.
+    talk_queue: Vec<(String, String)>,
+    talk_stop: routing::StopGate,
+    talk_stopping: Vec<String>,
     peeked: Option<rich::Peek>,
     /// The open right-click menu.
     ctx: Option<ctx::Ctx>,
@@ -297,6 +302,9 @@ impl State {
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
+            talk_queue: Vec::new(),
+            talk_stop: routing::StopGate::default(),
+            talk_stopping: Vec::new(),
             peeked: None,
             ctx: None,
             palette: None,
@@ -762,13 +770,44 @@ impl State {
         }
     }
 
-    /// Posts the draft in the open PR's conversation and starts every agent it tags.
+    fn talk_busy(&self) -> bool {
+        self.ws.talking.iter().any(|(key, _)| key == &self.talk_key)
+    }
+
+    /// Escape / Ctrl+G on the Talk composer: abandon queued bodies while a turn settles. An
+    /// unconfirmed stop is retried, and a second press during settling is a no-op.
+    fn stop_talk(&mut self) {
+        let key = self.talk_key.clone();
+        let action = self.talk_stop.press(
+            self.talk_draft.focused, false, self.talk_busy(), false, Instant::now(),
+        );
+        if matches!(action, routing::StopAction::Interrupt(_) | routing::StopAction::Retry(_)) {
+            self.talk_queue.retain(|(k, _)| k != &key);
+            if !self.talk_stopping.contains(&key) {
+                self.talk_stopping.push(key);
+            }
+            self.status = "Stopped queued replies".into();
+        }
+    }
+
+    /// Posts the draft in the open PR's conversation and starts every agent it tags. While the
+    /// conversation is busy, the body waits in order instead of hitting convo::add's busy lock.
     fn send_talk(&mut self, pane: Pane) {
         let body = self.talk_draft.text.trim().to_string();
         if body.is_empty() || !self.has_repo() {
             return;
         }
+        let key = self.talk_key.clone();
         self.talk_draft.clear();
+        if self.talk_busy() || self.talk_stopping.contains(&key) {
+            self.talk_queue.push((key, body));
+            self.status = "Queued until the current reply finishes".into();
+            return;
+        }
+        self.post_talk_body(pane, body);
+    }
+
+    fn post_talk_body(&mut self, pane: Pane, body: String) {
         let store = self.talk_store();
         let key = self.talk_key.clone();
         if body == "/clear" {
@@ -895,10 +934,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.ws.poll();
     changed |= dropzone::poll(s, tx);
     changed |= agents::poll(s, now, tx);
+    s.talk_stop.observe(Instant::now(), s.talk_busy());
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
         if key == s.talk_key && s.has_repo() {
             s.talk = convo::load(&s.talk_store(), &key);
+        }
+        // A settled conversation releases its stop gate and admits one queued body in order.
+        if !s.ws.talking.iter().any(|(k, _)| k == &key) {
+            s.talk_stopping.retain(|k| k != &key);
+            if let Some(at) = s.talk_queue.iter().position(|(k, _)| k == &key) {
+                let (_, body) = s.talk_queue.remove(at);
+                if let Some(pane) = Pane::parse(&key) {
+                    s.post_talk_body(pane, body);
+                }
+            }
         }
         // Only invalidate the detail of the tab that actually finished, not whichever
         // tab happens to be visible (the old code reloaded the wrong pane).

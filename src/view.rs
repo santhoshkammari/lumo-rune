@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{Color, Cx, El, Icon, ScrollFade, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
+use rune::{Color, Cx, El, Icon, Key, KeyEvent, ScrollFade, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
 pub(crate) mod space_view;
@@ -1255,7 +1255,7 @@ fn talk_submit(s: &State, me: Pane) -> El {
     }
     b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
         if mode == composer_chrome::SubmitMode::Stop {
-            s.oc.stop();
+            s.stop_talk();
             tx.instant();
         } else {
             s.send_talk(me);
@@ -1269,8 +1269,19 @@ fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
     let busy = s.ws.talking.iter().any(|(key, _)| key == &s.talk_key);
     let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
-        .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k)
-        .key("talk-draft")
+       .on_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| {
+            if (e.key == Key::Escape || ((e.mods.cmd || e.mods.ctrl) && e.is_command('g')))
+                && !tx.key_repeat()
+                && s.talk_draft.text.trim().is_empty()
+                && s.talk_busy()
+            {
+                s.stop_talk();
+                tx.instant();
+                return true;
+            }
+            false
+        })
+        .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft")
         .clip_fade_linear(0.0, 16.0, 0.0, 0.0)
         .scroll_fade(ScrollFade::feather(16.0).end_only())
         .scroll_margin(16.0)
