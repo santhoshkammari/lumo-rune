@@ -24,7 +24,7 @@ const MISSING_ENGINE: &str = concat!(
 // OS's "not responding" threshold. A page that never settles (bot checks, stuck loads) is
 // read as-is when the timeout hits instead of freezing the app.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(3);
-const CDP_TIMEOUT: Duration = Duration::from_secs(4);
+const CDP_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
 const SETTLE: Duration = Duration::from_millis(250);

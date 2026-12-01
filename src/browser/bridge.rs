@@ -51,12 +51,12 @@ impl Bridge {
         std::thread::spawn(move || serve(&path, queue, waker));
     }
 
-    pub fn take(&self) -> Vec<Job> {
-        let Some(queue) = &self.queue else {
-            return Vec::new();
-        };
+    /// One job per frame: commands run on the frame thread, so draining a backlog in a single
+    /// poll would hold the UI for their combined time. The rest stay queued for later frames.
+    pub fn take(&self) -> Option<Job> {
+        let queue = self.queue.as_ref()?;
         let mut pending = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.drain(..).collect()
+        pending.pop_front()
     }
 }
 

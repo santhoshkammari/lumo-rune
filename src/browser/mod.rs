@@ -108,7 +108,7 @@ impl Browser {
         self.show_current();
         changed |= self.sync_address();
         changed |= self.refresh_status();
-        for job in self.bridge.take() {
+        if let Some(job) = self.bridge.take() {
             // An agent's page shows in the pane as soon as its command starts, so the person can
             // watch the browser work and take over the page while it does.
             self.open = true;
