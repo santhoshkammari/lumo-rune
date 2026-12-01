@@ -1,6 +1,7 @@
 //! `lumo serve`: an HTTP API so the iPhone app can see and drive everything the desktop app
-//! does, over Wi-Fi. Every request needs `Authorization: Bearer <token>`; the token lives next
-//! to the app config and is printed at startup. Routes are listed in `route`.
+//! does, over Wi-Fi, or over the internet with `--remote`. Every request needs
+//! `Authorization: Bearer <token>`; the token lives next to the app config and is printed at
+//! startup. Routes are listed in `route`.
 
 mod agents;
 mod board;
@@ -11,8 +12,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -21,6 +22,10 @@ use crate::projects;
 const DEFAULT_PORT: u16 = 7744;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_CONNECTIONS: usize = 16;
+/// Shared with OpenCode's own OpenTunnel client, so its identity and certificate are reused.
+const TUNNEL_PROFILE: &str = "default";
+/// First-run certificate issuance can take a few minutes; a saved identity attaches in seconds.
+const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A blocking semaphore: one shared pool caps concurrent connections, so a client that opens a
 /// socket and never sends cannot pin a thread forever.
@@ -100,7 +105,83 @@ impl Response {
     }
 }
 
-pub fn run() {
+/// A random DNS label so the public URL cannot be guessed from the tunnel hostname.
+/// The tunnel route, kept in `serve.route` beside the token: a fresh random route on every start
+/// would give the phone a new URL each time the server restarts.
+fn saved_route() -> String {
+    let path = token_path().with_file_name("serve.route");
+    let saved = std::fs::read_to_string(&path).unwrap_or_default().trim().to_string();
+    if valid_route(&saved) {
+        return saved;
+    }
+    let route = route_name();
+    let _ = std::fs::write(&path, &route);
+    route
+}
+
+fn valid_route(r: &str) -> bool {
+    r.len() == 21 && r.starts_with("lumo-") && r[5..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn route_name() -> String {
+    let mut bytes = [0u8; 8];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
+        // Still unique enough for a route label on systems without urandom.
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
+            ^ (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        bytes = n.to_le_bytes();
+    }
+    format!("lumo-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+fn public_url(route: &str, hostname: &str) -> String {
+    format!("https://{route}.{hostname}")
+}
+
+/// Attaches an OpenTunnel route pointing at the local listener and returns its public URL once
+/// the bridge is ready. The tunnel lives on a dedicated thread for the rest of the process: TLS
+/// terminates there, and the hosted relay forwards visitors to the loopback listener over WSS.
+fn start_remote(port: u16) -> Result<String, String> {
+    let route = saved_route();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("lumo-tunnel".into()).spawn(move || {
+        let started = (|| -> Result<(tokio::runtime::Runtime, opentunnel::Tunnel, String), String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime: {e}"))?;
+            let (tunnel, url) = runtime.block_on(async {
+                let client = opentunnel::Client::default();
+                let identity = client.ensure(TUNNEL_PROFILE).await.map_err(|e| format!("tunnel: {e}"))?;
+                let target = format!("127.0.0.1:{port}");
+                let routes = [(route.clone(), opentunnel::Route::from(target))].into();
+                let tunnel = client.connect(TUNNEL_PROFILE, routes).map_err(|e| format!("tunnel: {e}"))?;
+                tunnel.ready().await.map_err(|e| format!("tunnel: {e}"))?;
+                Ok::<_, String>((tunnel, public_url(&route, &identity.hostname)))
+            })?;
+            Ok((runtime, tunnel, url))
+        })();
+        match started {
+            Ok((runtime, mut tunnel, url)) => {
+                let _ = tx.send(Ok(url));
+                if let Err(e) = runtime.block_on(tunnel.wait()) {
+                    eprintln!("lumo serve: remote tunnel stopped: {e}");
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+            }
+        }
+    }).map_err(|e| format!("tunnel thread: {e}"))?;
+
+    // ensure waits for certificate issuance on a first run; a saved identity is quick.
+    match rx.recv_timeout(REMOTE_SETUP_TIMEOUT) {
+        Ok(result) => result,
+        Err(e) => Err(format!("remote access did not become ready in {}s: {e}", REMOTE_SETUP_TIMEOUT.as_secs())),
+    }
+}
+
+pub fn run(remote: bool) {
     let port = std::env::var("LUMO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
     let token = match load_or_create_token() {
         Ok(t) => t,
@@ -116,8 +197,23 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    println!("lumo serve on port {port}");
-    println!("token in {}", token_path().display());
+    if remote {
+        eprintln!("lumo serve: setting up remote access; the first run can take a minute...");
+        match start_remote(port) {
+            Ok(url) => {
+                println!("lumo serve on port {port}");
+                println!("remote: {url}");
+                println!("token: {token}");
+            }
+            Err(e) => {
+                eprintln!("lumo serve: remote access failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("lumo serve on port {port}");
+        println!("token in {}", token_path().display());
+    }
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -348,6 +444,16 @@ fn route(req: &Request) -> Result<Response, Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_urls() {
+        let route = route_name();
+        assert!(route.starts_with("lumo-"));
+        assert_eq!(route.len(), 21);
+        assert!(route[5..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert!(valid_route(&route) && !valid_route("lumo-xyz") && !valid_route(""));
+        assert_eq!(public_url(&route, "abc.opentunnel.xyz"), format!("https://{route}.abc.opentunnel.xyz"));
+    }
 
     #[test]
     fn decodes_queries() {

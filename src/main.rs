@@ -1163,7 +1163,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("serve") => {
-            serve::run();
+            let remote = args.iter().skip(2).any(|a| a == "--remote");
+            serve::run(remote);
             return;
         }
         Some("tool") => {
