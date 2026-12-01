@@ -23,6 +23,7 @@ mod tools;
 mod view;
 mod work;
 mod dash;
+mod echo;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

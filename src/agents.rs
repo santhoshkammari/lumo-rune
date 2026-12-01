@@ -2,7 +2,7 @@
 //! opencode-rune's own session timeline and composer (`session-view`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,12 +14,13 @@ use opencode_kit::model::{
 use opencode_kit::prompt::attachment_inputs;
 use rune::{FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
-use session_view::composer::{ComposerHost, is_stop_shortcut, land};
+use session_view::composer::{ComposerHost, is_stop_shortcut, land, land_in_place};
 use session_view::composer::attachments::{head, mime_for, name_of, push_unique};
 use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::echo;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -85,6 +86,9 @@ pub fn load_catalog(server: Server) -> Catalog {
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
+
+/// A prompt send returns its session, local id and the server's id, or the two ids and why it failed.
+type PromptSend = Result<(String, String, Option<String>), (String, String, String)>;
 
 #[derive(Clone)]
 struct PendingEntry { items: Vec<Pending>, at: Instant }
@@ -162,6 +166,9 @@ pub struct Oc {
     talk_at: Instant,
     made: Latest<Result<SessionInfo, String>>,
     sent: Latest<Result<(), String>>,
+    sent_prompt: Latest<PromptSend>,
+    /// Local user rows not yet replaced by the server's copy: (session, id, body).
+    echoes: echo::Echoes,
     pub edit: TextEdit,
     pub search: TextEdit,
     pub knobs: Knobs,
@@ -208,6 +215,8 @@ impl Default for Oc {
             talk_at: long_ago,
             made: Latest::default(),
             sent: Latest::default(),
+            sent_prompt: Latest::default(),
+            echoes: echo::Echoes::new(),
             edit: TextEdit::new(""),
             search: TextEdit::new(""),
             knobs: Knobs::default(),
@@ -295,6 +304,7 @@ fn clear_deleted_session(oc: &mut Oc, action: &SessionAction) {
     }
 
     oc.active = None;
+    if let Some(t) = oc.talk.borrow_mut().as_mut() { echo::forget_session(&mut oc.echoes, t, id) }
     *oc.talk.borrow_mut() = None;
 }
 
@@ -409,6 +419,7 @@ impl Oc {
         self.talk_load.set_waker(w.clone());
         self.made.set_waker(w.clone());
         self.sent.set_waker(w.clone());
+        self.sent_prompt.set_waker(w.clone());
         self.catalog_load.set_waker(w.clone());
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
@@ -565,6 +576,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         if self.active.as_deref() == Some(id) {
             return;
         }
+        if let Some(prev) = self.active.clone() { echo::prune_session(&mut self.echoes, &prev) }
         self.active = Some(id.to_string());
         *self.talk.borrow_mut() = None;
         self.talk_fp = TalkFp::default();
@@ -691,6 +703,26 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let oc = &mut s.oc;
     oc.clock = now;
     let mut changed = false;
+    if let Some(r) = oc.sent_prompt.take() {
+        match r {
+            Ok((session, mid, ack)) => {
+                if let Some(t) = oc.talk.borrow_mut().as_mut() {
+                    echo::landed(&mut oc.echoes, t, &session, &mid, ack.as_deref());
+                }
+                // The next page must merge even when its own fingerprint has not moved.
+                oc.talk_fp = TalkFp::default();
+            }
+            Err((session, mid, why)) => {
+                if let Some(t) = oc.talk.borrow_mut().as_mut() {
+                    echo::failed(&mut oc.echoes, t, &session, &mid);
+                } else {
+                    echo::discard(&mut oc.echoes, &session, &mid);
+                }
+                oc.note = format!("Send failed: {why}");
+            }
+        }
+        changed = true;
+    }
     if let Some(r) = oc.list_load.take() {
         match r {
             Ok((server, list, needs)) => {
@@ -719,7 +751,17 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(t) if oc.active.as_deref() == Some(t.session.as_str()) => {
                 let fp = talk_fp(&t);
                 if oc.talk_fp != fp {
-                    *oc.talk.borrow_mut() = Some(t);
+                    let fresh = t.messages.clone();
+                    let mut cur = oc.talk.borrow().as_ref().cloned().unwrap_or_else(|| Transcript {
+                        session: t.session.clone(), messages: Vec::new(),
+                    });
+                    if cur.session != t.session {
+                        cur = Transcript { session: t.session.clone(), messages: Vec::new() };
+                    }
+                    let old_ids: HashSet<String> = cur.messages.iter().map(|m| m.id().to_owned()).collect();
+                    echo::settle(&mut oc.echoes, &mut cur, &fresh, &old_ids);
+                    echo::merge(&mut cur, &fresh, &old_ids);
+                    *oc.talk.borrow_mut() = Some(cur);
                     oc.talk_fp = fp;
                     changed = true;
                 }
@@ -1025,23 +1067,32 @@ impl ComposerHost for State {
             Some((name, args)) if name != "clear" => (Some(name), args),
             _ => (None, text.clone()),
         };
+        let files = self.oc.chat.take_files();
         let mut wire = chat::wire(&body, &self.oc.chat.choices);
-        wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
+        // One id for the prompt, the local row and the server's ack: the row lands by id.
+        let mid = message_id();
+        let body_text = wire.text.clone();
+        let (echo, shift) = match &command {
+            Some(cmd) => {
+                let prefix = format!("/{cmd} ");
+                (format!("{prefix}{}", wire.text), prefix.len())
+            }
+            None => (wire.text.clone(), 0),
+        };
+        echo::record_extras_at(&mid, &wire, &files, shift);
+        wire.files.extend(attachment_inputs(&files));
+        let display = if command.is_some() { text.clone() } else { wire.display.clone() };
         let prompt = Prompt {
-            id: Some(message_id()),
-            text: wire.text.clone(),
+            id: Some(mid.clone()),
+            text: body_text,
             files: wire.files,
             agents: wire.agents,
             skills: wire.skills,
-            display_text: Some(if command.is_some() { text.clone() } else { wire.display.clone() }),
+            display_text: Some(display),
             command,
             ..Default::default()
         };
-        let mid = message_id();
-        let echo = match &prompt.command {
-            Some(cmd) => format!("/{cmd} {}", wire.display),
-            None => wire.display,
-        };
+        echo::add(&mut self.oc.echoes, &id, &mid, &echo);
         if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
             t.messages.push(Message::User { id: mid.clone(), text: echo });
         }
@@ -1052,11 +1103,18 @@ impl ComposerHost for State {
         self.oc.edit = TextEdit::new("");
         self.oc.edit.focused = focused;
         self.oc.chat.suggestions = None;
-        self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
-            server.send(&id, &prompt).map(|_| ()).map_err(err)
+        let busy = self.oc.busy();
+        self.oc.sent_prompt.request((server, id.clone(), mid.clone(), prompt), |(server, session, mid, prompt)| {
+            match server.send(&session, &prompt) {
+                Ok(ack) => Ok((session, mid, ack)),
+                Err(e) => Err((session, mid, err(e))),
+            }
         });
         self.oc.talk_at = Instant::now() - Duration::from_secs(4);
-        land(self, &id, &mid, "prompt", tx);
+        match echo::landing(busy) {
+            echo::Landing::Animate => land(self, &id, &mid, "prompt", tx),
+            echo::Landing::InPlace => land_in_place(self, &id, &mid, "prompt", tx),
+        }
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
         self.oc.stop();
