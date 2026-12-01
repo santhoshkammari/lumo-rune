@@ -291,7 +291,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
     let sub = if !ch.topic.is_empty() { ch.topic.clone() } else { format!("Agents: {}", s.cache.channel_agents) };
     let mut list = col().w_full().pb(12.0);
     if ws.board.messages.is_empty() {
-        list = list.child(empty("No messages yet", "Say something, or tag an agent with /name.", k));
+        list = list.child(empty("No messages yet", "Say something, or tag an agent with @name.", k));
     }
     let mut prev = None;
     for (i, m) in ws.board.messages.iter().enumerate() {
@@ -309,7 +309,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .on_key(|s: &mut State, ev, _| s.ws.mention_key(&ev.key))
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
     let tools = vec![
-        chat_tool("/", "Tag an agent (/name)", "draft-tag".into(), k, |s: &mut State| s.ws.insert_draft("/")),
+        chat_tool("@", "Tag an agent (@name)", "draft-tag".into(), k, |s: &mut State| s.ws.insert_draft("@")),
         chat_tool("#", "Link a channel", "draft-hash".into(), k, |s: &mut State| s.ws.insert_draft("#")),
     ];
     let mut composer = col().w_full().px(8.0).pb(8.0).pt(2.0).gap(6.0);
@@ -674,7 +674,7 @@ fn agents_view(s: &State, k: &Kit) -> El {
         };
         col().w_full().max_w(640.0).padding(24.0).gap(16.0)
             .child(text(if new { "New agent".to_string() } else { format!("@{}", ws.a_handle.text) }).font(k.ty.body_medium).color(k.c.text_base))
-            .child(caption("Agents are board members backed by an OpenCode session per channel. Tag /handle in any channel and it runs `opencode run` in its folder, then posts its reply.", k).wrap())
+            .child(caption("Agents are board members backed by an OpenCode session per channel. Tag @handle in any channel and it runs `opencode run` in its folder, then posts its reply.", k).wrap())
             .child(f("Handle", "fix", &ws.a_handle, "ag-handle", |s| &mut s.ws.a_handle))
             .child(f("Display name", "Fix", &ws.a_display, "ag-display", |s| &mut s.ws.a_display))
             .child(agent_picker(s, k))
