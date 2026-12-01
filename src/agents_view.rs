@@ -92,6 +92,7 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
         .children(suggestion_view(s, k))
         // A timeline image dragged out of Lumo attaches on the composer; external files are
         // refused here so the page's drop target handles them.
+        .children(history_view::view(s, k))
         .child(session_view::composer::dock(s, p)
             .on_drop_files(crate::dropzone::drop)
             .accepts_files(session_view::images::drag::is_own)
