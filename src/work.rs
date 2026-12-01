@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
 pub const HUMAN: &str = "santhosh";
@@ -240,12 +240,28 @@ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
 
 /// `@handle` names in `body`, in order, without repeats.
 /// Message boxes insert `@handle`; `/handle` stays accepted for older messages.
+/// A name inside `backticks` or a fenced block is text: discussing an agent never wakes it.
 pub fn mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let b = body.as_bytes();
     let mut i = 0;
+    let mut code = false;
     while i < b.len() {
         let c = b[i];
+        if c == b'`' {
+            // Any run of backticks toggles: inline `x` and a ``` fence both open and close.
+            let mut end = i;
+            while end < b.len() && b[end] == b'`' {
+                end += 1;
+            }
+            code = !code;
+            i = end;
+            continue;
+        }
+        if code {
+            i += 1;
+            continue;
+        }
         let prev = if i == 0 { None } else { Some(b[i - 1]) };
         let starts = match c {
             b'@' => prev.is_none_or(|p| !(p.is_ascii_alphanumeric() || p == b'_' || p == b'@')),
@@ -398,10 +414,6 @@ pub fn targets(board: &Board, channel: &Channel, body: &str) -> Vec<String> {
     agents.iter().filter(|a| **a == "kiwi").map(|s| s.to_string()).collect()
 }
 
-/// Agent messages after the last human message in a channel; past this, agents tagging each
-/// other stop waking one another until a human speaks again.
-pub const MAX_AGENT_HOPS: usize = 8;
-
 /// [`run_agent`]'s error when the agent is already answering in that channel.
 pub const BUSY: &str = "already answering in this channel";
 
@@ -410,7 +422,7 @@ pub fn last_message_id_at(db: &Path, channel: i64) -> i64 {
     open_at(db).ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
 }
 
-/// Records when a turn began, so an agent tagging another wakes it exactly once. Shared by the
+/// Records when a turn began, so a human message wakes each agent exactly once. Shared by the
 /// desktop composer and the phone API.
 pub fn mark_turn_start(started: &mut HashMap<(String, i64), i64>, db: &Path, handle: &str, channel: i64) {
     started.insert((handle.to_string(), channel), last_message_id_at(db, channel));
@@ -421,44 +433,42 @@ pub fn wake_after_turn(db: &Path, started: &HashMap<(String, i64), i64>, running
     pending_wakes(db, started, running)
 }
 
-/// Agents tagged by another agent's channel message who have not seen it yet: (handle, channel).
-/// An agent has seen a message when its latest turn started after it (`started`: the newest
+/// Agents the newest human message names who have not answered it yet: (handle, channel).
+/// An agent has answered when a turn started at or after that message (`started`: the newest
 /// message id when the turn began), or, with no turn on record, when it spoke after it.
-/// Only the conversation since the last human message counts, capped at [`MAX_AGENT_HOPS`].
+///
+/// Only a human message wakes anyone. A name in an agent's prose is text, not a handoff: agents
+/// reach each other with `lumo_ask`, which runs the turn itself and records `meta.woken`.
 pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64), i64>, running: &[(String, i64)]) -> Vec<(String, i64)> {
     let Ok(c) = open_at(db) else { return vec![] };
     let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
         .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
     let channels: Vec<i64> = c.prepare("SELECT DISTINCT channel_id FROM messages WHERE created_at > ?1")
         .and_then(|mut st| st.query_map([now() - 1800.0], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
+    let newest_human = |ch: i64| -> Option<(i64, String, String)> {
+        c.query_row(
+            "SELECT id, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL ORDER BY id DESC LIMIT 1",
+            params![ch, HUMAN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()
+    };
     let mut out = vec![];
     for ch in channels {
-        let human: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL", params![ch, HUMAN], |r| r.get(0)).unwrap_or(0);
-        if human == 0 {
-            continue;
-        }
-        let msgs: Vec<(i64, String, String, String)> = c.prepare("SELECT id, author, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND thread_id IS NULL AND id > ?2 ORDER BY id")
-            .and_then(|mut st| st.query_map(params![ch, human], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|rows| rows.filter_map(Result::ok).collect()))
+        let Some((id, body, meta)) = newest_human(ch) else { continue };
+        // An ask already ran the agents it names; waking them again would double the turn.
+        let woken: Vec<String> = serde_json::from_str::<serde_json::Value>(&meta).ok()
+            .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
             .unwrap_or_default();
-        if msgs.len() >= MAX_AGENT_HOPS {
-            continue;
-        }
-        for (id, author, body, meta) in &msgs {
-            // A dispatch already ran the agents it names; waking them again would double the turn.
-            let woken: Vec<String> = serde_json::from_str::<serde_json::Value>(meta).ok()
-                .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
-                .unwrap_or_default();
-            for t in mentions(body) {
-                if t == *author || woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
-                    continue;
-                }
-                let seen = match started.get(&(t.clone(), ch)) {
-                    Some(at) => at >= id,
-                    None => msgs.iter().any(|(later, a, _, _)| later > id && *a == t),
-                };
-                if !seen {
-                    out.push((t, ch));
-                }
+        for t in mentions(&body) {
+            if woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
+                continue;
+            }
+            let seen = match started.get(&(t.clone(), ch)) {
+                Some(at) => *at >= id,
+                None => c.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3",
+                    params![ch, t], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0,
+            };
+            if !seen {
+                out.push((t, ch));
             }
         }
     }
@@ -794,6 +804,11 @@ mod tests {
         assert_eq!(mentions("mixed /fix and @kiwi"), vec!["fix", "kiwi"]);
         assert!(mentions("no tags").is_empty());
         assert!(mentions("path /home/ntlpt24 and http://example.com/foo").is_empty());
+        // Discussing an agent never wakes it.
+        assert_eq!(mentions("e.g. `@rbi` handles the PDF"), Vec::<String>::new());
+        assert_eq!(mentions("run `@fix` then @kiwi"), vec!["kiwi"]);
+        assert!(mentions("```\n@rbi example\n```").is_empty());
+        assert_eq!(mentions("```\n@rbi\n```\n@kiwi go"), vec!["kiwi"]);
     }
 
     #[test]
@@ -1086,7 +1101,7 @@ mod more_tests {
     }
 
     #[test]
-    fn agent_tags_wake_unseen_agents_only() {
+    fn only_a_human_message_wakes_agents() {
         let dir = std::env::temp_dir().join(format!("lumo-wakes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1096,21 +1111,27 @@ mod more_tests {
              CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL);
              CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', hidden INTEGER DEFAULT 0);
              INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('kiwi', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
+        let empty = std::collections::HashMap::new();
+        post_at(&db, 1, HUMAN, "good morning").unwrap();
+        // Naming a colleague in prose is text, not a handoff: no turn starts for joker.
+        post_at(&db, 1, "joker", "@kiwi your take?").unwrap();
+        assert!(pending_wakes(&db, &empty, &[]).is_empty(), "agent messages never wake agents");
+        assert!(pending_wakes(&db, &empty, &[("kiwi".into(), 1)]).is_empty());
         let human = post_at(&db, 1, HUMAN, "@kiwi get joker talking").unwrap();
-        post_meta(&db, 1, "kiwi", "@joker your take?", r#"{"woken":["joker"]}"#).unwrap();
-        let ask = post_at(&db, 1, "joker", "chaos. @kiwi your take?").unwrap();
-        post_at(&db, 1, "kiwi", "Banter started").unwrap();
+        assert_eq!(pending_wakes(&db, &empty, &[]), vec![("kiwi".to_string(), 1)]);
+        assert!(pending_wakes(&db, &empty, &[("kiwi".into(), 1)]).is_empty(), "a running agent is not woken twice");
         let mut started = std::collections::HashMap::new();
         started.insert(("kiwi".to_string(), 1), human);
-        // Kiwi's turn began before joker asked, so kiwi is woken; joker was run by the dispatch.
-        assert_eq!(pending_wakes(&db, &started, &[]), vec![("kiwi".to_string(), 1)]);
-        assert!(pending_wakes(&db, &started, &[("kiwi".into(), 1)]).is_empty(), "a running agent is not woken twice");
-        started.insert(("kiwi".to_string(), 1), ask);
-        assert!(pending_wakes(&db, &started, &[]).is_empty(), "a turn that began after the tag has seen it");
-        for i in 0..MAX_AGENT_HOPS {
+        assert!(pending_wakes(&db, &started, &[]).is_empty(), "a turn that began after the message has seen it");
+        // An ask already ran the agents it names.
+        assert!(pending_wakes(&db, &empty, &[]).len() == 1, "no turn on record: the human message is still owed an answer");
+        post_meta(&db, 1, HUMAN, "@kiwi run joker", r#"{"woken":["kiwi"]}"#).unwrap();
+        assert!(pending_wakes(&db, &empty, &[]).is_empty(), "an ask already ran the agents it names");
+        // No hop cap: a long agent thread cannot start one either.
+        for i in 0..20 {
             post_at(&db, 1, "joker", &format!("@kiwi {i}")).unwrap();
         }
-        assert!(pending_wakes(&db, &std::collections::HashMap::new(), &[]).is_empty(), "hop cap stops agent ping-pong");
+        assert!(pending_wakes(&db, &empty, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
