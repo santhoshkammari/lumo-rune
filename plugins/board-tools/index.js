@@ -77,13 +77,20 @@ const CLI_TOOLS = [
       "channel tagging the agent and wakes it there. agent only: goes to the agent's DM. channel only: " +
       "posts and wakes whoever the message @tags. session_id: straight into that session (for side " +
       "discussions). Give at least one of channel, agent, session_id. background (default true) returns " +
-      "once the message is posted; false waits for the replies.",
+      "once the message is posted; false waits for the replies. The dispatched agent reports its " +
+      "final answer back to this session unless report_to names another ses_ id or is 'none'.",
     properties: {
       message: { type: "string", description: "What to say" },
       channel: { type: "string", description: "Channel name or id (optional)" },
       agent: { type: "string", description: "Agent handle (optional)" },
       session_id: { type: "string", description: "OpenCode session id, ses_... (optional)" },
       background: { type: "boolean", description: "Default true: do not wait for the reply" },
+      report_to: {
+        type: "string",
+        description:
+          "Where the dispatched agent's final answer goes. Omit it to report back to this session. " +
+          "Give a ses_ id for a different session, or 'none' to stay silent (fire and forget).",
+      },
     },
     required: ["message"],
   },
@@ -195,6 +202,17 @@ async function askerHandle(db, sessionID) {
 // Mirror Python's str.title(): a-z at a word boundary (start or after a non-letter).
 function titleCase(handle) {
   return handle.replace(/(^|[^a-z])([a-z])/g, (_m, p, c) => p + c.toUpperCase());
+}
+
+// A dispatched agent reports its final answer to the caller's session unless report_to says
+// otherwise. This is an instruction to the child, so the return path works without the child
+// ever being told who dispatched it.
+function reportTrailer(reportTo, sessionID) {
+  if (reportTo === "none") return "";
+  const target = typeof reportTo === "string" && reportTo.trim() ? reportTo.trim() : sessionID;
+  return "\n\nWhen you are done, report your final answer to session " + target + " with " +
+    "lumo_dispatch({ session_id: " + JSON.stringify(target) + ", message: \"...\" }). " +
+    "Do this even if you also posted in a channel.";
 }
 
 function resolveMentions(db, channelId, author, body) {
@@ -309,6 +327,10 @@ export default {
             const from = (await askerHandleFor(context.sessionID)) || "opencode";
             if (tool.name === "post_channel")
               return lumoTool(lumoBin, "dispatch", { ...input, from, background: true });
+            if (tool.name === "dispatch") {
+              const message = String(input.message || "") + reportTrailer(input.report_to, context.sessionID);
+              return lumoTool(lumoBin, "dispatch", { ...input, message, from });
+            }
             return lumoTool(lumoBin, tool.name, { ...input, from });
           },
         });
