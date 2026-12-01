@@ -256,27 +256,29 @@ impl Chat {
         self.choices.iter().filter(|c| n.is_empty() || c.label.to_lowercase().contains(&n)).collect()
     }
 
-    /// A stable key for a file, so the same file is not added twice.
-    pub fn identity(a: &Attachment) -> String {
-        format!("{}|{}|{}", a.name, a.mime, a.bytes.len())
+    /// The id the shared composer chips emit for a file: byte address and length, or its
+    /// media ref. This must agree with session_view::images::identity, since that is the
+    /// key a chip's X sends back through composer_remove_attachment.
+    pub fn chip_identity(a: &Attachment) -> String {
+        session_view::images::identity(a)
     }
 
-    /// Adds a file unless it is a duplicate or exceeds MAX_BYTES.
+    /// Adds a file unless it is a duplicate or exceeds MAX_BYTES. Like upstream's
+    /// push_unique, duplicates are decided by bytes and media, not by the file name.
     pub fn add_file(&mut self, a: Attachment) -> bool {
         if a.bytes.len() > MAX_BYTES {
             return false;
         }
-        let key = Self::identity(&a);
-        if self.files.iter().any(|f| Self::identity(f) == key) {
+        if self.files.iter().any(|f| f.bytes == a.bytes && f.media == a.media) {
             return false;
         }
         self.files.push(a);
         true
     }
 
-    /// Drops the file with this identity, if present.
+    /// Drops the file whose chip id this is, if present.
     pub fn remove_file(&mut self, identity: &str) {
-        self.files.retain(|f| Self::identity(f) != identity);
+        self.files.retain(|f| Self::chip_identity(f) != identity);
     }
 
     /// Moves the files out, leaving the list empty.
@@ -444,11 +446,11 @@ mod tests {
         assert!(!c.add_file(a.clone()));
         assert!(!c.add_file(att("big.bin", "application/octet-stream", MAX_BYTES + 1)));
         assert_eq!(c.files.len(), 1);
-        assert_eq!(Chat::identity(&a), "a.txt|text/plain|4");
+        assert_eq!(Chat::chip_identity(&a), format!("{:x}:4", a.bytes.as_ptr() as usize));
         assert_eq!(c.take_files().len(), 1);
         assert!(c.files.is_empty());
         assert!(c.add_file(a.clone()));
-        c.remove_file(&Chat::identity(&a));
+        c.remove_file(&Chat::chip_identity(&a));
         assert!(c.files.is_empty());
     }
 
@@ -512,5 +514,55 @@ mod tests {
         assert_eq!(w.skills[0].id, "review");
         assert_eq!(w.files.len(), 1);
         assert_eq!(w.files[0].uri, "file:///tmp/a.png");
+    }
+
+    #[test]
+    fn chip_removal_uses_upstream_byte_identity() {
+        let mut c = Chat::default();
+        let a = att("same.txt", "text/plain", 4);
+        // Same name, mime and length, but different bytes: the shared chips give these two
+        // different ids, so a click on one X must not remove both (nor nothing at all).
+        let b = Attachment {
+            name: "same.txt".into(),
+            mime: "text/plain".into(),
+            bytes: Arc::from(vec![9u8; 4]),
+            media: None,
+        };
+        let id_a = session_view::images::identity(&a);
+        let id_b = session_view::images::identity(&b);
+        assert_ne!(id_a, id_b);
+        assert!(c.add_file(a));
+        assert!(c.add_file(b));
+        assert_eq!(c.files.len(), 2);
+
+        c.remove_file(&id_a);
+        assert_eq!(c.files.len(), 1);
+        assert_eq!(session_view::images::identity(&c.files[0]), id_b);
+        c.remove_file(&id_b);
+        assert!(c.files.is_empty());
+    }
+
+    #[test]
+    fn dedupe_is_by_bytes_not_filename() {
+        let mut c = Chat::default();
+        let a = att("a.txt", "text/plain", 4);
+        assert!(c.add_file(a.clone()));
+        // Same bytes under a different name are the same attachment upstream.
+        assert!(!c.add_file(Attachment { name: "b.txt".into(), ..a.clone() }));
+        assert_eq!(c.files.len(), 1);
+    }
+
+    #[test]
+    fn sends_only_the_files_left_after_removal() {
+        let mut c = Chat::default();
+        let keep = att("keep.txt", "text/plain", 3);
+        let drop = att("drop.txt", "text/plain", 5);
+        let drop_id = session_view::images::identity(&drop);
+        assert!(c.add_file(keep.clone()));
+        assert!(c.add_file(drop));
+        c.remove_file(&drop_id);
+        let sent = c.take_files();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(session_view::images::identity(&sent[0]), session_view::images::identity(&keep));
     }
 }

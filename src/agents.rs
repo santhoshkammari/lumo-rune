@@ -24,6 +24,9 @@ use crate::chat::{self, Chat, Choice, Kind, Suggest};
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
 
+/// The id of the one cancelable chip for an in-flight attachment read.
+const ATTACH_CHIP_ID: &str = "composer-attach-load";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     NeedsInput,
@@ -184,6 +187,8 @@ pub struct Oc {
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
     children_at: Instant,
     attach_load: Latest<Result<Vec<Attachment>, String>>,
+    /// Name on the cancelable chip while picked files are being read.
+    attach_label: String,
     dock_shown: Option<String>,
     pub session_files: Vec<String>,
     session_files_load: Latest<Result<Vec<String>, String>>,
@@ -229,6 +234,7 @@ impl Default for Oc {
             children_load: Latest::default(),
             children_at: long_ago,
             attach_load: Latest::default(),
+            attach_label: String::new(),
             dock_shown: None,
             session_files: Vec::new(),
             session_files_load: Latest::default(),
@@ -276,6 +282,15 @@ fn load_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<Attachment>, String>
         push_unique(&mut out, read_attachment(&path)?);
     }
     Ok(out)
+}
+
+/// Names the in-flight read on its cancelable chip.
+fn load_label(paths: &[std::path::PathBuf]) -> String {
+    match paths {
+        [] => String::new(),
+        [one] => name_of(one),
+        [first, rest @ ..] => format!("{} +{} more", name_of(first), rest.len()),
+    }
 }
 
 fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
@@ -496,12 +511,40 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.suggestion_sel = 0;
     }
 
+    /// Reads picked files off-thread, naming the chip that can cancel the read.
+    pub fn attach_load_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.attach_label = load_label(&paths);
+        self.attach_load.request(paths, load_paths);
+    }
+
+    /// The cancelable chip shown while a picked file's bytes are still being read.
+    pub fn attach_uploads(&self) -> Vec<(String, String, u32)> {
+        if self.attach_load.is_pending() {
+            vec![(ATTACH_CHIP_ID.to_string(), self.attach_label.clone(), 0)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Stops an in-flight read: its answer is dropped, so its bytes never reach the composer.
+    pub fn cancel_attach_load(&mut self) -> bool {
+        if !self.attach_load.is_pending() {
+            return false;
+        }
+        self.attach_load.cancel();
+        self.attach_label.clear();
+        true
+    }
+
     /// Native, non-blocking file picker; bytes are read on a worker by `attach_load`.
     pub fn pick_attachment_files(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions { title: "Attach images or files".into(), ..Default::default() };
         tx.open_files(options, |s: &mut State, result, _| match result {
             Ok(Some(paths)) if !paths.is_empty() => {
-                s.oc.attach_load.request(paths, load_paths);
+                s.oc.attach_load_paths(paths);
             }
             Ok(_) => {}
             Err(e) => s.oc.note = format!("Attach failed: {e}"),
@@ -756,6 +799,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(r) = oc.attach_load.take() {
+        oc.attach_label.clear();
         match r {
             Ok(files) => for f in files { push_unique(&mut oc.chat.files, f); },
             Err(e) => oc.note = e,
@@ -979,8 +1023,16 @@ impl ComposerHost for State {
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
         if files.is_empty() { return false; }
-        self.oc.attach_load.request(files.to_vec(), load_paths);
+        self.oc.attach_load_paths(files.to_vec());
         true
+    }
+    fn composer_uploading(&self) -> Vec<(String, String, u32)> {
+        self.oc.attach_uploads()
+    }
+    fn composer_cancel_upload(&mut self, id: &str) {
+        if id == ATTACH_CHIP_ID {
+            self.oc.cancel_attach_load();
+        }
     }
     fn composer_pick_attachment(&mut self, tx: &mut Tx) {
         self.oc.pick_attachment_files(tx);
@@ -1025,6 +1077,8 @@ impl ComposerHost for State {
             Some((name, args)) if name != "clear" => (Some(name), args),
             _ => (None, text.clone()),
         };
+        // Only files already in hand go out; a read still running is stopped, not waited for.
+        self.oc.cancel_attach_load();
         let mut wire = chat::wire(&body, &self.oc.chat.choices);
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let prompt = Prompt {
@@ -1181,4 +1235,58 @@ impl session_view::dock::DockHost for State {
 pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn cancel_drops_an_in_flight_attach_load() {
+        let mut oc = Oc::default();
+        assert!(oc.attach_uploads().is_empty());
+        assert!(!oc.cancel_attach_load());
+
+        // Hold the work open so the cancel lands while it is still running.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        oc.attach_label = "late.png".into();
+        oc.attach_load.request((), move |()| {
+            started_tx.send(()).ok();
+            let _ = release_rx.recv();
+            Ok(vec![Attachment {
+                name: "late.png".into(),
+                mime: "image/png".into(),
+                bytes: Arc::from(vec![1u8, 2, 3]),
+                media: None,
+            }])
+        });
+        assert!(started_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(oc.attach_load.is_pending());
+        assert_eq!(oc.attach_uploads(), vec![(ATTACH_CHIP_ID.to_owned(), "late.png".into(), 0)]);
+
+        assert!(oc.cancel_attach_load());
+        assert!(oc.attach_uploads().is_empty());
+        assert!(oc.attach_load.take().is_none());
+
+        release_tx.send(()).ok();
+        // Its bytes finish on the worker but the answer never lands.
+        assert!(oc.attach_load.take().is_none());
+        assert!(oc.chat.files.is_empty());
+    }
+
+    #[test]
+    fn attach_label_names_the_picked_files() {
+        assert_eq!(load_label(&[]), "");
+        assert_eq!(load_label(&[std::path::PathBuf::from("a.png")]), "a.png");
+        assert_eq!(
+            load_label(&[
+                std::path::PathBuf::from("a.png"),
+                std::path::PathBuf::from("b.txt"),
+                std::path::PathBuf::from("c.pdf"),
+            ]),
+            "a.png +2 more"
+        );
+    }
 }
