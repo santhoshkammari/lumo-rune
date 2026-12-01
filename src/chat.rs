@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use opencode_kit::client::PathAttachment;
 use opencode_kit::model::Attachment;
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
@@ -61,6 +62,8 @@ pub enum Suggest {
 #[derive(Default)]
 pub struct Chat {
     pub files: Vec<Attachment>,
+    /// Files uploaded to a remote server, sent by path rather than inline.
+    pub paths: Vec<PathAttachment>,
     pub commands: Vec<Command>,
     pub choices: Vec<Choice>,
     pub history: Vec<String>,
@@ -279,6 +282,25 @@ impl Chat {
         self.files.retain(|f| Self::identity(f) != identity);
     }
 
+    /// Adds a landed remote upload, one entry per server path.
+    pub fn add_path(&mut self, p: PathAttachment) -> bool {
+        if self.paths.iter().any(|x| x.path == p.path) {
+            return false;
+        }
+        self.paths.push(p);
+        true
+    }
+
+    /// Drops the landed upload with this server path, if present.
+    pub fn remove_path(&mut self, path: &str) {
+        self.paths.retain(|p| p.path != path);
+    }
+
+    /// Moves landed uploads out for the next send.
+    pub fn take_paths(&mut self) -> Vec<PathAttachment> {
+        std::mem::take(&mut self.paths)
+    }
+
     /// Moves the files out, leaving the list empty.
     pub fn take_files(&mut self) -> Vec<Attachment> {
         std::mem::take(&mut self.files)
@@ -450,6 +472,20 @@ mod tests {
         assert!(c.add_file(a.clone()));
         c.remove_file(&Chat::identity(&a));
         assert!(c.files.is_empty());
+    }
+
+    #[test]
+    fn landed_paths_dedupe_and_take() {
+        let mut c = Chat::default();
+        let p = PathAttachment { name: "a.png".into(), mime: "image/png".into(), path: "/tmp/a.png".into() };
+        assert!(c.add_path(p.clone()));
+        assert!(!c.add_path(p.clone()));
+        assert_eq!(c.paths.len(), 1);
+        assert_eq!(c.take_paths(), vec![p.clone()]);
+        assert!(c.paths.is_empty());
+        assert!(c.add_path(p.clone()));
+        c.remove_path("/tmp/a.png");
+        assert!(c.paths.is_empty());
     }
 
     #[test]

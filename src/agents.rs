@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use opencode_kit::client::{Prompt, Server, message_id};
+use opencode_kit::client::{PathAttachment, Prompt, Server, UploadError, message_id};
 use opencode_kit::model::{
     Attachment, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
 };
@@ -20,6 +20,7 @@ use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::uploads;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -173,6 +174,8 @@ pub struct Oc {
     catalog_load: Latest<Catalog>,
     /// Lightweight composer state: attachments, commands, @ choices, history, subagents.
     pub chat: Chat,
+    /// Remote attachment copies in flight, with their progress and stop flags.
+    pub uploads: uploads::UploadRunner,
     pub slash_search: TextEdit,
     pub at_search: TextEdit,
     pub suggestion_sel: usize,
@@ -218,6 +221,7 @@ impl Default for Oc {
             catalog: Catalog::default(),
             catalog_load: Latest::default(),
             chat: Chat::default(),
+            uploads: uploads::UploadRunner::default(),
             slash_search: TextEdit::new(""),
             at_search: TextEdit::new(""),
             suggestion_sel: 0,
@@ -276,6 +280,26 @@ fn load_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<Attachment>, String>
         push_unique(&mut out, read_attachment(&path)?);
     }
     Ok(out)
+}
+
+/// Streams one file to a remote server. The progress callback also carries the stop flag: when
+/// cancel or stall turns it false, `Server::upload` ends and reports `Aborted`.
+fn remote_copy(
+    server: Server,
+    directory: String,
+    path: std::path::PathBuf,
+    name: String,
+    size: u64,
+) -> uploads::Copy {
+    Box::new(move |sent| {
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| uploads::CopyError::Failed(format!("{name}: {e}")))?;
+        match server.upload(&directory, &name, &mut file, size, sent) {
+            Ok(path) => Ok(path),
+            Err(UploadError::Aborted) => Err(uploads::CopyError::Aborted),
+            Err(UploadError::Failed(error)) => Err(uploads::CopyError::Failed(error)),
+        }
+    })
 }
 
 fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
@@ -413,6 +437,7 @@ impl Oc {
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
         self.children_load.set_waker(w.clone());
+        self.uploads.set_waker(w.clone());
         self.attach_load.set_waker(w);
     }
 
@@ -500,12 +525,47 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
     pub fn pick_attachment_files(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions { title: "Attach images or files".into(), ..Default::default() };
         tx.open_files(options, |s: &mut State, result, _| match result {
-            Ok(Some(paths)) if !paths.is_empty() => {
-                s.oc.attach_load.request(paths, load_paths);
-            }
+            Ok(Some(paths)) if !paths.is_empty() => s.oc.attach_picked(paths),
             Ok(_) => {}
             Err(e) => s.oc.note = format!("Attach failed: {e}"),
         });
+    }
+
+    /// Small/native files keep the local inline fast path; other files on a remote server get one
+    /// background copy each, with progress, cancel and stall handled by `uploads`.
+    fn attach_picked(&mut self, paths: Vec<std::path::PathBuf>) {
+        let remote = self.server.as_ref().is_some_and(|s| !s.is_local());
+        if !remote {
+            self.attach_load.request(paths, load_paths);
+            return;
+        }
+        let (mut inline, mut copies) = (Vec::new(), Vec::new());
+        for path in paths {
+            let size = match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => m.len(),
+                _ => continue,
+            };
+            let head = head(&path).unwrap_or_default();
+            let mime = mime_for(&path, &head).to_string();
+            let native = mime.starts_with("image/") || mime == "application/pdf";
+            if native && size <= chat::MAX_BYTES as u64 {
+                inline.push(path);
+            } else {
+                let name = name_of(&path);
+                copies.push((path, name, mime, size));
+            }
+        }
+        if !inline.is_empty() {
+            self.attach_load.request(inline, load_paths);
+        }
+        let directory = self.current().map(|c| c.directory.clone()).unwrap_or_default();
+        for (path, name, mime, size) in copies {
+            let Some(server) = self.server.clone() else { break };
+            let copy = remote_copy(server, directory.clone(), path, name.clone(), size);
+            self.uploads.start(uploads::UploadSpec {
+                id: message_id(), name, mime, size, copy,
+            });
+        }
     }
 
     pub fn open_child(&mut self, id: &str) {
@@ -762,6 +822,11 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    let up = oc.uploads.poll(now);
+    for due in up.wakes { tx.wake_at(due); }
+    for path in up.landed { oc.chat.add_path(path); changed = true; }
+    for e in up.errors { oc.note = e; changed = true; }
+    if up.changed { changed = true; }
     if let (Some(server), Some(id)) = (oc.server.clone(), oc.active.clone()) {
         if oc.session_files_at.elapsed() > Duration::from_secs(5) && !oc.session_files_load.is_pending() {
             oc.session_files_at = Instant::now();
@@ -974,12 +1039,26 @@ impl ComposerHost for State {
     fn composer_remove_attachment(&mut self, identity: &str) {
         self.oc.chat.remove_file(identity);
     }
+    fn composer_path_attachments(&self) -> &[PathAttachment] {
+        &self.oc.chat.paths
+    }
+    fn composer_remove_path_attachment(&mut self, path: &str) {
+        self.oc.chat.remove_path(path);
+    }
+    fn composer_uploading(&self) -> Vec<(String, String, u32)> {
+        self.oc.uploads.uploads().list().iter()
+            .map(|u| (u.id.clone(), u.name.clone(), u.percent()))
+            .collect()
+    }
+    fn composer_cancel_upload(&mut self, id: &str) {
+        self.oc.uploads.cancel(id);
+    }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
         push_unique(&mut self.oc.chat.files, a)
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
         if files.is_empty() { return false; }
-        self.oc.attach_load.request(files.to_vec(), load_paths);
+        self.oc.attach_picked(files.to_vec());
         true
     }
     fn composer_pick_attachment(&mut self, tx: &mut Tx) {
@@ -1014,6 +1093,11 @@ impl ComposerHost for State {
         if text.is_empty() {
             return;
         }
+        if !self.oc.uploads.is_empty() {
+            self.oc.note = "Wait for file uploads to finish before sending".into();
+            tx.instant();
+            return;
+        }
         if text == "/clear" {
             // A fresh session in the same folder takes this one's place; the old one stays listed.
             let dir = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
@@ -1031,6 +1115,7 @@ impl ComposerHost for State {
             id: Some(message_id()),
             text: wire.text.clone(),
             files: wire.files,
+            attachments: self.oc.chat.take_paths(),
             agents: wire.agents,
             skills: wire.skills,
             display_text: Some(if command.is_some() { text.clone() } else { wire.display.clone() }),
