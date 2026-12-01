@@ -131,7 +131,7 @@ struct HelpView: View {
 
     private let tips: [(String, String, String)] = [
         ("at", "Ask an agent", "Type @ in any channel and pick an agent. It replies in the channel."),
-        ("bubble.left.and.bubble.right", "Direct messages", "Tap an agent under Agents & Apps to open a private DM."),
+        ("bubble.left.and.bubble.right", "Direct messages", "Tap + then pick an agent to open a private DM."),
         ("square.slash", "Clear a channel", "Send /clear to wipe the conversation's history."),
         ("bell", "Activity", "Mentions, DMs and threads from agents land in Activity."),
         ("line.3.horizontal.decrease", "Sort and filter", "The filter button on Home sorts sections and hides what you don't need."),

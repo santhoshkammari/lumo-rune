@@ -198,7 +198,13 @@ func ago(_ unix: Double) -> String {
 /// Inline markdown (bold, italics, code, links) that keeps line breaks.
 func markdown(_ text: String) -> AttributedString {
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    var s = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    // Inline `code`: smaller monospace on a grey chip, like ChatGPT.
+    for run in s.runs where run.inlinePresentationIntent?.contains(.code) == true {
+        s[run.range].font = .system(size: 15, design: .monospaced)
+        s[run.range].backgroundColor = Color(white: 0.5, opacity: 0.22)
+    }
+    return s
 }
 
 /// Block markdown: headings, lists, code blocks, quotes, tables and rules, with inline styling inside.
@@ -216,20 +222,20 @@ struct MarkdownText: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(Self.parse(text).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let s):
-                    Text(markdown(s)).font(level == 1 ? .title3.weight(.bold) : level == 2 ? .headline : .subheadline.weight(.semibold))
-                        .padding(.top, 2)
+                    Text(markdown(s)).font(level == 1 ? .title2.weight(.bold) : level == 2 ? .title3.weight(.bold) : .headline)
+                        .padding(.top, 6)
                 case .paragraph(let s):
-                    Text(markdown(s))
+                    Text(markdown(s)).lineSpacing(4)
                 case .item(let marker, let s, let indent):
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(marker).foregroundStyle(.secondary).monospacedDigit()
-                        Text(markdown(s))
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(marker).foregroundStyle(.secondary).monospacedDigit().frame(minWidth: 14, alignment: .trailing)
+                        Text(markdown(s)).lineSpacing(4)
                     }
-                    .padding(.leading, CGFloat(indent) * 14)
+                    .padding(.leading, CGFloat(indent) * 18)
                 case .code(let lang, let s):
                     VStack(alignment: .leading, spacing: 4) {
                         if !lang.isEmpty { Text(lang).font(.caption2.weight(.semibold)).foregroundStyle(.secondary) }
@@ -238,9 +244,10 @@ struct MarkdownText: View {
                         }
                         .scrollIndicators(.hidden)
                     }
-                    .padding(10)
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 10, style: .continuous))
+                    .background(Color(uiColor: Slack.rgb(0x111214)), in: .rect(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08)))
                 case .table(let s):
                     ScrollView(.horizontal) {
                         Text(s).font(.system(size: 12, design: .monospaced)).fixedSize()
