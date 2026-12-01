@@ -40,6 +40,7 @@ struct WorkspaceDrawer: View {
                         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
                         .padding(.horizontal, 10)
                     }
+                    footer("plus", "Add a repo") { model.addingRepo = true }
 
                     title("Jump to")
                     ForEach(shortcuts, id: \.2) { route, symbol, label in

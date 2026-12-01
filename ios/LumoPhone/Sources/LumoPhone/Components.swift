@@ -708,8 +708,105 @@ struct RepoMenu<Label: View>: View {
             Picker("Repo", selection: $model.repo) {
                 ForEach(model.repos) { Text($0.name).tag($0.path) }
             }
+            Divider()
+            Button("Add a repo…", systemImage: "plus") { model.addingRepo = true }
         } label: {
             label()
+        }
+    }
+}
+
+/// Search the laptop for git repos and add one to Lumo's list, or type a path.
+struct AddRepoSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var found: [Repo] = []
+    @State private var loading = true
+    @State private var adding: String?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if looksLikePath {
+                    Section {
+                        Button { Task { await add(query) } } label: {
+                            Label("Add \(query)", systemImage: "folder.badge.plus")
+                        }
+                    } footer: { Text("A folder that isn't a git repo yet gets `git init`.") }
+                }
+                Section {
+                    if loading && found.isEmpty {
+                        HStack { ProgressView(); Text("Looking for repos on the laptop…").foregroundStyle(.secondary) }
+                    } else if found.isEmpty {
+                        Text(query.isEmpty ? "Every repo found is already added." : "No repo matches \"\(query)\".")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(found) { r in
+                        Button { Task { await add(r.path) } } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder.fill").foregroundStyle(Slack.link)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(r.name).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                    Text(r.path.replacingOccurrences(of: home, with: "~")).font(.caption)
+                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                if adding == r.path { ProgressView() } else { Image(systemName: "plus.circle.fill").foregroundStyle(.secondary) }
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(adding != nil)
+                    }
+                } header: {
+                    Text("On the laptop")
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search repos or type a path")
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .task(id: query) {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                await search()
+            }
+            .alert("Couldn't add", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+            .navigationTitle("Add a repo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } } }
+        }
+    }
+
+    private var looksLikePath: Bool { query.hasPrefix("/") || query.hasPrefix("~/") }
+    /// The laptop's home folder, guessed from the paths the server sent back.
+    private var home: String {
+        let p = (found.first?.path ?? model.repos.first?.path ?? "").split(separator: "/")
+        return p.count >= 2 ? "/" + p.prefix(2).joined(separator: "/") : "~"
+    }
+
+    private func search() async {
+        loading = true
+        defer { loading = false }
+        let lumo = model.lumo
+        let q = looksLikePath ? "" : query
+        if let list: [Repo] = try? await lumo.get("/api/repos/discover", ["q": q]) { found = list }
+    }
+
+    private func add(_ path: String) async {
+        let lumo = model.lumo
+        adding = path
+        defer { adding = nil }
+        do {
+            let r: Repo = try await lumo.post("/api/repos", ["path": path])
+            await model.refresh()
+            model.repo = r.path
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }
