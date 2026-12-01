@@ -16,4 +16,4 @@ so every rebuild replaces that one path and the app you open is the latest build
 
 The iPhone companion lives in `ios/`; see `ios/AGENTS.md` to build, install and release it.
 
-Ported from the ideas in Lumo (a fork of theBGuy/GitDesktop). Next: diff view, commit/stage, AI review.
+Ported from the ideas in Lumo (a fork of theBGuy/GitDesktop). Next: diff view, commit/stage.
