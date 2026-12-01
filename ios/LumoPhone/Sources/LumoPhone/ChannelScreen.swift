@@ -93,7 +93,8 @@ struct NavCapsule<Icon: View>: View {
                 }
             }
             .padding(.trailing, 8)
-            .frame(maxWidth: 230, alignment: .leading)
+            // A fixed width: toolbar items get their ideal size, and maxWidth alone collapses to the icon.
+            .frame(width: 200, alignment: .leading)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -116,15 +117,21 @@ struct ChannelScreen: View {
     @State private var noteDraft = ""
     @State private var details = false
     @State private var huddle = false
+    /// Agents the server says are mid-turn here; nil on servers without the endpoint.
+    @State private var working: [String]?
 
     private var authors: Set<String> { Set(messages.map(\.author)) }
     private var who: Member? { channel.dm ? model.member(channel.title) : nil }
     private var title: String { channel.dm ? (who.map { $0.display.isEmpty ? $0.handle : $0.display } ?? channel.title) : channel.name }
     private var memberCount: Int { channel.dm ? 2 : max(1, authors.union([model.meHandle]).count) }
     private var waiting: String? {
+        if let first = working?.first { return first }
         let last = messages.last
-        return Slackish.awaitedReply(lastAuthor: last?.author, lastBody: last?.body ?? "", lastAt: last?.at ?? 0, me: model.meHandle,
-                                     dmWith: channel.dm ? channel.title : nil, agents: model.agents.map(\.handle))
+        let guess = Slackish.awaitedReply(lastAuthor: last?.author, lastBody: last?.body ?? "", lastAt: last?.at ?? 0, me: model.meHandle,
+                                          dmWith: channel.dm ? channel.title : nil, agents: model.agents.map(\.handle))
+        // With server truth, only guess for the few seconds before the turn's lock shows up.
+        guard working != nil else { return guess }
+        return Date().timeIntervalSince1970 - (last?.at ?? 0) < 8 ? guess : nil
     }
 
     var body: some View {
@@ -225,6 +232,8 @@ struct ChannelScreen: View {
         do {
             let list: [BoardMessage] = try await model.lumo.get("/api/channels/\(channel.id)/messages")
             if list != messages { messages = list }
+            let busy: [String]? = try? await model.lumo.get("/api/channels/\(channel.id)/working")
+            if busy != working { working = busy }
             loaded = true
             if error != nil { error = nil }
         } catch {
