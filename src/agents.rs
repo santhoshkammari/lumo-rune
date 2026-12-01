@@ -1797,6 +1797,29 @@ impl TimelineHost for State {
     fn open_link(&mut self, url: &str, tx: &mut Tx) {
         crate::rich::open_link(self, url, tx);
     }
+    fn context_menu(&mut self, at: session_view::images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
+        // Lumo's own overlay menu works on every platform, unlike a native pop-up.
+        // Offer the reply action only when the clicked message actually holds pictures.
+        // A click on the picture itself keeps the image's own menu (Copy / Save / Open).
+        if at.image.is_none()
+            && let (Some(session), Some(message)) = (at.session.as_deref(), at.message.as_deref())
+            && session == self.oc.active.as_deref().unwrap_or("")
+        {
+            let has_images = {
+                let talk = self.oc.talk.borrow();
+                talk.as_ref().is_some_and(|t| !crate::reply_image::extract(t, message, Some(&self.ov.media)).is_empty())
+            };
+            if has_images {
+                self.ctx = Some(crate::ctx::Ctx {
+                    target: crate::ctx::Target::AgentMessage { session: session.to_owned(), message: message.to_owned() },
+                    at: press,
+                    sub: None,
+                });
+                return;
+            }
+        }
+        session_view::images::menu::open_default(self, at, press, tx);
+    }
     fn can_open_subagent(&self) -> bool { true }
     fn subagent_hover(&self) -> Option<&str> {
         self.oc.hovered_subagent.as_deref()
