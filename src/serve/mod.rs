@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -18,12 +20,44 @@ use crate::projects;
 
 const DEFAULT_PORT: u16 = 7744;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONNECTIONS: usize = 16;
+
+/// A blocking semaphore: one shared pool caps concurrent connections, so a client that opens a
+/// socket and never sends cannot pin a thread forever.
+struct Semaphore {
+    available: Mutex<usize>,
+    changed: Condvar,
+}
+
+struct Permit<'a>(&'a Semaphore);
+
+impl Semaphore {
+    fn new(n: usize) -> Self {
+        Self { available: Mutex::new(n), changed: Condvar::new() }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut guard = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == 0 {
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard -= 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.available.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
+        self.0.changed.notify_one();
+    }
+}
 
 pub struct Request {
     method: String,
     path: String,
     query: HashMap<String, String>,
-    token: Option<String>,
     body: Value,
 }
 
@@ -84,9 +118,20 @@ pub fn run() {
     };
     println!("lumo serve on port {port}");
     println!("token in {}", token_path().display());
-    for stream in listener.incoming().flatten() {
-        let token = token.clone();
-        std::thread::spawn(move || handle(stream, &token));
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("lumo serve: accept: {e}");
+                continue;
+            }
+        };
+        let (token, slots) = (token.clone(), Arc::clone(&slots));
+        std::thread::spawn(move || {
+            let _permit = slots.acquire();
+            handle(stream, &token);
+        });
     }
 }
 
@@ -113,16 +158,35 @@ fn load_or_create_token() -> Result<String, String> {
 }
 
 fn handle(stream: TcpStream, token: &str) {
-    let response = match read_request(&stream) {
-        Ok(req) if req.token.as_deref() != Some(token) => Response::error(401, "bad token"),
-        Ok(req) => route(&req).unwrap_or_else(|e| e),
+    let deadline = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(deadline);
+    let _ = stream.set_write_timeout(deadline);
+    let response = match read_head(&stream) {
+        // Authenticate after headers but before reading the body: an unauthenticated caller
+        // cannot make us allocate or block on up to 256 KB of untrusted data.
+        Ok((head, _)) if head.token.as_deref() != Some(token) => Response::error(401, "bad token"),
+        Ok((head, reader)) => match read_body(reader, head.length) {
+            Ok(body) => {
+                let req = Request { method: head.method, path: head.path, query: head.query, body };
+                route(&req).unwrap_or_else(|e| e)
+            }
+            Err(e) => Response::error(400, e),
+        },
         Err(e) => Response::error(400, e),
     };
     let _ = write_response(stream, &response);
 }
 
-fn read_request(stream: &TcpStream) -> Result<Request, String> {
-    let mut reader = BufReader::new(stream);
+struct Head {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    token: Option<String>,
+    length: usize,
+}
+
+fn read_head(stream: &TcpStream) -> Result<(Head, BufReader<TcpStream>), String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| e.to_string())?;
     let mut parts = line.split_whitespace();
@@ -150,10 +214,17 @@ fn read_request(stream: &TcpStream) -> Result<Request, String> {
     if length > MAX_BODY_BYTES {
         return Err("body too large".into());
     }
+    Ok((Head { method, path: percent_decode(path), query: parse_query(query), token, length }, reader))
+}
+
+fn read_body(mut reader: BufReader<TcpStream>, length: usize) -> Result<Value, String> {
     let mut raw = vec![0; length];
     reader.read_exact(&mut raw).map_err(|e| e.to_string())?;
-    let body = if raw.is_empty() { Value::Null } else { serde_json::from_slice(&raw).map_err(|e| format!("bad json: {e}"))? };
-    Ok(Request { method, path: percent_decode(path), query: parse_query(query), token, body })
+    if raw.is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_slice(&raw).map_err(|e| format!("bad json: {e}"))
+    }
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -197,6 +268,7 @@ fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        409 => "Conflict",
         _ => "Internal Server Error",
     };
     write!(

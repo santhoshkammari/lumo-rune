@@ -2,10 +2,12 @@
 //! The board-tools OpenCode plugin calls them via `lumo-rune tool <name>` with the input as JSON
 //! on stdin, and the app calls `export_channel` directly. board.db is the only source of truth.
 
+use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 
 use crate::work::{self, TurnDeps};
@@ -187,17 +189,70 @@ fn agent_card(c: &Connection, handle: &str) -> Result<Value, String> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
     let mut st = c.prepare("SELECT c.name FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE cm.handle = ?1 AND c.archived_at IS NULL ORDER BY c.name")
         .map_err(|e| e.to_string())?;
-    let channels: Vec<String> = st.query_map([&m.handle], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    let channels: Vec<String> = st.query_map([&m.handle], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let mut st = c.prepare("SELECT c.name, s.session_id FROM agent_sessions s JOIN channels c ON c.id = s.channel_id WHERE s.handle = ?1 ORDER BY c.name")
         .map_err(|e| e.to_string())?;
     let sessions: Vec<Value> = st.query_map([&m.handle], |r| Ok(json!({"channel": r.get::<_, String>(0)?, "session_id": r.get::<_, String>(1)?})))
-        .map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     Ok(json!({
         "handle": m.handle, "display": m.display, "persona": m.persona,
         "model": m.model, "effort": m.effort, "agent": m.agent, "directory": m.directory,
         "role": role, "created_by": created_by, "hidden": hidden != 0,
         "channels": channels, "sessions": sessions,
     }))
+}
+
+/// Full cards for several agents in three queries instead of four per agent.
+fn agent_cards(c: &Connection, handles: &[String]) -> Result<Vec<Value>, String> {
+    if handles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = vec!["?"; handles.len()].join(",");
+    let sql = format!(
+        "SELECT handle, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(effort,''), \
+         COALESCE(agent,''), COALESCE(directory,''), COALESCE(role,''), COALESCE(created_by,''), COALESCE(hidden,0) \
+         FROM members WHERE handle IN ({ph})");
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = st.query_map(params_from_iter(handles.iter().map(String::as_str)), |r| {
+        let handle: String = r.get(0)?;
+        Ok((handle.clone(), json!({
+            "handle": handle, "display": r.get::<_, String>(1)?, "persona": r.get::<_, String>(2)?,
+            "model": r.get::<_, String>(3)?, "effort": r.get::<_, String>(4)?, "agent": r.get::<_, String>(5)?,
+            "directory": r.get::<_, String>(6)?, "role": r.get::<_, String>(7)?, "created_by": r.get::<_, String>(8)?,
+            "hidden": r.get::<_, i64>(9)? != 0, "channels": [], "sessions": [],
+        })))
+    }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut cards: HashMap<String, Value> = rows.into_iter().collect();
+
+    let sql = format!("SELECT cm.handle, c.name FROM channel_members cm JOIN channels c ON c.id = cm.channel_id \
+        WHERE c.archived_at IS NULL AND cm.handle IN ({ph}) ORDER BY cm.handle, c.name");
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    for row in st.query_map(params_from_iter(handles.iter().map(String::as_str)), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }).map_err(|e| e.to_string())? {
+        let (handle, name) = row.map_err(|e| e.to_string())?;
+        if let Some(card) = cards.get_mut(&handle) {
+            if let Some(a) = card["channels"].as_array_mut() {
+                a.push(json!(name));
+            }
+        }
+    }
+
+    let sql = format!("SELECT s.handle, c.name, s.session_id FROM agent_sessions s JOIN channels c ON c.id = s.channel_id \
+        WHERE s.handle IN ({ph}) ORDER BY s.handle, c.name");
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    for row in st.query_map(params_from_iter(handles.iter().map(String::as_str)), |r| {
+        Ok((r.get::<_, String>(0)?, json!({"channel": r.get::<_, String>(1)?, "session_id": r.get::<_, String>(2)?})))
+    }).map_err(|e| e.to_string())? {
+        let (handle, session) = row.map_err(|e| e.to_string())?;
+        if let Some(card) = cards.get_mut(&handle) {
+            if let Some(a) = card["sessions"].as_array_mut() {
+                a.push(session);
+            }
+        }
+    }
+
+    Ok(handles.iter().filter_map(|h| cards.get(h).cloned()).collect())
 }
 
 // ---------- ls ----------
@@ -213,8 +268,9 @@ pub fn ls(db: &Path, channel: Option<&str>, agent: Option<&str>) -> Result<Strin
         let ch = find_channel(&c, ch)?;
         let mut st = c.prepare("SELECT cm.handle, COALESCE(m.kind,'') FROM channel_members cm LEFT JOIN members m ON m.handle = cm.handle WHERE cm.channel_id = ?1 ORDER BY cm.handle")
             .map_err(|e| e.to_string())?;
-        let rows: Vec<(String, String)> = st.query_map([ch.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
-        let agents: Vec<Value> = rows.iter().filter(|(_, k)| k == "agent").filter_map(|(h, _)| agent_card(&c, h).ok()).collect();
+        let rows: Vec<(String, String)> = st.query_map([ch.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let handles: Vec<String> = rows.iter().filter(|(_, k)| k == "agent").map(|(h, _)| h.clone()).collect();
+        let agents = agent_cards(&c, &handles)?;
         let humans: Vec<&str> = rows.iter().filter(|(_, k)| k != "agent").map(|(h, _)| h.as_str()).collect();
         let messages: i64 = c.query_row("SELECT COUNT(*) FROM messages WHERE channel_id = ?1", [ch.id], |r| r.get(0)).unwrap_or(0);
         return Ok(pretty(&json!({
@@ -227,13 +283,13 @@ pub fn ls(db: &Path, channel: Option<&str>, agent: Option<&str>) -> Result<Strin
     let channels: Vec<Value> = st.query_map([], |r| Ok(json!({
         "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?,
         "topic": r.get::<_, String>(3)?, "members": r.get::<_, i64>(4)?,
-    }))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    }))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let mut st = c.prepare("SELECT handle, display, COALESCE(persona,''), COALESCE(model,'') FROM members WHERE kind = 'agent' AND hidden = 0 ORDER BY handle")
         .map_err(|e| e.to_string())?;
     let agents: Vec<Value> = st.query_map([], |r| Ok(json!({
         "handle": r.get::<_, String>(0)?, "display": r.get::<_, String>(1)?,
         "persona": r.get::<_, String>(2)?, "model": r.get::<_, String>(3)?,
-    }))).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    }))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     Ok(pretty(&json!({"channels": channels, "agents": agents})))
 }
 
@@ -346,15 +402,22 @@ fn plan_dispatch(db: &Path, d: &Dispatch) -> Result<(Plan, Option<i64>), String>
 /// Agents a message wakes: the ones it tags, or every agent in the channel for @all/@agents/@here.
 /// The author never wakes itself.
 fn tagged_agents(c: &Connection, channel: i64, author: &str, body: &str) -> Result<Vec<String>, String> {
+    // Parse tags first: no tags means no query, and a group mention only needs channel members.
     let tags = work::mentions(body);
-    let mut st = c.prepare("SELECT handle FROM members WHERE kind = 'agent'").map_err(|e| e.to_string())?;
-    let agents: Vec<String> = st.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
     let mut out: Vec<String> = if tags.iter().any(|t| GROUP_MENTIONS.contains(&t.as_str())) {
         let mut st = c.prepare("SELECT cm.handle FROM channel_members cm JOIN members m ON m.handle = cm.handle WHERE cm.channel_id = ?1 AND m.kind = 'agent' ORDER BY cm.handle")
             .map_err(|e| e.to_string())?;
-        st.query_map([channel], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect()
+        st.query_map([channel], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    } else if tags.is_empty() {
+        Vec::new()
     } else {
-        tags.into_iter().filter(|t| agents.contains(t)).collect()
+        // Ask only for the tagged handles, not every agent on the board.
+        let ph = vec!["?"; tags.len()].join(",");
+        let sql = format!("SELECT handle FROM members WHERE kind = 'agent' AND handle IN ({ph})");
+        let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+        let found: HashSet<String> = st.query_map(params_from_iter(tags.iter().map(String::as_str)), |r| r.get(0))
+            .map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        tags.into_iter().filter(|t| found.contains(t)).collect()
     };
     out.retain(|h| h != author);
     Ok(out)
@@ -420,24 +483,47 @@ fn top_level(c: &Connection, channel: i64, page: Option<(i64, i64)>) -> Result<V
     let mut st = c.prepare(
         "SELECT id, author, body, COALESCE(mentions,'[]'), COALESCE(created_at,0) FROM messages
          WHERE channel_id = ?1 AND thread_id IS NULL ORDER BY id DESC LIMIT ?2 OFFSET ?3").map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = st.query_map(params![channel, limit, skip], message_json).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
-    let mut st = c.prepare(
-        "SELECT id, author, body, COALESCE(mentions,'[]'), COALESCE(created_at,0) FROM messages WHERE thread_id = ?1 ORDER BY id").map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().map(|mut m| {
-        let replies: Vec<Value> = st.query_map([m["id"].as_i64().unwrap_or(0)], message_json).map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default();
-        if !replies.is_empty() {
+    let mut messages: Vec<Value> = st.query_map(params![channel, limit, skip], message_json)
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    if messages.is_empty() {
+        return Ok(messages);
+    }
+
+    // One ordered query for all replies on this page (or the whole channel when exporting)
+    // instead of one query per message.
+    let (sql, keys): (String, Vec<i64>) = if page.is_some() {
+        let ids: Vec<i64> = messages.iter().map(|m| m["id"].as_i64().unwrap_or(0)).collect();
+        let ph = vec!["?"; ids.len()].join(",");
+        (format!("SELECT thread_id, id, author, body, COALESCE(mentions,'[]'), COALESCE(created_at,0) FROM messages WHERE thread_id IN ({ph}) ORDER BY thread_id, id"), ids)
+    } else {
+        ("SELECT thread_id, id, author, body, COALESCE(mentions,'[]'), COALESCE(created_at,0) FROM messages WHERE channel_id = ?1 AND thread_id IS NOT NULL ORDER BY thread_id, id".to_string(), vec![channel])
+    };
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut by_thread: HashMap<i64, Vec<Value>> = HashMap::new();
+    for row in st.query_map(params_from_iter(keys.iter().copied()), |r| {
+        Ok((r.get::<_, i64>(0)?, message_json_at(r, 1)?))
+    }).map_err(|e| e.to_string())? {
+        let (tid, m) = row.map_err(|e| e.to_string())?;
+        by_thread.entry(tid).or_default().push(m);
+    }
+    for m in &mut messages {
+        if let Some(replies) = by_thread.remove(&m["id"].as_i64().unwrap_or(0)) {
             m["replies"] = Value::Array(replies);
         }
-        m
-    }).collect())
+    }
+    Ok(messages)
 }
 
 fn message_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    let tags: String = r.get(3)?;
+    message_json_at(r, 0)
+}
+
+fn message_json_at(r: &rusqlite::Row, off: usize) -> rusqlite::Result<Value> {
+    let tags: String = r.get(off + 3)?;
     Ok(json!({
-        "id": r.get::<_, i64>(0)?, "author": r.get::<_, String>(1)?, "body": r.get::<_, String>(2)?,
+        "id": r.get::<_, i64>(off)?, "author": r.get::<_, String>(off + 1)?, "body": r.get::<_, String>(off + 2)?,
         "mentions": serde_json::from_str::<Value>(&tags).unwrap_or(json!([])),
-        "at": r.get::<_, f64>(4)?.round() as i64,
+        "at": r.get::<_, f64>(off + 4)?.round() as i64,
     }))
 }
 
@@ -485,15 +571,14 @@ pub fn update_agent(db: &Path, handle: &str, fields: &Value) -> Result<String, S
 /// Writes the channel's whole history, threads included, as `json` or `md` (Markdown).
 /// Without a path it goes to `~/.config/lumo/exports/<channel>-<unix time>.<ext>`.
 pub fn export_channel(db: &Path, channel: &str, format: &str, path: Option<&Path>) -> Result<PathBuf, String> {
-    let c = work::open_at(db).map_err(|e| e.to_string())?;
-    let ch = find_channel(&c, channel)?;
-    let mut messages = top_level(&c, ch.id, None)?;
-    messages.reverse();
-    let (text, ext) = match format {
-        "json" => (pretty(&json!({"channel": ch.name, "topic": ch.topic, "kind": ch.kind, "messages": messages})), "json"),
-        "md" | "markdown" => (channel_markdown(&ch, &messages), "md"),
+    let as_json = match format {
+        "json" => true,
+        "md" | "markdown" => false,
         other => return Err(format!("format must be json or md, not {other}")),
     };
+    let c = work::open_at(db).map_err(|e| e.to_string())?;
+    let ch = find_channel(&c, channel)?;
+    let ext = if as_json { "json" } else { "md" };
     let out = match path {
         Some(p) => p.to_path_buf(),
         None => {
@@ -504,27 +589,102 @@ pub fn export_channel(db: &Path, channel: &str, format: &str, path: Option<&Path
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&out, text).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(file);
+    if let Err(e) = stream_export(&c, &ch, &mut w, as_json) {
+        let _ = std::fs::remove_file(&out);
+        return Err(e);
+    }
+    w.flush().map_err(|e| e.to_string())?;
     Ok(out)
 }
 
-fn channel_markdown(ch: &ChannelRow, messages: &[Value]) -> String {
-    let mut out = format!("# #{}\n\n", ch.name);
-    if !ch.topic.is_empty() {
-        out.push_str(&format!("{}\n\n", ch.topic));
-    }
-    let when = |m: &Value| m["at"].as_f64().map(|t| { let (time, date) = work::local_clock(t as i64); format!("{date} {time}") }).unwrap_or_default();
-    let line = |m: &Value, depth: &str| format!("{depth}**@{}** · {}\n\n{depth}{}\n\n",
-        m["author"].as_str().unwrap_or(""), when(m), m["body"].as_str().unwrap_or("").replace('\n', &format!("\n{depth}")));
-    for m in messages {
-        out.push_str(&line(m, ""));
-        for r in m["replies"].as_array().into_iter().flatten() {
-            out.push_str(&line(r, "> "));
+/// Streams rows straight to the writer. Only one thread's replies are buffered at a time, so
+/// exporting a large channel never materializes a full JSON DOM in memory.
+fn stream_export(c: &Connection, ch: &ChannelRow, w: &mut impl Write, as_json: bool) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let js = |e: serde_json::Error| e.to_string();
+    if as_json {
+        write!(w, "{{\"channel\":").map_err(io)?;
+        serde_json::to_writer(&mut *w, &ch.name).map_err(js)?;
+        write!(w, ",\"topic\":").map_err(io)?;
+        serde_json::to_writer(&mut *w, &ch.topic).map_err(js)?;
+        write!(w, ",\"kind\":").map_err(io)?;
+        serde_json::to_writer(&mut *w, &ch.kind).map_err(js)?;
+        write!(w, ",\"messages\":[").map_err(io)?;
+    } else {
+        write!(w, "# #{}\n\n", ch.name).map_err(io)?;
+        if !ch.topic.is_empty() {
+            write!(w, "{}\n\n", ch.topic).map_err(io)?;
         }
     }
-    out
+
+    // Roots and replies in thread order; a reply block is flushed when the next root arrives.
+    let mut st = c.prepare(
+        "SELECT id, thread_id, author, body, COALESCE(mentions,'[]'), COALESCE(created_at,0) FROM messages
+         WHERE channel_id = ?1 ORDER BY COALESCE(thread_id, id), (thread_id IS NOT NULL), id").map_err(|e| e.to_string())?;
+    let rows = st.query_map([ch.id], |r| {
+        let thread: Option<i64> = r.get(1)?;
+        let tags: String = r.get(4)?;
+        let m = json!({
+            "id": r.get::<_, i64>(0)?, "author": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
+            "mentions": serde_json::from_str::<Value>(&tags).unwrap_or(json!([])),
+            "at": r.get::<_, f64>(5)?.round() as i64,
+        });
+        Ok((thread, m))
+    }).map_err(|e| e.to_string())?;
+
+    let mut parent: Option<Value> = None;
+    let mut replies: Vec<Value> = Vec::new();
+    let mut first = true;
+    for row in rows {
+        let (thread, m) = row.map_err(|e| e.to_string())?;
+        if thread.is_none() {
+            if let Some(p) = parent.take() {
+                emit_message(w, &p, &replies, as_json, &mut first)?;
+                replies.clear();
+            }
+            parent = Some(m);
+        } else {
+            replies.push(m);
+        }
+    }
+    if let Some(p) = parent.take() {
+        emit_message(w, &p, &replies, as_json, &mut first)?;
+    }
+    if as_json {
+        write!(w, "]}}\n").map_err(io)?;
+    }
+    Ok(())
 }
 
+fn emit_message(w: &mut impl Write, m: &Value, replies: &[Value], as_json: bool, first: &mut bool) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let js = |e: serde_json::Error| e.to_string();
+    if as_json {
+        if !*first {
+            write!(w, ",").map_err(io)?;
+        }
+        *first = false;
+        let mut full = m.clone();
+        if !replies.is_empty() {
+            full["replies"] = Value::Array(replies.to_vec());
+        }
+        serde_json::to_writer(&mut *w, &full).map_err(js)?;
+    } else {
+        let when = |m: &Value| m["at"].as_f64().map(|t| {
+            let (time, date) = work::local_clock(t as i64);
+            format!("{date} {time}")
+        }).unwrap_or_default();
+        let line = |m: &Value, depth: &str| format!("{depth}**@{}** · {}\n\n{depth}{}\n\n",
+            m["author"].as_str().unwrap_or(""), when(m), m["body"].as_str().unwrap_or("").replace('\n', &format!("\n{depth}")));
+        write!(w, "{}", line(m, "")).map_err(io)?;
+        for r in replies {
+            write!(w, "{}", line(r, "> ")).map_err(io)?;
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,7 +757,6 @@ mod tests {
         assert_eq!(plan, Plan::Turns { channel: 1, handles: vec!["pr".into()] });
         let (plan, _) = plan_dispatch(&db, &to(Some("1"), None, "just a note")).unwrap();
         assert_eq!(plan, Plan::Turns { channel: 1, handles: vec![] });
-        // session only: nothing posted
         let d = Dispatch { message: "x".into(), session_id: Some("ses_1".into()), ..Dispatch::default() };
         assert_eq!(plan_dispatch(&db, &d).unwrap(), (Plan::Session("ses_1".into()), None));
         assert!(plan_dispatch(&db, &to(Some("nope"), None, "x")).unwrap_err().contains("no channel"));

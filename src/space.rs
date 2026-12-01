@@ -131,6 +131,10 @@ pub struct Ws {
     pub talking: Vec<(String, String)>,
     /// Conversations that changed since the last poll.
     pub talk_done: Vec<String>,
+    /// Wake scan results, moved off the event thread.
+    wakes_load: Latest<Vec<(String, i64)>>,
+    messages_changed: bool,
+    board_newest: i64,
     pub tasks: Vec<Task>,
     pub archive: bool,
     pub task_load: Latest<Result<Vec<Task>, String>>,
@@ -148,6 +152,8 @@ pub struct Ws {
     pub notes_open: bool,
     pub notes_view: NotesView,
     pub notes: TextEdit,
+    notes_load: Latest<String>,
+    notes_loaded: bool,
     pub fuel: Fuel,
     pub fuel_hours: i64,
     pub fuel_load: Latest<Fuel>,
@@ -161,6 +167,8 @@ pub struct Ws {
     pub providers: crate::providers::Prefs,
     pub provider_new: TextEdit,
     pub chat: Vec<convo::Note>,
+    chat_load: Latest<Vec<convo::Note>>,
+    chat_loaded: bool,
     pub chat_draft: TextEdit,
     /// The sidebar card's 24h fuel, refreshed each minute.
     pub card: Fuel,
@@ -212,6 +220,9 @@ impl Default for Ws {
             talk_rx,
             talking: vec![],
             talk_done: vec![],
+            wakes_load: Latest::default(),
+            messages_changed: false,
+            board_newest: 0,
             tasks: vec![],
             archive: false,
             task_load: Latest::default(),
@@ -227,7 +238,9 @@ impl Default for Ws {
             assign_for: None,
             notes_open: false,
             notes_view: NotesView::Raw,
-            notes: TextEdit::new(&std::fs::read_to_string(notepad_path()).unwrap_or_default()),
+            notes: TextEdit::new(""),
+            notes_load: Latest::default(),
+            notes_loaded: false,
             fuel: Fuel::default(),
             fuel_hours: 24,
             fuel_load: Latest::default(),
@@ -239,7 +252,9 @@ impl Default for Ws {
             usage_load: Latest::default(),
             providers: crate::providers::Prefs::default(),
             provider_new: TextEdit::new(""),
-            chat: convo::load(&chat_dir(), CHAT),
+            chat: vec![],
+            chat_load: Latest::default(),
+            chat_loaded: false,
             chat_draft: TextEdit::new(""),
             card: Fuel::default(),
             card_load: Latest::default(),
@@ -272,6 +287,9 @@ impl Ws {
         self.card_load.set_waker(waker.clone());
         self.skills_load.set_waker(waker.clone());
         self.usage_load.set_waker(waker.clone());
+        self.wakes_load.set_waker(waker.clone());
+        self.notes_load.set_waker(waker.clone());
+        self.chat_load.set_waker(waker.clone());
         self.waker = Some(waker.clone());
         // One heartbeat for live channels and the clock; poll decides whether anything is due.
         std::thread::spawn(move || loop {
@@ -287,8 +305,25 @@ impl Ws {
             Space::Channels => self.reload_board(),
             Space::Dash if self.tasks.is_empty() => self.reload_tasks(),
             Space::Settings => self.open_tab(self.tab),
+            Space::Chat => self.load_chat(),
             _ => {}
         }
+    }
+
+    /// Reads the notepad only when it is first opened, not on startup.
+    fn load_notes(&mut self) {
+        if self.notes_loaded || self.notes_load.is_pending() {
+            return;
+        }
+        self.notes_load.request((), |_| std::fs::read_to_string(notepad_path()).unwrap_or_default());
+    }
+
+    /// Reads chat history only when the Chat space is first opened.
+    fn load_chat(&mut self) {
+        if self.chat_loaded || self.chat_load.is_pending() {
+            return;
+        }
+        self.chat_load.request((), |_| convo::load(&chat_dir(), CHAT));
     }
 
     pub fn open_tab(&mut self, tab: Tab) {
@@ -319,7 +354,10 @@ impl Ws {
             return self.new_chat();
         }
         match convo::add(&chat_dir(), CHAT, work::HUMAN, &body) {
-            Ok(n) => self.chat = n,
+            Ok(n) => {
+                self.chat = n;
+                self.chat_loaded = true;
+            }
             Err(e) => return self.note = e,
         }
         let me = Member { handle: "lumo".into(), kind: "agent".into(), display: "Lumo".into(), directory: work::WORKSPACE.into(),
@@ -332,6 +370,7 @@ impl Ws {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         convo::rename(&dir, CHAT, &format!("chat-{stamp}"));
         self.chat.clear();
+        self.chat_loaded = true;
     }
 
     pub fn create_channel(&mut self) {
@@ -365,6 +404,7 @@ impl Ws {
 
     pub fn reload_board(&mut self) {
         self.board_at = Instant::now();
+        self.board_newest = work::newest_message_id();
         self.board_load.request(self.channel, work::load_board);
     }
 
@@ -529,7 +569,7 @@ impl Ws {
             return;
         }
         self.running.push((handle.clone(), channel));
-        self.turn_started.insert((handle.clone(), channel), work::last_message_id(channel));
+        work::mark_turn_start(&mut self.turn_started, &work::board_db(), &handle, channel);
         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
@@ -723,6 +763,22 @@ impl Ws {
     /// Lands background results; true when the view changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(text) = self.notes_load.take() {
+            self.notes = TextEdit::new(&text);
+            self.notes_loaded = true;
+            changed = true;
+        }
+        if self.notes_open && !self.notes_loaded && !self.notes_load.is_pending() {
+            self.load_notes();
+        }
+        if let Some(notes) = self.chat_load.take() {
+            self.chat = notes;
+            self.chat_loaded = true;
+            changed = true;
+        }
+        if self.space == Space::Chat && !self.chat_loaded && !self.chat_load.is_pending() {
+            self.load_chat();
+        }
         if let Some(b) = self.board_load.take() {
             if let Some(e) = &b.error {
                 self.note = e.clone();
@@ -733,7 +789,11 @@ impl Ws {
                     self.reload_board();
                 }
             }
-            if b.channels != self.board.channels || b.messages != self.board.messages || b.members != self.board.members {
+            let msgs_changed = b.messages != self.board.messages;
+            if msgs_changed {
+                self.messages_changed = true;
+            }
+            if b.channels != self.board.channels || msgs_changed || b.members != self.board.members {
                 self.board = b;
                 changed = true;
             }
@@ -743,13 +803,29 @@ impl Ws {
             if let Some(e) = r.as_ref().err().filter(|e| e.as_str() != work::BUSY) {
                 let _ = work::post(ch, &handle, &format!("⚠️ my turn failed: {e}"));
             }
+            self.messages_changed = true;
             self.reload_board();
             changed = true;
         }
-        if changed && !work::board_service_up() {
-            // An agent that tags another in its reply wakes it, as a human's tag would.
-            for (handle, ch) in work::pending_wakes(&work::board_db(), &self.turn_started, &self.running) {
-                self.start_agent(handle, ch);
+        // The wake scan opens board.db and stats every mention's pid. Run it only when messages
+        // changed while Channels is visible, and off the event thread.
+        if self.space == Space::Channels && self.messages_changed && !self.wakes_load.is_pending()
+            && !work::board_service_up()
+        {
+            self.messages_changed = false;
+            let (db, started, running) = (work::board_db(), self.turn_started.clone(), self.running.clone());
+            self.wakes_load.request((db, started, running), |(db, started, running)| {
+                work::wake_after_turn(&db, &started, &running)
+            });
+        }
+        if let Some(wakes) = self.wakes_load.take() {
+            if !wakes.is_empty() {
+                changed = true;
+            }
+            for (handle, ch) in wakes {
+                if !self.running.contains(&(handle.clone(), ch)) {
+                    self.start_agent(handle, ch);
+                }
             }
         }
         while let Ok((key, handle, r)) = self.talk_rx.try_recv() {
@@ -763,6 +839,7 @@ impl Ws {
             }
             if key == CHAT {
                 self.chat = convo::load(&chat_dir(), CHAT);
+                self.chat_loaded = true;
             }
             self.talk_done.push(key);
             changed = true;
@@ -787,14 +864,18 @@ impl Ws {
         }
         let live = matches!(self.space, Space::Channels) || !self.running.is_empty();
         let every = Duration::from_millis(if self.running.is_empty() { 2000 } else { 1000 });
-        if live && !self.board_load.is_pending() && self.board_at.elapsed() > every {
+        if live && !self.board_load.is_pending() && self.board_at.elapsed() > every
+            && work::newest_message_id() != self.board_newest
+        {
             self.reload_board();
         }
         if let Some(f) = self.card_load.take() {
             self.card = f;
             changed = true;
         }
-        if self.card_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !self.card_load.is_pending() {
+        // The fuel strip lives in the right sidebar of the workspace spaces; Code has none.
+        let show_fuel = !matches!(self.space, Space::Code);
+        if show_fuel && self.card_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) && !self.card_load.is_pending() {
             self.card_at = Some(Instant::now());
             self.card_load.request(24, work::fuel);
             if !self.usage_load.is_pending() {

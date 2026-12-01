@@ -1,12 +1,26 @@
 //! The remote side: `git fetch` and `git pull`, and a GitHub remote's pull requests and issues
 //! through the `gh` CLI. Everything here blocks, so the app calls it off the main thread.
 
-use std::path::Path;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::Value;
+use std::sync::LazyLock;
 
-use crate::git;
+/// Local remote lookups and `gh` list/view calls should never hang the job.
+const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Fetch/pull/push do real network work, but are still bounded.
+const NET_TIMEOUT: Duration = Duration::from_secs(45);
+/// Short-TTL for the phone API's repeated detail/sync reads.
+const CACHE_TTL: Duration = Duration::from_secs(45);
+
+static GH_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Option<String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SYNC_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Instant, Sync)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static DIFF_CACHE: LazyLock<Mutex<HashMap<(String, u32), (Instant, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static COMMENTS_CACHE: LazyLock<Mutex<HashMap<(String, String, u32), (Instant, Vec<(String, String)>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Remote {
@@ -30,6 +44,62 @@ pub struct Sync {
     pub error: Option<String>,
 }
 
+/// Runs a child with a deadline: spawn with piped output, poll `try_wait` with short sleeps,
+/// and kill it if it outlives `timeout`. `stdin_data` is written and the pipe closed, which is
+/// how `curl -d @-` receives a body without putting it in argv.
+pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration, stdin_data: Option<&[u8]>) -> Result<String, String> {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+    }
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
+fn git_cmd(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(repo).args(args);
+    run_with_timeout(c, timeout, None)
+}
+
+fn gh(args: &[&str]) -> Result<String, String> {
+    let mut c = Command::new("gh");
+    c.args(args);
+    run_with_timeout(c, SHORT_TIMEOUT, None)
+}
+
 /// `owner/name` from a GitHub remote URL (`git@github.com:o/n.git` or `https://github.com/o/n`).
 pub fn github_slug(url: &str) -> Option<String> {
     let rest = url.split_once("github.com")?.1.trim_start_matches([':', '/']);
@@ -37,77 +107,432 @@ pub fn github_slug(url: &str) -> Option<String> {
     (slug.split('/').count() == 2 && !slug.contains(' ')).then(|| slug.to_string())
 }
 
+/// A cheap fingerprint for the cache: the repo's `.git/config` mtime. Worktrees store `.git` as
+/// a file, so fall back to its mtime there.
+fn config_stamp(repo: &Path) -> Option<SystemTime> {
+    let dotgit = repo.join(".git");
+    std::fs::metadata(dotgit.join("config"))
+        .or_else(|_| std::fs::metadata(&dotgit))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// `owner/name` of the canonical GitHub remote for `repo`, cached by path + config mtime.
 pub fn github_of(repo: &Path) -> Option<String> {
-    let remotes = git::git(repo, &["remote", "-v"]).ok()?;
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let stamp = config_stamp(repo);
+    let mut cache = GH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((saved, slug)) = cache.get(&key) {
+        if *saved == stamp {
+            return slug.clone();
+        }
+    }
+    let slug = github_of_uncached(repo);
+    cache.insert(key, (stamp, slug.clone()));
+    slug
+}
+
+fn github_of_uncached(repo: &Path) -> Option<String> {
+    // `origin` is the upstream the user works against. Resolve it first so a fork listed above
+    // it by `remote -v` can never win.
+    if let Ok(url) = git_cmd(repo, &["remote", "get-url", "origin"], SHORT_TIMEOUT) {
+        if let Some(slug) = github_slug(url.trim()) {
+            return Some(slug);
+        }
+    }
+    let remotes = git_cmd(repo, &["remote", "-v"], SHORT_TIMEOUT).ok()?;
     remotes.lines().filter_map(|l| l.split_whitespace().nth(1)).find_map(github_slug)
 }
 
-fn gh(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("gh").args(args).output().map_err(|e| format!("gh: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+// ---------- direct JSON field extraction ----------
+// `serde` is not a direct dependency of the crate, so `Remote` cannot derive `Deserialize`
+// here. These helpers read just the fields we need out of `gh`'s array of objects, without a
+// `Value` DOM or a `to_string()` on every (possibly absent) field. Strings are decoded by
+// serde_json one field at a time, so escapes and unicode are handled correctly.
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
     }
 }
 
+/// Advances past a JSON string token (quotes included) and returns its raw slice.
+fn scan_string<'a>(b: &'a [u8], i: &mut usize) -> Option<&'a str> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i += 2,
+            b'"' => {
+                *i += 1;
+                return b.get(start..*i).and_then(|s| std::str::from_utf8(s).ok());
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn decode_string(raw: &str) -> String {
+    serde_json::from_str::<String>(raw).unwrap_or_default()
+}
+
+/// Skips one JSON value (string, object, array, number or literal).
+fn skip_value(b: &[u8], i: &mut usize) {
+    skip_ws(b, i);
+    match b.get(*i) {
+        Some(b'"') => {
+            scan_string(b, i);
+        }
+        Some(b'{') | Some(b'[') => {
+            let mut depth = 0usize;
+            while *i < b.len() {
+                match b[*i] {
+                    b'"' => {
+                        scan_string(b, i);
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        *i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+        }
+        _ => {
+            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']') {
+                *i += 1;
+            }
+        }
+    }
+}
+
+/// Reads the `login` field of an author object; `i` points at its `{`.
+fn login_from_object(b: &[u8], i: &mut usize) -> String {
+    *i += 1;
+    let mut login = String::new();
+    loop {
+        skip_ws(b, i);
+        if b.get(*i) == Some(&b'}') {
+            *i += 1;
+            break;
+        }
+        let key = match scan_string(b, i) {
+            Some(s) => decode_string(s),
+            None => break,
+        };
+        skip_ws(b, i);
+        if b.get(*i) == Some(&b':') {
+            *i += 1;
+        }
+        skip_ws(b, i);
+        if key == "login" {
+            if let Some(raw) = scan_string(b, i) {
+                login = decode_string(raw);
+            } else {
+                skip_value(b, i);
+            }
+        } else {
+            skip_value(b, i);
+        }
+        skip_ws(b, i);
+        if b.get(*i) == Some(&b',') {
+            *i += 1;
+        }
+    }
+    login
+}
+
+fn empty_remote() -> Remote {
+    Remote { number: 0, title: String::new(), state: String::new(), author: String::new(), body: String::new(), url: String::new(), head: String::new(), base: String::new() }
+}
+
+/// Parses `gh pr/issue list --json` output straight into `Remote`s.
 pub fn parse_items(json: &str) -> Vec<Remote> {
-    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
-    v.as_array().map(|a| a.iter().map(|x| Remote {
-        number: x["number"].as_u64().unwrap_or(0) as u32,
-        title: s(&x["title"]),
-        state: s(&x["state"]).to_lowercase(),
-        author: s(&x["author"]["login"]),
-        body: s(&x["body"]),
-        url: s(&x["url"]),
-        head: s(&x["headRefName"]),
-        base: s(&x["baseRefName"]),
-    }).collect()).unwrap_or_default()
+    let b = json.as_bytes();
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    if b.get(i) != Some(&b'[') {
+        return Vec::new();
+    }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b']') {
+            break;
+        }
+        if b.get(i) != Some(&b'{') {
+            skip_value(b, &mut i);
+            continue;
+        }
+        i += 1;
+        let mut r = empty_remote();
+        loop {
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b'}') {
+                i += 1;
+                break;
+            }
+            let key = match scan_string(b, &mut i) {
+                Some(s) => decode_string(s),
+                None => return out,
+            };
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b':') {
+                i += 1;
+            }
+            skip_ws(b, &mut i);
+            match key.as_str() {
+                "number" => {
+                    let start = i;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    r.number = std::str::from_utf8(&b[start..i]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                "title" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.title = decode_string(raw);
+                    }
+                }
+                "state" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.state = decode_string(raw).to_lowercase();
+                    }
+                }
+                "author" => {
+                    if b.get(i) == Some(&b'{') {
+                        r.author = login_from_object(b, &mut i);
+                    } else {
+                        skip_value(b, &mut i);
+                    }
+                }
+                "body" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.body = decode_string(raw);
+                    }
+                }
+                "url" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.url = decode_string(raw);
+                    }
+                }
+                "headRefName" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.head = decode_string(raw);
+                    }
+                }
+                "baseRefName" => {
+                    if let Some(raw) = scan_string(b, &mut i) {
+                        r.base = decode_string(raw);
+                    }
+                }
+                _ => skip_value(b, &mut i),
+            }
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b',') {
+                i += 1;
+            }
+        }
+        out.push(r);
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b',') {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Fetches every remote, then lists the GitHub remote's pull requests and issues.
 pub fn sync(repo: &Path) -> Sync {
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    if let Some(cached) = SYNC_CACHE.lock().ok().and_then(|c| {
+        c.get(&key).filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, s)| s.clone())
+    }) {
+        return cached;
+    }
+    let out = sync_uncached(repo);
+    if let Ok(mut c) = SYNC_CACHE.lock() {
+        c.insert(key, (Instant::now(), out.clone()));
+    }
+    out
+}
+
+fn sync_uncached(repo: &Path) -> Sync {
     let mut out = Sync::default();
-    if let Err(e) = git::git(repo, &["fetch", "--all", "--prune", "--quiet"]) {
+    if let Err(e) = git_cmd(repo, &["fetch", "--all", "--prune", "--quiet"], NET_TIMEOUT) {
         out.error = Some(format!("fetch: {e}"));
     }
     let Some(slug) = github_of(repo) else { return out };
-    match gh(&["pr", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url,headRefName,baseRefName"]) {
-        Ok(j) => out.prs = parse_items(&j),
-        Err(e) => out.error = Some(e),
+
+    // The two list calls are independent; run them at the same time instead of back to back.
+    let (prs, issues) = std::thread::scope(|scope| {
+        let prs = scope.spawn(|| gh(&["pr", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url,headRefName,baseRefName"]));
+        let issues = scope.spawn(|| gh(&["issue", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url"]));
+        (prs.join(), issues.join())
+    });
+    match prs {
+        Ok(Ok(j)) => out.prs = parse_items(&j),
+        Ok(Err(e)) => out.error = Some(e),
+        Err(_) => out.error = Some("pr list panicked".into()),
     }
-    match gh(&["issue", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url"]) {
-        Ok(j) => out.issues = parse_items(&j),
-        Err(e) => out.error = Some(e),
+    match issues {
+        Ok(Ok(j)) => out.issues = parse_items(&j),
+        Ok(Err(e)) => out.error = Some(e),
+        Err(_) => out.error = Some("issue list panicked".into()),
     }
     out.github = Some(slug);
     out
 }
 
 pub fn pull(tree: &Path) -> Result<String, String> {
-    git::git(tree, &["pull", "--ff-only"])
+    git_cmd(tree, &["pull", "--ff-only"], NET_TIMEOUT)
 }
 
 pub fn push(tree: &Path) -> Result<String, String> {
-    git::git(tree, &["push"])
+    git_cmd(tree, &["push"], NET_TIMEOUT)
 }
 
 pub fn pr_diff(slug: &str, number: u32) -> String {
-    gh(&["pr", "diff", &number.to_string(), "-R", slug]).unwrap_or_default()
+    let key = (slug.to_string(), number);
+    if let Some(cached) = DIFF_CACHE.lock().ok().and_then(|c| {
+        c.get(&key).filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, s)| s.clone())
+    }) {
+        return cached;
+    }
+    let out = gh(&["pr", "diff", &number.to_string(), "-R", slug]).unwrap_or_default();
+    if let Ok(mut c) = DIFF_CACHE.lock() {
+        c.insert(key, (Instant::now(), out.clone()));
+    }
+    out
+}
+
+/// `gh view --json comments` field parsing without a `Value` DOM.
+fn parse_comments(json: &str) -> Vec<(String, String)> {
+    let b = json.as_bytes();
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    if b.get(i) != Some(&b'{') {
+        return Vec::new();
+    }
+    i += 1;
+    let mut out = Vec::new();
+    loop {
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b'}') {
+            break;
+        }
+        let key = match scan_string(b, &mut i) {
+            Some(s) => decode_string(s),
+            None => break,
+        };
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b':') {
+            i += 1;
+        }
+        skip_ws(b, &mut i);
+        if key == "comments" && b.get(i) == Some(&b'[') {
+            i += 1;
+            loop {
+                skip_ws(b, &mut i);
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                    break;
+                }
+                if b.get(i) != Some(&b'{') {
+                    skip_value(b, &mut i);
+                    continue;
+                }
+                i += 1;
+                let (mut author, mut body) = (String::new(), String::new());
+                loop {
+                    skip_ws(b, &mut i);
+                    if b.get(i) == Some(&b'}') {
+                        i += 1;
+                        break;
+                    }
+                    let k = match scan_string(b, &mut i) {
+                        Some(s) => decode_string(s),
+                        None => break,
+                    };
+                    skip_ws(b, &mut i);
+                    if b.get(i) == Some(&b':') {
+                        i += 1;
+                    }
+                    skip_ws(b, &mut i);
+                    match k.as_str() {
+                        "author" => {
+                            if b.get(i) == Some(&b'{') {
+                                author = login_from_object(b, &mut i);
+                            } else {
+                                skip_value(b, &mut i);
+                            }
+                        }
+                        "body" => {
+                            if let Some(raw) = scan_string(b, &mut i) {
+                                body = decode_string(raw);
+                            }
+                        }
+                        _ => skip_value(b, &mut i),
+                    }
+                    skip_ws(b, &mut i);
+                    if b.get(i) == Some(&b',') {
+                        i += 1;
+                    }
+                }
+                out.push((author, body));
+                skip_ws(b, &mut i);
+                if b.get(i) == Some(&b',') {
+                    i += 1;
+                }
+            }
+        } else {
+            skip_value(b, &mut i);
+        }
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b',') {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A pull request's or issue's comments, oldest first, as (author, body).
 pub fn comments(slug: &str, kind: &str, number: u32) -> Vec<(String, String)> {
-    let Ok(j) = gh(&[kind, "view", &number.to_string(), "-R", slug, "--json", "comments"]) else { return vec![] };
-    let v: Value = serde_json::from_str(&j).unwrap_or(Value::Null);
-    v["comments"].as_array().map(|a| a.iter().map(|c| {
-        (c["author"]["login"].as_str().unwrap_or("").to_string(), c["body"].as_str().unwrap_or("").to_string())
-    }).collect()).unwrap_or_default()
+    let key = (slug.to_string(), kind.to_string(), number);
+    if let Some(cached) = COMMENTS_CACHE.lock().ok().and_then(|c| {
+        c.get(&key).filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, v)| v.clone())
+    }) {
+        return cached;
+    }
+    let out = match gh(&[kind, "view", &number.to_string(), "-R", slug, "--json", "comments"]) {
+        Ok(j) => parse_comments(&j),
+        Err(_) => Vec::new(),
+    };
+    if let Ok(mut c) = COMMENTS_CACHE.lock() {
+        c.insert(key, (Instant::now(), out.clone()));
+    }
+    out
 }
 
 pub fn comment(slug: &str, kind: &str, number: u32, body: &str) -> Result<(), String> {
-    gh(&[kind, "comment", &number.to_string(), "-R", slug, "--body", body]).map(|_| ())
+    let out = gh(&[kind, "comment", &number.to_string(), "-R", slug, "--body", body]).map(|_| ());
+    // A write makes any cached comment list stale.
+    if let Ok(mut c) = COMMENTS_CACHE.lock() {
+        c.remove(&(slug.to_string(), kind.to_string(), number));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -128,5 +553,15 @@ mod tests {
         assert_eq!(items[0].number, 7);
         assert_eq!(items[0].state, "open");
         assert_eq!(items[0].head, "f");
+    }
+
+    #[test]
+    fn parses_escapes_and_absent_fields() {
+        let j = r#"[{"number":8,"title":"a \"quoted\" ünïcode","state":"CLOSED","body":"line\nnext","author":{"login":"bot"},"url":"u"}]"#;
+        let items = parse_items(j);
+        assert_eq!(items[0].title, "a \"quoted\" ünïcode");
+        assert_eq!(items[0].body, "line\nnext");
+        assert_eq!(items[0].head, "");
+        assert_eq!(items[0].author, "bot");
     }
 }

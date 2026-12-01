@@ -95,15 +95,31 @@ pub fn sync(m: &Member) -> Result<bool, String> {
 /// Asks the local OpenCode service to reread its config, so a new or changed agent file counts.
 /// OpenCode does not watch agent files. A reload cancels permission prompts that are waiting.
 pub fn reload_opencode() {
-    use opencode_kit::client::{Server, default_server};
-    let server = opencode_kit::local_service::discover_local_server(&Server::new(&default_server()));
-    // OpenCode answers 204 with no body, which the client may report as not JSON; the reload still ran.
-    let _ = server.write("POST", "/api/location/reload", None);
+    std::thread::spawn(|| {
+        use opencode_kit::client::{Server, default_server};
+        let server = opencode_kit::local_service::discover_local_server(&Server::new(&default_server()));
+        // OpenCode answers 204 with no body; the client may report that as not JSON, but the reload ran.
+        let _ = server.write("POST", "/api/location/reload", None);
+    });
 }
 
 /// Removes the agent file of a deleted agent.
 pub fn remove(handle: &str) {
-    let _ = std::fs::remove_file(file(handle));
+    let path = file(handle);
+    let mut failure = None;
+    for _ in 0..3 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                failure = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    if let Some(e) = failure {
+        eprintln!("could not remove {}: {e}", path.display());
+    }
 }
 
 /// The `--agent` an agent's turns run as.
