@@ -185,8 +185,7 @@ fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
 fn sidebar(s: &State, k: &Kit) -> El {
     let add = SidebarRow::new("Add folder").icon(&glyphs::PLUS).height(32.0)
         .on_select(|s: &mut State, _| s.add_folder()).build(k).key("add-folder");
-    let new_pr = SidebarRow::new("New pull request").icon(&PULL).height(32.0)
-        .on_select(|s: &mut State, _| s.open_tab(Pane::New)).build(k).key("side-new-pr");
+
     let (chans, dms) = space_view::space_rows(s, k);
     let mut section = SidebarSection::new("Folders").count(s.repos.len());
     for p in &s.repos {
@@ -195,9 +194,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
     let mut sb = Sidebar::new().label("Folders").inset(0.0).header_gap(2.0).header_padding(0.0, 14.0).row_gap(2.0)
         .header(add)
         .footer(space_view::clock_card(s, k));
-    if s.has_repo() {
-        sb = sb.header(new_pr);
-    }
+
     for r in space_view::top_rows(s, k) {
         sb = sb.header(r);
     }
