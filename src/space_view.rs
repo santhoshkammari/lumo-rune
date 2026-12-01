@@ -1,4 +1,5 @@
-//! Views for the workspace spaces: channels, dash, chat, settings, and the sidebar's clock card.
+//! Views for the workspace spaces: channels, dash, chat, settings, the left sidebar's clock card
+//! and the fuel strip pinned to the bottom of the right sidebar.
 
 use super::*;
 use crate::space::{Space, Tab};
@@ -126,10 +127,28 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
     (chans, dms)
 }
 
-/// Bottom-left card: today's fuel and a live clock, with the Settings gear at the right.
-pub(super) fn clock_card(s: &State, k: &Kit) -> El {
+/// Bottom-left card: a live clock with the Settings gear at the right. The fuel strip
+/// (provider quota windows and 24h token use) is not here: it is pinned to the bottom of the
+/// right sidebar in `fuel_card`, so it shows whichever right-sidebar view is open.
+pub(super) fn clock_card(_: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (time, date) = work::local_clock(now);
+    let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Settings").help("Settings")
+        .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
+    col().w_full().px(16.0).pt(12.0).pb(14.0).gap(10.0)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(row().w_full().gap(6.0).center_y()
+            .child(text(time).font(rune::TextStyle { size: 20.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base).shrink())
+            .child(text(date).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0))
+            .child(el().grow(1.0))
+            .child(gear))
+}
+
+/// The fuel strip: 24h token use plus every provider's quota windows, as bars. It sits at the
+/// bottom of the right sidebar (pinned by `view::right_side`) and is the one place Lumo shows
+/// fuel; the left sidebar does not duplicate it. A provider appears when its sidebar switch is
+/// on in Settings (Fuel tab), and one with quota windows shows by default.
+pub(super) fn fuel_card(s: &State, k: &Kit) -> El {
     let fuel = if s.ws.card.tokens > 0 { format!("{} tokens · 24h", work::compact(s.ws.card.tokens)) } else { "Fuel · 24h".into() };
     let mut usage = col().w_full().gap(8.0);
     if let Ok(list) = &s.ws.usage {
@@ -154,20 +173,11 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
             .child(text(crate::providers::name(id)).font(k.ty.small_medium).color(k.c.text_base).truncate().shrink().min_w(0.0)).child(el().grow(1.0))
             .child(text(format!("{} · 24h", work::compact(*tokens))).font(k.ty.small).color(k.c.text_faint)));
     }
-    let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).label("Settings").help("Settings")
-        .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
-    let clock = col().w_full().gap(4.0)
+    col().w_full().px(16.0).pt(10.0).pb(12.0).gap(10.0)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(row().w_full().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
             .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0)))
-        .child(row().w_full().gap(8.0).center_y()
-            .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
-            .child(text(date).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0))
-            .child(el().grow(1.0))
-            .child(gear));
-    col().w_full().px(16.0).pt(14.0).pb(14.0).gap(14.0)
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(usage)
-        .child(clock)
 }
 
 pub(super) fn space_view(s: &State, k: &Kit) -> El {
