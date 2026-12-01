@@ -20,6 +20,8 @@ use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::chat_keys::{ChatKey, chat_key};
+use crate::space::Space;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -859,8 +861,62 @@ fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
     }
 }
 
-/// The opencode-rune shortcuts that apply here: Ctrl+N new session, Ctrl+. agent, Esc / Ctrl+G stop.
-pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
+/// Routes a chat chord from the Agents pane (or the focused composer) to its action.
+///
+/// Chords whose feature bodies belong to other workstreams stay as entry points: selection to
+/// context, session find and message navigation, shell mode, MCP, file open and review.
+pub fn on_chat_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(key) = chat_key(e) else { return false };
+    match key {
+        ChatKey::FocusInput => {
+            s.oc.edit.focused = true;
+            tx.instant();
+        }
+        ChatKey::Attach => s.oc.pick_attachment_files(tx),
+        ChatKey::AddSelection => {}
+        ChatKey::Find => {}
+        ChatKey::SubmitAlternate | ChatKey::SubmitFirst => s.composer_send(tx),
+        ChatKey::PromptModeToggle => {}
+        ChatKey::Variant => {
+            let (variants, cur) = s.oc.efforts();
+            if !variants.is_empty() {
+                let next = if cur.is_empty() {
+                    variants[0].clone()
+                } else {
+                    let at = variants.iter().position(|v| *v == cur).unwrap_or(variants.len() - 1);
+                    variants[(at + 1) % variants.len()].clone()
+                };
+                s.oc.set_effort(next);
+                tx.instant();
+            }
+        }
+        ChatKey::McpToggle => {}
+        ChatKey::Rename => {
+            if let Some(session) = s.oc.current().cloned() {
+                let mut edit = TextEdit::new(session.title.clone());
+                edit.anchor = 0;
+                edit.focused = true;
+                s.session_rename = Some((session.id, edit));
+                tx.instant();
+            }
+        }
+        ChatKey::Settings => {
+            s.ws.space = Space::Settings;
+            tx.instant();
+        }
+        ChatKey::FileOpen => {}
+        ChatKey::JumpToMessage | ChatKey::MessagePrev | ChatKey::MessageNext => {}
+        ChatKey::ReviewToggle => {}
+    }
+    true
+}
+
+/// The opencode-rune shortcuts that apply here: chat chords, Ctrl+N new session, Ctrl+. agent,
+/// Esc / Ctrl+G stop.
+pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if on_chat_key(s, e, tx) {
+        return true;
+    }
     if e.mods.ctrl && e.is_command('n') {
         let dir = if s.has_repo() { s.active.display().to_string() } else { std::env::var("HOME").unwrap_or_default() };
         s.oc.new_session(dir);
@@ -1068,6 +1124,9 @@ impl ComposerHost for State {
         }
         if self.oc.busy() && is_stop_shortcut(ev) {
             self.composer_stop(tx);
+            return true;
+        }
+        if on_chat_key(self, ev, tx) {
             return true;
         }
         if self.oc.chat.suggestions.is_some() && (ev.key == Key::Up || ev.key == Key::Down) {
