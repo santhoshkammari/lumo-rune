@@ -231,6 +231,8 @@ pub fn run(remote: bool) {
     }
 }
 
+const DEFAULT_TOKEN: &str = "123";
+
 fn token_path() -> PathBuf {
     projects::config_path().with_file_name("serve.token")
 }
@@ -243,9 +245,8 @@ fn load_or_create_token() -> Result<String, String> {
             return Ok(t);
         }
     }
-    let mut bytes = [0u8; 16];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|e| e.to_string())?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    // A short default so the phone only needs the URL; put your own in serve.token to change it.
+    let token = DEFAULT_TOKEN.to_string();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
