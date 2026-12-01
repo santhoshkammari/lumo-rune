@@ -1133,7 +1133,12 @@ pub fn parse_usage(text: &str) -> Vec<Usage> {
 }
 
 pub fn usage(_: ()) -> Result<Vec<Usage>, String> {
-    let script = format!("{WORKSPACE}/opencode/skills/ai-usage/usage.py");
+    // The ai-usage skill moved from `skills/` to `workflows/`; accept either so Fuel keeps
+    // showing Claude, Copilot and the other subscription windows after the move.
+    let script = ["workflows", "skills"].iter()
+        .map(|dir| format!("{WORKSPACE}/opencode/{dir}/ai-usage/usage.py"))
+        .find(|path| Path::new(path).is_file())
+        .ok_or_else(|| "ai-usage: usage.py not found in workflows/ or skills/".to_string())?;
     let out = Command::new("/home/ntlpt24/main/bin/python").arg(script).arg("--json").stdin(Stdio::null()).output().map_err(|e| format!("ai-usage: {e}"))?;
     let list = parse_usage(&String::from_utf8_lossy(&out.stdout));
     if list.is_empty() {
