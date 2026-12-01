@@ -9,6 +9,7 @@ mod convo;
 mod git;
 mod fuel;
 mod projects;
+mod prompt_history;
 mod prs;
 mod remote;
 mod ctx;
