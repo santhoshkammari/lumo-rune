@@ -154,17 +154,20 @@ pub(super) fn clock_card(s: &State, k: &Kit) -> El {
             .child(text(crate::providers::name(id)).font(k.ty.small_medium).color(k.c.text_base).truncate().shrink().min_w(0.0)).child(el().grow(1.0))
             .child(text(format!("{} · 24h", work::compact(*tokens))).font(k.ty.small).color(k.c.text_faint)));
     }
-    let card = col().grow(1.0).min_w(0.0).gap(4.0)
-        .child(row().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
-            .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate()))
-        .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
-        .child(text(date).font(k.ty.small).color(k.c.text_faint));
     let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).label("Settings").help("Settings")
         .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
+    let clock = col().w_full().gap(4.0)
+        .child(row().w_full().gap(6.0).center_y().child(icon(&FLAME, 13.0).color(oklch(0.72, 0.15, 45.0)))
+            .child(text(fuel).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0)))
+        .child(row().w_full().gap(8.0).center_y()
+            .child(text(time).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base))
+            .child(text(date).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0))
+            .child(el().grow(1.0))
+            .child(gear));
     col().w_full().px(16.0).pt(14.0).pb(14.0).gap(14.0)
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(usage)
-        .child(row().w_full().gap(8.0).items_end().child(card).child(gear))
+        .child(clock)
 }
 
 pub(super) fn space_view(s: &State, k: &Kit) -> El {
