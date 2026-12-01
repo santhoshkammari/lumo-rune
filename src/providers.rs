@@ -48,6 +48,7 @@ pub fn name(id: &str) -> String {
         "codex" => "ChatGPT / Codex".into(),
         "github-copilot" => "GitHub Copilot".into(),
         "opencode" => "OpenCode Zen".into(),
+        "opencode-go" => "OpenCode Go".into(),
         "openrouter" => "OpenRouter".into(),
         "deepseek" => "DeepSeek".into(),
         "google" => "Google".into(),
