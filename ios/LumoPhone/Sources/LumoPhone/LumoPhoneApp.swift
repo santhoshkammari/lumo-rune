@@ -168,7 +168,7 @@ struct RootView: View {
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("DMs", systemImage: "bubble.left.and.bubble.right", value: "dms") { DMsView() }
-                Tab("Activity", systemImage: "bell", value: "activity") { ActivityView() }
+                Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
                 Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
                 Tab(value: "search", role: .search) { SearchView() }
             }

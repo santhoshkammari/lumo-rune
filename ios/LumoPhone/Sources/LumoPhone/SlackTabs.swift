@@ -118,13 +118,22 @@ struct ActivityView: View {
     @State private var path = NavigationPath()
     @State private var chip = Slackish.ActivityFilter.all
     @State private var unreadsOnly = false
+    /// Opened from More: the parent stack owns navigation, so no stack of our own and a normal back bar.
+    var pushed = false
 
     var body: some View {
+        if pushed {
+            list.navigationTitle("Activity").navigationBarTitleDisplayMode(.inline)
+        } else {
+            NavigationStack(path: $path) { list.toolbar(.hidden, for: .navigationBar).slackRoutes() }
+        }
+    }
+
+    private var list: some View {
         let items = Slackish.activity(model.feed, filter: chip, me: model.meHandle, unreadsOnly: unreadsOnly)
-        NavigationStack(path: $path) {
-            ScrollView {
+        return ScrollView {
                 LazyVStack(spacing: 0) {
-                    HeaderTitle(title: "Activity")
+                    if !pushed { HeaderTitle(title: "Activity") }
                     ChipRow(options: Slackish.ActivityFilter.allCases, label: \.rawValue, selection: $chip)
                     if model.feedLoaded && items.isEmpty {
                         ContentUnavailableView("You're all caught up", systemImage: "bell",
@@ -148,8 +157,6 @@ struct ActivityView: View {
                 .padding(.bottom, 14)
             }
             .slackCanvas()
-            .toolbar(.hidden, for: .navigationBar)
-            .slackRoutes()
             .refreshable { await model.loadFeed() }
             .task {
                 while !Task.isCancelled {
@@ -157,7 +164,6 @@ struct ActivityView: View {
                     try? await Task.sleep(for: .seconds(15))
                 }
             }
-        }
     }
 
     private func row(_ i: Slackish.Item) -> some View {
@@ -199,7 +205,7 @@ struct MoreView: View {
     @State private var composing = false
 
     private let rows: [(Route, String, Color, String, String)] = [
-        (.dash, "checkmark.circle", .orange, "Dash", "Tasks, ideas and to-dos"),
+        (.activity, "bell", .orange, "Activity", "Mentions, replies and threads"),
         (.code, "chevron.left.forwardslash.chevron.right", .blue, "Code", "Changes, diffs, commit and push"),
         (.prs, "arrow.triangle.pull", .green, "Pull requests", "Local and GitHub PRs"),
         (.sessions, "bolt.horizontal.circle", .pink, "Sessions", "Agent sessions working now"),
@@ -219,8 +225,8 @@ struct MoreView: View {
                     ForEach(rows, id: \.3) { route, symbol, color, title, subtitle in
                         NavigationLink(value: route) {
                             HStack(spacing: 14) {
-                                Image(systemName: symbol).font(.system(size: 19, weight: .medium)).foregroundStyle(color)
-                                    .frame(width: 40, height: 40).background(color.opacity(0.16), in: .rect(cornerRadius: 10))
+                                Image(systemName: symbol).font(.system(size: 19, weight: .medium)).foregroundStyle(Slack.strong)
+                                    .frame(width: 40, height: 40).background(Slack.raised, in: .rect(cornerRadius: 10))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(title).font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
                                     Text(subtitle).font(.subheadline).foregroundStyle(Slack.muted)
