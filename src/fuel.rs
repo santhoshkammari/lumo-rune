@@ -45,14 +45,22 @@ fn refresh() {
 }
 
 /// A quota window as (label, percent used, reset time in unix seconds).
-fn windows(value: Option<&Value>) -> Vec<(String, f64, f64)> {
-    let Some(object) = value.and_then(Value::as_object) else {
+/// Claude's 5h window has no `resetAt`; derive it from the sample time plus the window length
+/// so it still gets a countdown like every other provider.
+fn windows(provider: &Value) -> Vec<(String, f64, f64)> {
+    let Some(object) = provider.get("windows").and_then(Value::as_object) else {
         return Vec::new();
     };
+    let fetched = provider["fetchedAt"].as_f64().unwrap_or(0.0) / 1000.0;
     object.iter().map(|(name, w)| {
-        (name.replace('_', " "),
-         w["usedPercent"].as_f64().unwrap_or(0.0),
-         w["resetAt"].as_f64().unwrap_or(0.0) / 1000.0)
+        let reset = match w["resetAt"].as_f64() {
+            Some(ms) if ms > 0.0 => ms / 1000.0,
+            _ => {
+                let secs = w["windowSeconds"].as_f64().unwrap_or(0.0);
+                if secs > 0.0 && fetched > 0.0 { fetched + secs } else { 0.0 }
+            }
+        };
+        (name.replace('_', " "), w["usedPercent"].as_f64().unwrap_or(0.0), reset)
     }).collect()
 }
 
@@ -70,7 +78,7 @@ fn parse(text: &str) -> Vec<Usage> {
         configured: p["configured"].as_bool().unwrap_or(false),
         plan: p["plan"].as_str().unwrap_or("").to_string(),
         error: p["error"].as_str().unwrap_or("").to_string(),
-        windows: windows(p.get("windows")),
+        windows: windows(p),
     }).collect()
 }
 
@@ -97,7 +105,8 @@ mod tests {
     fn reads_subscription_windows_from_cache() {
         let text = r#"{
             "claude": {"providerId":"claude","providerName":"Claude","configured":true,"plan":"pro",
-                       "windows":{"5h":{"usedPercent":0.0,"resetAt":null},"7d":{"usedPercent":63.0,"resetAt":1796346000592}}},
+                       "fetchedAt":1796123500000,
+                       "windows":{"5h":{"usedPercent":0.0,"resetAt":null,"windowSeconds":18000},"7d":{"usedPercent":63.0,"resetAt":1796346000592}}},
             "github-copilot": {"providerId":"github-copilot","providerName":"GitHub Copilot","configured":true,
                        "windows":{"premium_interactions":{"usedPercent":null,"resetAt":1798741800000,"valueLabel":"0 / 1,900 used"}}}
         }"#;
@@ -106,6 +115,8 @@ mod tests {
         assert_eq!(list[0].id, "claude");
         assert_eq!(list[0].plan, "pro");
         assert_eq!(list[0].windows.len(), 2);
+        assert_eq!(list[0].windows[0].0, "5h");
+        assert_eq!(list[0].windows[0].2, 1796141500.0); // fetchedAt + 5h, no resetAt in cache
         assert_eq!(list[0].windows[1].0, "7d");
         assert_eq!(list[0].windows[1].2, 1796346000.592);
         assert_eq!(list[1].provider, "GitHub Copilot");
