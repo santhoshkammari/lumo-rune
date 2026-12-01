@@ -27,13 +27,15 @@ use crate::routing::{self, Mode as RouteMode, PendingSend, StopAction, Target};
 use crate::suggest;
 use crate::mentions;
 use crate::echo;
-
+use crate::selection::{self, ContextFile};
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
 
 /// The id of the one cancelable chip for an in-flight attachment read.
 const ATTACH_CHIP_ID: &str = "composer-attach-load";
-
+/// Feedback when Ctrl+Shift+L has nothing to capture.
+const NO_FILE: &str = "No open file to take a selection from.";
+const NO_LINES: &str = "No line selection in the open file. Select lines first.";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     NeedsInput,
@@ -209,7 +211,8 @@ pub struct Oc {
     pub mention_search: mentions::Search,
     mention_seq: mentions::Seq,
     files_search_load: Latest<(u64, Option<Vec<String>>)>,
-    pub slash_search: TextEdit,
+    /// Exact file line ranges waiting as context cards on the composer.
+    pub context: Vec<ContextFile>,    pub slash_search: TextEdit,
     pub at_search: TextEdit,
     /// Search buffer for the prompt-history popover's pinned field (visual state only).
     pub history_search: TextEdit,
@@ -277,7 +280,7 @@ impl Default for Oc {
             mention_search: mentions::Search::default(),
             mention_seq: mentions::Seq::default(),
             files_search_load: Latest::default(),
-            slash_search: TextEdit::new(""),
+            context: Vec::new(),            slash_search: TextEdit::new(""),
             at_search: TextEdit::new(""),
             history_search: TextEdit::new(""),
             suggestion_sel: 0,
@@ -1622,7 +1625,7 @@ pub fn on_chat_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             tx.instant();
         }
         ChatKey::Attach => s.oc.pick_attachment_files(tx),
-        ChatKey::AddSelection => {}
+        ChatKey::AddSelection => s.add_selection(tx),
         ChatKey::Find => {}
         ChatKey::SubmitAlternate | ChatKey::SubmitFirst => s.composer_send(tx),
         ChatKey::PromptModeToggle => {}
@@ -1660,6 +1663,50 @@ pub fn on_chat_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+impl State {
+    /// The active file's path and the diff pane's ordered 1-based line selection.
+    ///
+    /// Rune exposes line selection on `DiffState`, not on the peek's Markdown text, so an
+    /// open file here is the file under the selected diff, or a peeked file (no lines yet).
+    fn selected_lines(&self) -> (Option<String>, Option<(u32, u32)>) {
+        let sel = self.diff.selection();
+        let path = sel
+            .and_then(|r| self.diff.files().get(r.file))
+            .map(|f| {
+                let p = f.new_path.as_deref().or(f.old_path.as_deref()).unwrap_or_default();
+                if Path::new(p).is_absolute() { p.to_owned() } else { self.active.join(p).display().to_string() }
+            })
+            .or_else(|| self.peeked.as_ref().map(|p| p.path.display().to_string()));
+        let lines = sel.map(|r| (r.start.line.min(r.end.line), r.start.line.max(r.end.line)));
+        (path, lines)
+    }
+
+    /// Ctrl+Shift+L: capture the selected lines as one composer context card, or say why not.
+    pub fn add_selection(&mut self, tx: &mut Tx) {
+        let (path, lines) = self.selected_lines();
+        let Some(path) = path else {
+            self.status = NO_FILE.into();
+            self.oc.note = NO_FILE.into();
+            tx.instant();
+            return;
+        };
+        let Some((start, end)) = lines else {
+            self.status = NO_LINES.into();
+            self.oc.note = NO_LINES.into();
+            tx.instant();
+            return;
+        };
+        let Some(file) = selection::capture(Some(path), Some((start, end))) else { return };
+        if selection::add(&mut self.oc.context, file) {
+            self.status.clear();
+            if self.oc.note == NO_FILE || self.oc.note == NO_LINES {
+                self.oc.note.clear();
+            }
+            tx.instant();
+        }
+    }
+}
+
 /// The opencode-rune shortcuts that apply here: chat chords, Ctrl+N new session, Ctrl+. agent,
 /// Esc / Ctrl+G stop.
 pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1672,8 +1719,7 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         tx.instant();
 
         return true;
-    }
-    if e.mods.ctrl && e.is_command('n') {
+    }    if e.mods.ctrl && e.is_command('n') {
         let dir = if s.has_repo() { s.active.display().to_string() } else { std::env::var("HOME").unwrap_or_default() };
         s.oc.new_session(dir);
         return true;
@@ -1846,8 +1892,7 @@ impl ComposerHost for State {
         self.oc.pick_attachment_files(tx);
     }
     fn composer_has_extra_payload(&self) -> bool {
-        !self.oc.chat.files.is_empty() || !self.oc.chat.paths.is_empty()
-    }
+        !self.oc.chat.files.is_empty() || !self.oc.chat.paths.is_empty() || !self.oc.context.is_empty()    }
     fn composer_active_option(&self) -> Option<String> {
         let prefix = match self.oc.chat.suggestions.as_ref()? {
             Suggest::Slash { .. } => "cmd",
@@ -2008,8 +2053,14 @@ impl ComposerHost for State {
                 Some(Delivery::Steer)
             }
         };
+        // A slash command keeps the cards for the next real prompt. A plain send folds each
+        // range into the prompt as `file://<abs>?start=&end=` with no mention, then clears them.
+        if command.is_none() {
+            let directory = self.oc.current().map(|c| c.directory.clone())
+                .unwrap_or_else(|| self.active.display().to_string());
+            wire.files.extend(selection::take(&directory, &mut self.oc.context));
+        }
         let mid = message_id();
-
         let prompt = Prompt {
             id: Some(mid.clone()),
             text: wire.text.clone(),            files: wire.files,
@@ -2129,8 +2180,7 @@ impl ComposerHost for State {
 
             return true;
         }
-        if on_chat_key(self, ev, tx) {
-            return true;
+        if on_chat_key(self, ev, tx) {            return true;
         }
         if self.oc.chat.suggestions.is_some() && (ev.key == Key::Up || ev.key == Key::Down) {
             let slash_needle = match &self.oc.chat.suggestions {
