@@ -937,6 +937,23 @@ fn center(s: &State, k: &Kit) -> El {
 }
 
 
+/// The right sidebar: pull requests, a file peek, or agent sessions, with the fuel strip
+/// (provider quota and 24h tokens, space_view::fuel_card) pinned to its bottom. The strip is
+/// outside the per-view body on purpose so it shows in every right-sidebar view, and the left
+/// sidebar deliberately has no fuel block.
+fn right_side(s: &State, k: &Kit) -> El {
+    let body = if let Some(p) = &s.peeked {
+        peek_panel(p, k)
+    } else if s.ws.space == crate::space::Space::Agents {
+        agents_view::sessions(s, k)
+    } else {
+        pr_panel(s, k)
+    };
+    col().w_full().h_full().min_h(0.0)
+        .child(body.grow(1.0).min_h(0.0))
+        .child(space_view::fuel_card(s, k))
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.persist();
     let k = s.theme.kit();
@@ -972,7 +989,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::palette::mount(s, &k, &mut overlays);
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, if let Some(p) = &s.peeked { peek_panel(p, &k) } else if s.ws.space == crate::space::Space::Agents { agents_view::sessions(s, &k) } else { pr_panel(s, &k) })
+        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
