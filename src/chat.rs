@@ -16,6 +16,7 @@ use opencode_kit::path::{absolute, basename, encode_path};
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use opencode_search::SearchArena;
 use rune::TextEdit;
+use session_view::composer::attachments::push_unique;
 use serde_json::Value;
 
 use crate::prompt_history;
@@ -383,6 +384,13 @@ pub fn context_input(directory: &str, path: &str, start: u32, end: u32) -> FileI
     }
 }
 
+/// One reply attachment, keeping upstream's `push_unique` dedupe and the size cap.
+fn push_reply(list: &mut Vec<Attachment>, a: Attachment) -> bool {
+    if a.bytes.len() > MAX_BYTES {
+        return false;
+    }
+    push_unique(list, a)}
+
 impl Chat {
     /// Commands from /api/command: a data array or a bare array.
     pub fn parse_commands(v: &serde_json::Value) -> Vec<Command> {
@@ -667,6 +675,19 @@ impl Chat {
     pub fn take_paths(&mut self) -> Vec<PathAttachment> {
         std::mem::take(&mut self.paths)
     }
+
+    /// Starts a reply draft with `files`, in order and deduped. Returns how many attached.
+    /// Nothing usable is a no-op: an existing draft is never cleared for an empty reply.
+    pub fn start_reply(&mut self, files: Vec<Attachment>) -> usize {
+        let mut ready = Vec::with_capacity(files.len());
+        for file in files {
+            push_reply(&mut ready, file);
+        }
+        if ready.is_empty() {
+            return 0;
+        }
+        self.files = ready;
+        self.files.len()    }
 
     /// Records a sent prompt: at most 100, never empty nor a repeat of the newest entry.
     pub fn remember(&mut self, text: &str) {
