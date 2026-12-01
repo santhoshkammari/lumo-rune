@@ -5,6 +5,7 @@
 mod access;
 mod agents;
 mod chat;
+mod mentions;
 mod convo;
 mod git;
 mod fuel;

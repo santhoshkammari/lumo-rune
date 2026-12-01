@@ -20,6 +20,7 @@ use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::mentions;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -173,6 +174,10 @@ pub struct Oc {
     catalog_load: Latest<Catalog>,
     /// Lightweight composer state: attachments, commands, @ choices, history, subagents.
     pub chat: Chat,
+    /// The debounced server file search backing the @ rows; attempts tag each request.
+    pub mention_search: mentions::Search,
+    mention_seq: mentions::Seq,
+    files_search_load: Latest<(u64, Option<Vec<String>>)>,
     pub slash_search: TextEdit,
     pub at_search: TextEdit,
     pub suggestion_sel: usize,
@@ -180,7 +185,7 @@ pub struct Oc {
     child_parent: Option<String>,
     media_ready: bool,
     commands_load: Latest<Vec<chat::Command>>,
-    choices_load: Latest<Vec<Choice>>,
+    choices_load: Latest<mentions::Catalog>,
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
     children_at: Instant,
     attach_load: Latest<Result<Vec<Attachment>, String>>,
@@ -218,6 +223,9 @@ impl Default for Oc {
             catalog: Catalog::default(),
             catalog_load: Latest::default(),
             chat: Chat::default(),
+            mention_search: mentions::Search::default(),
+            mention_seq: mentions::Seq::default(),
+            files_search_load: Latest::default(),
             slash_search: TextEdit::new(""),
             at_search: TextEdit::new(""),
             suggestion_sel: 0,
@@ -412,6 +420,7 @@ impl Oc {
         self.catalog_load.set_waker(w.clone());
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
+        self.files_search_load.set_waker(w.clone());
         self.children_load.set_waker(w.clone());
         self.attach_load.set_waker(w);
     }
@@ -426,12 +435,7 @@ impl Oc {
         }
     }
 
-/// Reads one @-choice endpoint; a failed read yields no choices rather than breaking the list.
-fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
-    server.read(path).map(|v| Chat::parse_choices(&v, kind)).unwrap_or_default()
-}
-
-    /// Loads slash commands and @ choices once, off-thread; the catalogs are small and cached.
+    /// Loads slash commands and the four-kind @ catalog once per directory, off-thread.
     pub fn ensure_extras(&mut self) {
         let Some(server) = self.server.clone() else { return };
         if self.chat.commands_at.is_none() && !self.commands_load.is_pending() {
@@ -440,13 +444,93 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
             });
         }
         if self.chat.choices_at.is_none() && !self.choices_load.is_pending() {
-            self.choices_load.request(server, |s| {
-                let mut out = Self::choice_list(&s, "/api/agent", Kind::Agent);
-                out.extend(Self::choice_list(&s, "/api/skill", Kind::Skill));
-                out.extend(Self::choice_list(&s, "/api/session?limit=100", Kind::Session));
-                out
+            let directory = self.current().map(|c| c.directory.clone()).unwrap_or_default();
+            let open = self.session_files.clone();
+            self.choices_load.request((server, directory, open), |(server, directory, open)| {
+                mentions::Catalog::hydrate(&server, &directory, &open)
             });
         }
+    }
+
+    /// Invalidates the cached catalog when the routed directory changes.
+    pub fn reindex_mentions(&mut self, directory: &str) {
+        if self.chat.catalog.directory != directory {
+            self.chat.choices_at = None;
+            self.chat.catalog = mentions::Catalog::default();
+            self.chat.choices.clear();
+        }
+    }
+
+    /// Follows the open @ list's query: 100 ms after typing stops a file search goes out, and
+    /// every answer carries the attempt it started with so an old one can't settle new rows.
+    fn sync_mention_search(&mut self, tx: &mut Tx) {
+        let (query, server) = match &self.chat.suggestions {
+            Some(Suggest::At { needle, .. }) => (Some(needle.clone()), self.server.is_some()),
+            _ => (None, false),
+        };
+        let effects = match query.as_deref() {
+            Some(q) => mentions::step(&mut self.mention_seq, &mut self.mention_search,
+                mentions::Event::Changed { query: q, server, now: self.clock }),
+            None => mentions::step(&mut self.mention_seq, &mut self.mention_search, mentions::Event::Closed),
+        };
+        self.run_mention_effects(effects, tx);
+        self.refresh_choices();
+    }
+
+    fn run_mention_effects(&mut self, effects: Vec<mentions::Effect>, tx: &mut Tx) {
+        for effect in effects {
+            match effect {
+                mentions::Effect::SearchFiles { attempt, query } => {
+                    let Some(server) = self.server.clone() else { continue };
+                    let directory = self.current().map(|c| c.directory.clone()).unwrap_or_default();
+                    self.files_search_load.request((attempt, server, directory, query), |(attempt, server, directory, query)| {
+                        let answer = server.read(&mentions::find_path(&directory, &query))
+                            .ok().map(|v| mentions::found_paths(&v));
+                        (attempt, answer)
+                    });
+                }
+                mentions::Effect::WakeAt(due) => tx.wake_at(due),
+            }
+        }
+    }
+
+    /// Rebuilds the @ rows from the hydrated catalog and the file search's live answer. Stale
+    /// rows stay visible to keep the list's height but their keys are marked unpickable.
+    fn refresh_choices(&mut self) {
+        let needle = match &self.chat.suggestions {
+            Some(Suggest::At { needle, .. }) => needle.as_str(),
+            _ => "",
+        };
+        self.chat.catalog.files = self.mention_search.files().iter()
+            .take(mentions::FILE_LIMIT)
+            .map(|p| Choice { id: p.clone(), label: p.clone(), kind: Kind::File })
+            .collect();
+        let stale = self.mention_search.files_stale(needle);
+        self.chat.stale.clear();
+        if stale {
+            self.chat.stale.extend(self.chat.catalog.files.iter().map(|c| c.key()));
+        }
+        // The full list is kept here; choice_hits ranks it against the live needle on each read.
+        self.chat.choices = self.chat.catalog.rows("");
+    }
+
+    /// Takes a finished file answer or a timer that came due and redraws only when rows changed.
+    fn poll_mention_search(&mut self, tx: &mut Tx, changed: &mut bool) {
+        let answer = self.files_search_load.take();
+        let due = self.mention_search.next_due().is_some_and(|due| self.clock + 1e-9 >= due);
+        if answer.is_none() && !due { return; }
+        let mut effects = Vec::new();
+        if let Some((attempt, paths)) = answer {
+            effects.extend(mentions::step(&mut self.mention_seq, &mut self.mention_search,
+                mentions::Event::Files { attempt, paths }));
+        }
+        if due {
+            effects.extend(mentions::step(&mut self.mention_seq, &mut self.mention_search,
+                mentions::Event::Due { now: self.clock }));
+        }
+        self.run_mention_effects(effects, tx);
+        self.refresh_choices();
+        *changed = true;
     }
 
     /// Loads the active session's child sessions so subagent rows can be opened.
@@ -478,9 +562,12 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
     }
 
     pub fn pick_choice(&mut self, c: &Choice) {
+        if self.chat.stale.contains(&c.key()) {
+            return;
+        }
         self.menu = None;
         let label = format!("@{}", c.label);
-        let id = format!("{:?}:{}", c.kind, c.id);
+        let id = c.key();
         let range = match self.chat.suggestions.take() {
             Some(Suggest::At { start, needle }) => Some(start..start + 1 + needle.len()),
             _ => None,
@@ -570,6 +657,9 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.talk_fp = TalkFp::default();
         self.edit = TextEdit::new("");
         self.edit.focused = true;
+        let dir = self.current().map(|s| s.directory.clone()).unwrap_or_default();
+        self.reindex_mentions(&dir);
+        self.ensure_extras();
         self.reload_talk();
     }
 
@@ -740,9 +830,11 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         oc.chat.commands_at = Some(Instant::now());
         changed = true;
     }
+    oc.poll_mention_search(tx, &mut changed);
     if let Some(c) = oc.choices_load.take() {
-        oc.chat.choices = c;
+        oc.chat.catalog = c;
         oc.chat.choices_at = Some(Instant::now());
+        oc.refresh_choices();
         changed = true;
     }
     if let Some(r) = oc.children_load.take() {
@@ -854,8 +946,9 @@ fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
     match chat.suggestions.as_ref()? {
         Suggest::Slash { needle } => chat.command_hits(needle)
             .get(sel).map(|cmd| (true, cmd.name.clone())),
-        Suggest::At { needle, .. } => chat.choice_hits(needle)
-            .get(sel).map(|choice| (false, choice.id.clone())),
+        Suggest::At { needle, .. } => chat.choice_hits(needle).get(sel)
+            .filter(|choice| !chat.stale.contains(&choice.key()))
+            .map(|choice| (false, choice.id.clone())),
     }
 }
 
@@ -994,10 +1087,11 @@ impl ComposerHost for State {
             Suggest::At { .. } => format!("oc-sug-ctx-{}", self.oc.suggestion_sel),
         })
     }
-    fn composer_on_change(&mut self, _tx: &mut Tx) {
+    fn composer_on_change(&mut self, tx: &mut Tx) {
         let (text, caret) = { let e = &self.oc.edit; (e.text.clone(), e.range().1) };
         self.oc.chat.update_suggestions(&text, caret);
         self.oc.suggestion_sel = 0;
+        self.oc.sync_mention_search(tx);
     }
     fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
         session_view::dock::face(self, p)
@@ -1025,7 +1119,16 @@ impl ComposerHost for State {
             Some((name, args)) if name != "clear" => (Some(name), args),
             _ => (None, text.clone()),
         };
-        let mut wire = chat::wire(&body, &self.oc.chat.choices);
+        // Pills carry kind:value ids, so wire reads their byte ranges instead of re-finding
+        // labels in prose. Slash commands leave their prefix before the pill offsets.
+        let shift = text.len().saturating_sub(body.len());
+        let pills: Vec<_> = self.oc.edit.pills()
+            .filter(|(r, _)| r.start >= shift)
+            .map(|(r, id)| ((r.start - shift)..(r.end - shift), id.to_owned()))
+            .collect();
+        let directory = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
+        let skills = &self.oc.chat.catalog;
+        let mut wire = chat::wire(&body, &pills, &directory, |id| skills.skill_name(id));
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let prompt = Prompt {
             id: Some(message_id()),
@@ -1040,8 +1143,15 @@ impl ComposerHost for State {
         let mid = message_id();
         let echo = match &prompt.command {
             Some(cmd) => format!("/{cmd} {}", wire.display),
-            None => wire.display,
+            None => wire.display.clone(),
         };
+        // One badge per picked pill in the local bubble, as byte ranges of the shown text.
+        let mark_shift = echo.len().saturating_sub(wire.display.len());
+        let marks: Vec<_> = chat::echo(&echo, &pills.iter()
+            .map(|(r, id)| (r.start + mark_shift..r.end + mark_shift, id.as_str()))
+            .collect::<Vec<_>>())
+            .into();
+        opencode_kit::mention::set_user_mentions(&mid, marks);
         if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
             t.messages.push(Message::User { id: mid.clone(), text: echo });
         }
@@ -1052,6 +1162,7 @@ impl ComposerHost for State {
         self.oc.edit = TextEdit::new("");
         self.oc.edit.focused = focused;
         self.oc.chat.suggestions = None;
+        self.oc.sync_mention_search(tx);
         self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
             server.send(&id, &prompt).map(|_| ()).map_err(err)
         });

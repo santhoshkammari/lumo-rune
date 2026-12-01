@@ -7,10 +7,14 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use opencode_kit::mention::{UserMention, mention_kind_of};
 use opencode_kit::model::Attachment;
+use opencode_kit::path::{absolute, basename, encode_path};
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
 use serde_json::Value;
+
+use crate::mentions::{self, SESSIONS};
 
 /// Largest file accepted as an attachment (20 MiB).
 pub const MAX_BYTES: usize = 20 << 20;
@@ -28,7 +32,33 @@ pub enum Kind {
     Agent,
     Skill,
     Session,
+    /// A project reference (@/api/reference), mentioned as its folder.
+    Reference,
     File,
+}
+
+impl Kind {
+    /// The pill id's prefix, also the wire payload's kind.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Kind::Skill => "skill",
+            Kind::Agent => "agent",
+            Kind::Session => "session",
+            Kind::Reference => "reference",
+            Kind::File => "file",
+        }
+    }
+
+    /// Desktop's sortGroupsBy, used as a stable key after fuzzysort ranks the rows.
+    pub fn group(self) -> u8 {
+        match self {
+            Kind::Skill => 0,
+            Kind::Agent => 1,
+            Kind::Session => 2,
+            Kind::Reference => 3,
+            Kind::File => 6,
+        }
+    }
 }
 
 /// One row in the @ suggestion list.
@@ -37,6 +67,18 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub kind: Kind,
+}
+
+impl Choice {
+    /// The pill's id: kind:value, the payload the wire encoder reads back.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.kind.prefix(), self.id)
+    }
+}
+
+/// A session id the server resolves back into a session.
+pub fn session_id_ok(id: &str) -> bool {
+    id.strip_prefix("ses_").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// A child (subagent) session and its run state.
@@ -63,6 +105,10 @@ pub struct Chat {
     pub files: Vec<Attachment>,
     pub commands: Vec<Command>,
     pub choices: Vec<Choice>,
+    /// The hydrated, per-directory mention catalog the choices are ranked from.
+    pub catalog: mentions::Catalog,
+    /// File rows from a superseded search: listed, but not pickable.
+    pub stale: std::collections::HashSet<String>,
     pub history: Vec<String>,
     /// Index into history while walking it; None means the live draft is showing.
     pub hist_at: Option<usize>,
@@ -82,69 +128,100 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key].as_str().filter(|s| !s.is_empty())
 }
 
-/// The wire form of a prompt with `@` pills, mirroring opencode-rune's mention encoder.
+/// The wire form of a prompt with @ pills, mirroring opencode-rune's mention encoder.
 #[derive(Clone, Debug, Default)]
 pub struct Wire {
-    /// What the server reads: session pills become `@session:<id>` tokens.
+    /// What the server reads: session pills become @session:<id> tokens.
     pub text: String,
     /// What the person typed, shown as the local echo.
     pub display: String,
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    /// The badges a local echo shows until the server's copy lands, as bytes of text.
+    pub marks: Vec<UserMention>,
 }
 
-/// Encodes each `@label` in `text` into the server's mention payload. Offsets are UTF-16,
-/// and overlapping picks are dropped so one token is encoded once.
-pub fn wire(text: &str, choices: &[Choice]) -> Wire {
-    let mut hits: Vec<(usize, usize, &Choice)> = Vec::new();
-    for c in choices {
-        let needle = format!("@{}", c.label);
-        let mut from = 0;
-        while let Some(i) = text[from..].find(&needle) {
-            let start = from + i;
-            let end = start + needle.len();
-            hits.push((start, end, c));
-            from = end;
-        }
-    }
-    hits.sort_by_key(|h| h.0);
-    let mut out = Wire { display: text.to_owned(), ..Default::default() };
-    let (mut at, mut units) = (0, 0);
-    for (start, end, c) in hits {
-        if start < at { continue; }
-        out.text.push_str(&text[at..start]);
-        units += text[at..start].encode_utf16().count();
-        let content = match c.kind {
-            Kind::Session => format!("@session:{}", c.id),
-            _ => format!("@{}", c.label),
+fn utf16(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn file_uri(directory: &str, path: &str) -> String {
+    format!("file://{}", encode_path(&absolute(directory, path)))
+}
+
+/// Encodes the picked pills (byte range, kind:value id) once each, in text order. Pills carry
+/// the identity, so the same @text written as prose is never silently sent as context. Offsets
+/// count UTF-16 units; ranges are clipped to the trimmed text.
+pub fn wire<S: AsRef<str>>(text: &str, pills: &[(std::ops::Range<usize>, S)], directory: &str, skill_name: impl Fn(&str) -> String) -> Wire {
+    let trimmed = text.trim();
+    let lead = text.len() - text.trim_start().len();
+    let end = lead + trimmed.len();
+    let mut picks: Vec<_> = pills.iter().filter(|(r, _)| {
+        r.start >= lead && r.end <= end && r.start < r.end && r.end <= text.len()
+            && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+    }).collect();
+    picks.sort_by_key(|(r, _)| r.start);
+    let mut out = Wire { display: trimmed.to_owned(), ..Default::default() };
+    let (mut at, mut units) = (lead, 0);
+    for (range, id) in picks {
+        if range.start < at { continue; }
+        let before = &text[at..range.start];
+        out.text.push_str(before);
+        units += utf16(before);
+        let shown = &text[range.clone()];
+        let id = id.as_ref();
+        let (kind, value) = id.split_once(':').unwrap_or(("", id));
+        let content = match kind {
+            "session" if session_id_ok(value) => format!("@session:{value}"),
+            _ => shown.to_owned(),
         };
-        let mention = Mention {
-            start: units,
-            end: units + content.encode_utf16().count(),
-            text: content.clone(),
-        };
+        let start = units;
+        units += utf16(&content);
         out.text.push_str(&content);
-        units = mention.end;
-        at = end;
-        match c.kind {
-            Kind::Agent => out.agents.push(AgentInput { name: c.id.clone(), mention: Some(mention) }),
-            Kind::Skill => out.skills.push(SkillInput {
-                id: c.id.clone(), name: c.label.clone(), mention: Some(mention),
-            }),
-            Kind::File => out.files.push(FileInput {
-                uri: format!("file://{}", c.id), name: c.label.clone(),
-                mime: Some("text/plain".into()), mention: Some(mention), ..Default::default()
-            }),
-            // Session mentions are inline in `text`, not a file input.
-            Kind::Session => {}
+        let mention = Some(Mention { start, end: units, text: content.clone() });
+        if kind != "session" && let Some(k) = mention_kind_of(id) {
+            let from = out.text.len() - content.len();
+            out.marks.push(UserMention { range: from..out.text.len(), kind: k });
         }
+        match kind {
+            "agent" => out.agents.push(AgentInput { name: value.to_owned(), mention }),
+            "skill" => out.skills.push(SkillInput {
+                id: value.to_owned(), name: skill_name(value), mention,
+            }),
+            "file" => out.files.push(FileInput {
+                uri: file_uri(directory, value), name: basename(value).to_owned(),
+                mime: Some("text/plain".into()), mention, ..Default::default()
+            }),
+            "reference" => out.files.push(FileInput {
+                uri: file_uri(directory, value), name: shown.trim_start_matches('@').to_owned(),
+                mime: Some("application/x-directory".into()), mention, ..Default::default()
+            }),
+            "session" => {}
+            other => eprintln!("lumo-rune: unrecognized mention pill kind {other:?} (id={id:?}, text={shown:?}); sent as plain text"),
+        }
+        at = range.end;
     }
-    out.text.push_str(&text[at..]);
+    out.text.push_str(&text[at..end]);
     out
 }
 
+/// The badges a local echo of the typed text shows: one per pill, as byte ranges. Session pills
+/// are included here because the bubble has the typed title, not the server's session token.
+pub fn echo<S: AsRef<str>>(text: &str, pills: &[(std::ops::Range<usize>, S)]) -> Vec<UserMention> {
+    let end = text.len();
+    let mut found: Vec<_> = pills.iter().filter(|(r, _)| {
+        r.start < r.end && r.end <= end
+    }).filter_map(|(r, id)| mention_kind_of(id.as_ref()).map(|k| UserMention {
+        range: r.start..r.end, kind: k,
+    })).collect();
+    found.sort_by_key(|m| m.range.start);
+    found.dedup_by_key(|m| m.range.start);
+    found
+}
+
 /// First field present in a JSON row, in the given priority order.
+#[allow(dead_code)]
 fn first_text<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| text(v, key))
 }
@@ -164,6 +241,7 @@ impl Chat {
     }
 
     /// @ choices: agents use name/agent, skills id/name, sessions sessionID/title.
+    #[allow(dead_code)]
     pub fn parse_choices(v: &serde_json::Value, kind: Kind) -> Vec<Choice> {
         list(v)
             .iter()
@@ -250,10 +328,24 @@ impl Chat {
         self.commands.iter().filter(|c| Self::starts(&c.name, needle)).collect()
     }
 
-    /// Choices whose label contains needle, case-insensitively; an empty needle matches all.
+    /// Rows for the typed needle: fuzzysort's best matches, in stable group order. Only the data
+    /// is ranked here; the composer's caret rules and selection state live with the host.
     pub fn choice_hits(&self, needle: &str) -> Vec<&Choice> {
-        let n = needle.trim().to_lowercase();
-        self.choices.iter().filter(|c| n.is_empty() || c.label.to_lowercase().contains(&n)).collect()
+        let mut sessions = 0;
+        let mut order: HashMap<String, usize> = HashMap::new();
+        for c in mentions::rank_choices(needle.trim(), &self.choices) {
+            if c.kind == Kind::Session {
+                sessions += 1;
+                if sessions > SESSIONS { continue; }
+            }
+            let key = c.key();
+            if !order.contains_key(&key) {
+                order.insert(key, order.len());
+            }
+        }
+        let mut hits: Vec<&Choice> = self.choices.iter().filter(|c| order.contains_key(&c.key())).collect();
+        hits.sort_by_key(|c| order[&c.key()]);
+        hits
     }
 
     /// A stable key for a file, so the same file is not added twice.
@@ -476,41 +568,73 @@ mod tests {
         assert!(!Chat::default().history_up(&mut d));
     }
 
+    fn pill(range: std::ops::Range<usize>, id: &str) -> (std::ops::Range<usize>, String) {
+        (range, id.into())
+    }
+
     #[test]
-    fn wire_agent_and_session_mentions() {
-        let choices = vec![
-            Choice { id: "build".into(), label: "build".into(), kind: Kind::Agent },
-            Choice { id: "ses_1".into(), label: "My chat".into(), kind: Kind::Session },
-        ];
-        let w = wire("hi @build and @My chat?", &choices);
-        assert_eq!(w.display, "hi @build and @My chat?");
-        assert_eq!(w.text, "hi @build and @session:ses_1?");
+    fn wire_reads_pill_ranges_not_labels_in_prose() {
+        // The same "@build" appears twice, but only the picked pill is a mention.
+        let pills = [pill(3..9, "agent:build")];
+        let w = wire("hi @build and @build", &pills, "/work", |_| String::new());
+        assert_eq!(w.display, "hi @build and @build");
+        assert_eq!(w.text, "hi @build and @build");
         assert_eq!(w.agents.len(), 1);
         assert_eq!(w.agents[0].name, "build");
         let m = w.agents[0].mention.as_ref().unwrap();
         assert_eq!((m.start, m.end, m.text.as_str()), (3, 9, "@build"));
-        assert!(w.skills.is_empty() && w.files.is_empty());
+        assert_eq!(w.marks.len(), 1);
+        assert_eq!(w.marks[0].range, 3..9);
+    }
+
+    #[test]
+    fn wire_encodes_sessions_skills_files_and_references_once() {
+        let text = "see @My chat then @review @a b.txt @api";
+        let pills = [
+            pill(35..39, "reference:docs/api"),
+            pill(26..34, "file:src/a b.txt"),
+            pill(18..25, "skill:review"),
+            pill(4..12, "session:ses_abc123"),
+            // A duplicate range would be skipped, not encoded twice.
+            pill(4..12, "session:ses_abc123"),
+        ];
+        let w = wire(text, &pills, "/work", |id| format!("{id} skill"));
+        assert_eq!(w.text, "see @session:ses_abc123 then @review @a b.txt @api");
+        assert_eq!(w.display, text);
+        assert!(w.agents.is_empty());
+        assert_eq!(w.skills.len(), 1);
+        assert_eq!(w.skills[0].id, "review");
+        assert_eq!(w.skills[0].name, "review skill");
+        assert_eq!(w.files.len(), 2);
+        assert_eq!(w.files[0].uri, "file:///work/src/a%20b.txt");
+        assert_eq!(w.files[0].name, "a b.txt");
+        assert_eq!(w.files[0].mime.as_deref(), Some("text/plain"));
+        assert_eq!(w.files[1].uri, "file:///work/docs/api");
+        assert_eq!(w.files[1].name, "api");
+        assert_eq!(w.files[1].mime.as_deref(), Some("application/x-directory"));
+        // Three non-session pills, in wire order even though the input was unsorted.
+        assert_eq!(w.marks.iter().map(|m| m.range.clone()).collect::<Vec<_>>(), vec![29..36, 37..45, 46..50]);
+        assert!(w.marks.iter().all(|m| w.text.get(m.range.clone()).is_some()));
+        assert_eq!(w.skills[0].mention.as_ref().unwrap().start, 29);
+        assert_eq!(w.files[0].mention.as_ref().unwrap().end, 45);
     }
 
     #[test]
     fn wire_counts_emoji_as_two_utf16_units() {
-        let choices = vec![Choice { id: "kiwi".into(), label: "kiwi".into(), kind: Kind::Agent }];
-        let w = wire("😀 @kiwi", &choices);
+        let pills = [pill(5..10, "agent:kiwi")];
+        let w = wire("😀 @kiwi", &pills, "/work", |_| String::new());
         let m = w.agents[0].mention.as_ref().unwrap();
         assert_eq!((m.start, m.end), (3, 8));
         assert_eq!(w.text, "😀 @kiwi");
     }
 
     #[test]
-    fn wire_encodes_skill_and_file_mentions() {
-        let choices = vec![
-            Choice { id: "review".into(), label: "review".into(), kind: Kind::Skill },
-            Choice { id: "/tmp/a.png".into(), label: "a.png".into(), kind: Kind::File },
-        ];
-        let w = wire("@review @a.png", &choices);
-        assert_eq!(w.skills.len(), 1);
-        assert_eq!(w.skills[0].id, "review");
-        assert_eq!(w.files.len(), 1);
-        assert_eq!(w.files[0].uri, "file:///tmp/a.png");
+    fn echo_marks_the_typed_pills_for_the_local_bubble() {
+        let text = "hi @build and @review";
+        let pills = [pill(14..21, "skill:review"), pill(3..9, "agent:build")];
+        let marks = echo(text, &pills);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].range, 3..9);
+        assert_eq!(marks[1].range, 14..21);
     }
 }
