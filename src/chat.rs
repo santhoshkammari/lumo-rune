@@ -31,6 +31,383 @@ pub enum Kind {
     File,
 }
 
+/// What the first sigil of a draft asks the composer to do. `@` and `/` keep their
+/// meaning; `/` stays reserved for /clear and reading older stored messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sigil {
+    Plain,
+    Agent,
+    Command,
+    Shell,
+    Question,
+    Channel,
+    Doc,
+    Emoji,
+    Task,
+    Assist,
+}
+
+/// Classifies a draft by the sigil that opens its first non-blank line.
+pub fn classify(text: &str) -> Sigil {
+    let t = text.trim_start();
+    if t.starts_with("[[") {
+        return Sigil::Doc;
+    }
+    let Some(first) = t.chars().next() else {
+        return Sigil::Plain;
+    };
+    match first {
+        '@' => {
+            let rest = &t[first.len_utf8()..];
+            let assist = rest.eq_ignore_ascii_case("assist")
+                || rest.strip_prefix("assist").is_some_and(|r| r.starts_with(char::is_whitespace));
+            if assist { Sigil::Assist } else { Sigil::Agent }
+        }
+        '/' => Sigil::Command,
+        '!' => Sigil::Shell,
+        '?' => Sigil::Question,
+        '#' => Sigil::Channel,
+        ':' => Sigil::Emoji,
+        '+' => Sigil::Task,
+        '~' => Sigil::Assist,
+        _ => Sigil::Plain,
+    }
+}
+
+/// A structured token the composer understands beyond a plain `@` mention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pill {
+    pub kind: PillKind,
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillKind {
+    Task,
+    Channel,
+    Doc,
+    Emoji,
+    Session,
+    File,
+}
+
+/// Pulls `[[doc]]`, `#channel`, `+task` and `:emoji:` tokens out of a draft.
+pub fn pills(text: &str) -> Vec<Pill> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find("[[") {
+        let s = at + i;
+        let Some(len) = text[s + 2..].find("]]") else { break };
+        let e = s + 2 + len;
+        let value = text[s + 2..e].trim();
+        if !value.is_empty() {
+            out.push(Pill { kind: PillKind::Doc, label: value.into(), value: value.into() });
+        }
+        at = e + 2;
+    }
+    for line in text.lines() {
+        let t = line.trim();
+        let mut from = 0;
+        while let Some(i) = t[from..].find("+task") {
+            let s = from + i;
+            let boundary = s == 0 || t[..s].chars().next_back().is_some_and(char::is_whitespace);
+            let title = t[s + "+task".len()..].trim();
+            if boundary && !title.is_empty() {
+                out.push(Pill { kind: PillKind::Task, label: title.into(), value: title.into() });
+                break;
+            }
+            from = s + "+task".len();
+        }
+        for word in t.split_whitespace() {
+            if let Some(v) = word.strip_prefix('#') {
+                let v = v.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                if !v.is_empty() {
+                    out.push(Pill { kind: PillKind::Channel, label: v.into(), value: v.into() });
+                }
+            }
+        }
+        let bytes = t.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b':' {
+                if let Some(rel) = t[i + 1..].find(':') {
+                    let name = &t[i + 1..i + 1 + rel];
+                    if !name.is_empty() && name.len() <= 32
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+                        out.push(Pill { kind: PillKind::Emoji, label: name.into(), value: name.into() });
+                        i += rel + 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Adds structured pills to the wire form, leaving `@` mention encoding intact.
+pub fn wire_rich(text: &str, choices: &[Choice]) -> Wire {
+    let mut w = wire(text, choices);
+    w.pills = pills(text);
+    w
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SendMode {
+    #[default]
+    Now,
+    Later,
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendPlan {
+    pub mode: SendMode,
+    pub at: Option<i64>,
+    pub body: String,
+}
+
+fn later_seconds(s: &str) -> Option<i64> {
+    let s = s.trim().split_whitespace().next().unwrap_or("");
+    if s.is_empty() {
+        return Some(300);
+    }
+    let (n, mult) = if let Some(v) = s.strip_suffix('s') { (v, 1) }
+        else if let Some(v) = s.strip_suffix('m') { (v, 60) }
+        else if let Some(v) = s.strip_suffix('h') { (v, 3600) }
+        else { (s, 60) };
+    n.trim().parse::<i64>().ok().map(|n| n * mult)
+}
+
+/// Reads a trailing `@later 10m` or `@continue` control and strips it from the body.
+pub fn send_plan(text: &str, now: i64) -> SendPlan {
+    let mut body = text.to_owned();
+    let mut mode = SendMode::Now;
+    let mut at = None;
+    let lower = body.to_ascii_lowercase();
+    if let Some(i) = lower.find("@continue") {
+        let before = &body[..i];
+        let after = &body[i + "@continue".len()..];
+        if before.chars().next_back().is_none_or(char::is_whitespace)
+            && after.chars().next().is_none_or(char::is_whitespace) {
+            body = format!("{} {}", before.trim(), after.trim()).trim().to_owned();
+            mode = SendMode::Continue;
+        }
+    }
+    if mode == SendMode::Now {
+        let lower = body.to_ascii_lowercase();
+        if let Some(i) = lower.find("@later") {
+            let before = &body[..i];
+            let after = &body[i + "@later".len()..];
+            if before.chars().next_back().is_none_or(char::is_whitespace)
+                && after.chars().next().is_none_or(char::is_whitespace) {
+                let mut tokens = after.split_whitespace();
+                let dur = tokens.next();
+                let tail: Vec<&str> = tokens.collect();
+                at = dur.map(later_seconds).unwrap_or(Some(300)).map(|d| now + d);
+                body = format!("{} {}", before.trim(), tail.join(" ")).trim().to_owned();
+                mode = SendMode::Later;
+            }
+        }
+    }
+    SendPlan { mode, at, body }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssistOp { Tidy, Shorten, Bullets }
+
+/// A local, deterministic text assist: tidy, shorten or bullet the draft. It never reviews
+/// code or calls a model; it only reshapes the person's own words before sending.
+pub fn assist(text: &str, op: AssistOp) -> String {
+    let t = text.trim();
+    match op {
+        AssistOp::Tidy => {
+            let mut out = String::new();
+            for line in t.lines() {
+                let l = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                if l.is_empty() { continue; }
+                if !out.is_empty() { out.push(' '); }
+                out.push_str(&l);
+            }
+            let mut chars = out.chars();
+            let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            let rest: String = chars.collect();
+            let out = format!("{first}{rest}");
+            if out.ends_with('.') || out.ends_with('!') || out.ends_with('?') { out }
+            else { format!("{out}.") }
+        }
+        AssistOp::Shorten => {
+            let full = assist(t, AssistOp::Tidy);
+            if full.chars().count() <= 140 { return full; }
+            let cut: String = full.chars().take(140).collect();
+            format!("{}…", cut.trim_end())
+        }
+        AssistOp::Bullets => t.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| format!("- {}", l.trim()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// A dash task described inline in the composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDraft {
+    pub title: String,
+    pub group: String,
+    pub kind: String,
+    pub tags: String,
+}
+
+/// Parses `+task <title> --group personal --type quick --tag a,b`.
+pub fn task_draft(text: &str) -> Option<TaskDraft> {
+    let rest = text.trim().strip_prefix("+task")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) { return None; }
+    let mut d = TaskDraft {
+        title: String::new(), group: "personal".into(), kind: "quick".into(), tags: String::new(),
+    };
+    let mut words: Vec<&str> = Vec::new();
+    let mut it = rest.split_whitespace().peekable();
+    while let Some(w) = it.next() {
+        match w {
+            "--group" | "-g" => d.group = it.next().unwrap_or("personal").into(),
+            "--type" | "-t" => d.kind = it.next().unwrap_or("quick").into(),
+            "--tag" | "-l" => d.tags = it.next().unwrap_or("").into(),
+            _ => words.push(w),
+        }
+    }
+    d.title = words.join(" ");
+    (!d.title.is_empty()).then_some(d)
+}
+
+/// The one action set used by the Agents composer and the channel/PR composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action { Mention, Attach, Task, Assist, Later, Continue, Preview }
+
+pub const COMPOSER_ACTIONS: &[Action] = &[
+    Action::Mention, Action::Attach, Action::Task, Action::Assist,
+    Action::Later, Action::Continue, Action::Preview,
+];
+
+pub fn actions_for(_context: &str) -> &'static [Action] {
+    COMPOSER_ACTIONS
+}
+
+pub fn action_label(a: Action) -> &'static str {
+    match a {
+        Action::Mention => "@",
+        Action::Attach => "Attach",
+        Action::Task => "+task",
+        Action::Assist => "Assist",
+        Action::Later => "Later",
+        Action::Continue => "Continue",
+        Action::Preview => "Preview",
+    }
+}
+
+pub fn action_hint(a: Action) -> &'static str {
+    match a {
+        Action::Mention => "Tag an agent, skill, session or file",
+        Action::Attach => "Attach a file",
+        Action::Task => "Create a dash task from this line",
+        Action::Assist => "Tidy, shorten or bullet this draft",
+        Action::Later => "Send later (@later 10m)",
+        Action::Continue => "Send and keep working (@continue)",
+        Action::Preview => "Toggle rendered preview",
+    }
+}
+
+/// A message held for a later send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scheduled {
+    pub body: String,
+    pub at: i64,
+    pub mode: SendMode,
+    pub context: String,
+}
+
+/// The single decision both composers make before anything is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposeAction {
+    /// Nothing to do (an empty draft).
+    Ignore,
+    /// Send a prompt; `mode` and `at` describe when and how.
+    Send { body: String, mode: SendMode, at: Option<i64>, pills: Vec<Pill> },
+    /// Create a dash task instead of sending a prompt.
+    CreateTask { draft: TaskDraft },
+    /// Rewrite the draft in place for the person to review before sending.
+    Assist { op: AssistOp, body: String },
+}
+
+fn assist_op(text: &str) -> AssistOp {
+    let t = text.to_ascii_lowercase();
+    if t.contains("short") { AssistOp::Shorten }
+    else if t.contains("bullet") || text.contains('\n') { AssistOp::Bullets }
+    else { AssistOp::Tidy }
+}
+
+/// Classifies a draft into one action, shared by the Agents and channel/PR composers.
+pub fn compose_plan(text: &str, now: i64, _context: &str) -> ComposeAction {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ComposeAction::Ignore;
+    }
+    if trimmed == "/clear" {
+        return ComposeAction::Send {
+            body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+        };
+    }
+    match classify(trimmed) {
+        Sigil::Task => match task_draft(trimmed) {
+            Some(draft) => ComposeAction::CreateTask { draft },
+            None => ComposeAction::Send {
+                body: trimmed.into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+            },
+        },
+        Sigil::Assist => {
+            let op = assist_op(trimmed);
+            let mut raw = trimmed.strip_prefix('~')
+                .or_else(|| trimmed.strip_prefix("@assist"))
+                .unwrap_or(trimmed)
+                .trim();
+            for word in ["shorten", "short", "bullets", "bullet", "tidy", "rewrite"] {
+                let lower = raw.to_ascii_lowercase();
+                if lower.strip_prefix(word).is_some_and(|r| r.starts_with(char::is_whitespace)) {
+                    raw = raw[word.len()..].trim();
+                    break;
+                }
+            }
+            let body = assist(raw, op);
+            ComposeAction::Assist { op, body }
+        }
+        _ => {
+            let plan = send_plan(trimmed, now);
+            if plan.body.trim().is_empty() {
+                return ComposeAction::Ignore;
+            }
+            ComposeAction::Send {
+                body: plan.body,
+                mode: plan.mode,
+                at: plan.at,
+                pills: pills(trimmed),
+            }
+        }
+    }
+}
+
+/// Quotes a message for a reply, keeping the `@author` tag that wakes the agent.
+pub fn quote(author: &str, body: &str) -> String {
+    let mut out = format!("@{author} wrote:\n");
+    for line in body.lines() {
+        out.push_str("> ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// One row in the @ suggestion list.
 #[derive(Clone, Debug)]
 pub struct Choice {
@@ -68,6 +445,10 @@ pub struct Chat {
     pub hist_at: Option<usize>,
     pub suggestions: Option<Suggest>,
     pub children: HashMap<String, Vec<Child>>,
+    /// Drafts kept per pane, so switching context never loses what was typed.
+    pub drafts: HashMap<String, String>,
+    /// Messages waiting for their send time, oldest first.
+    pub scheduled: Vec<Scheduled>,
     pub commands_at: Option<Instant>,
     pub choices_at: Option<Instant>,
 }
@@ -92,6 +473,7 @@ pub struct Wire {
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    pub pills: Vec<Pill>,
 }
 
 /// Encodes each `@label` in `text` into the server's mention payload. Offsets are UTF-16,
@@ -300,6 +682,25 @@ impl Chat {
         if self.history.len() > 100 {
             self.history.remove(0);
         }
+    }
+
+    /// Keeps a draft under a pane key; an empty draft clears the saved copy.
+    pub fn save_draft(&mut self, key: &str, text: &str) {
+        if text.trim().is_empty() {
+            self.drafts.remove(key);
+        } else {
+            self.drafts.insert(key.to_owned(), text.to_owned());
+        }
+    }
+
+    /// The saved draft for a pane, or an empty slice.
+    pub fn load_draft(&self, key: &str) -> &str {
+        self.drafts.get(key).map(String::as_str).unwrap_or("")
+    }
+
+    /// Removes and returns the saved draft for a pane.
+    pub fn take_draft(&mut self, key: &str) -> Option<String> {
+        self.drafts.remove(key)
     }
 
     fn put(draft: &mut TextEdit, text: &str) {
@@ -512,5 +913,213 @@ mod tests {
         assert_eq!(w.skills[0].id, "review");
         assert_eq!(w.files.len(), 1);
         assert_eq!(w.files[0].uri, "file:///tmp/a.png");
+    }
+
+    #[test]
+    fn composer_unify_actions_shared_by_every_context() {
+        let agents = actions_for("agents");
+        assert_eq!(agents, actions_for("talk"));
+        assert_eq!(agents, actions_for("pr"));
+        assert_eq!(agents, COMPOSER_ACTIONS);
+        assert_eq!(COMPOSER_ACTIONS.len(), 7);
+    }
+
+    #[test]
+    fn composer_unify_labels_and_hints_are_unique() {
+        let mut labels = std::collections::HashSet::new();
+        for a in COMPOSER_ACTIONS {
+            assert!(!action_label(*a).is_empty());
+            assert!(!action_hint(*a).is_empty());
+            assert!(labels.insert(action_label(*a)), "duplicate action label");
+        }
+        assert_eq!(labels.len(), COMPOSER_ACTIONS.len());
+    }
+
+    #[test]
+    fn sigil_classifies_every_mode() {
+        assert_eq!(classify(""), Sigil::Plain);
+        assert_eq!(classify("hello"), Sigil::Plain);
+        assert_eq!(classify("@kiwi do it"), Sigil::Agent);
+        assert_eq!(classify("   !ls -la"), Sigil::Shell);
+        assert_eq!(classify("? what is this"), Sigil::Question);
+        assert_eq!(classify("#general hello"), Sigil::Channel);
+        assert_eq!(classify("[[ Plan ]] notes"), Sigil::Doc);
+        assert_eq!(classify(":wave: hi"), Sigil::Emoji);
+        assert_eq!(classify("+task fix login"), Sigil::Task);
+        assert_eq!(classify("~tidy this"), Sigil::Assist);
+    }
+
+    #[test]
+    fn sigil_keeps_slash_reserved() {
+        assert_eq!(classify("/clear now"), Sigil::Command);
+        assert_eq!(classify("/kiwi do it"), Sigil::Command);
+        assert_eq!(classify("see a/b"), Sigil::Plain);
+        assert_eq!(classify("http://example.com"), Sigil::Plain);
+    }
+
+    #[test]
+    fn sigil_assist_aliases() {
+        assert_eq!(classify("@assist tidy this"), Sigil::Assist);
+        assert_eq!(classify("@assist"), Sigil::Assist);
+        assert_eq!(classify("@assistdo it"), Sigil::Agent);
+        assert_eq!(classify("~assist tidy"), Sigil::Assist);
+    }
+
+    #[test]
+    fn sigil_ignores_leading_blanks_and_empty() {
+        assert_eq!(classify("   \n  "), Sigil::Plain);
+        assert_eq!(classify("\t\t #general"), Sigil::Channel);
+        assert_eq!(classify(" no sigil"), Sigil::Plain);
+    }
+
+    #[test]
+    fn pill_parses_doc_channel_emoji_task() {
+        let ps = pills("[[ Plan ]] in #general :wave: plus +task do the thing");
+        assert!(ps.iter().any(|p| p.kind == PillKind::Doc && p.value == "Plan"));
+        assert!(ps.iter().any(|p| p.kind == PillKind::Channel && p.value == "general"));
+        assert!(ps.iter().any(|p| p.kind == PillKind::Emoji && p.value == "wave"));
+        assert!(ps.iter().any(|p| p.kind == PillKind::Task && p.value == "do the thing"));
+    }
+
+    #[test]
+    fn pill_wire_rich_keeps_mention_encoding() {
+        let choices = vec![Choice { id: "kiwi".into(), label: "kiwi".into(), kind: Kind::Agent }];
+        let w = wire_rich("hi @kiwi in #general", &choices);
+        assert_eq!(w.text, "hi @kiwi in #general");
+        assert_eq!(w.agents.len(), 1);
+        assert_eq!(w.agents[0].name, "kiwi");
+        assert_eq!(w.pills.len(), 1);
+        assert_eq!(w.pills[0].kind, PillKind::Channel);
+        assert_eq!(w.pills[0].value, "general");
+    }
+
+    #[test]
+    fn pill_ignores_urls_and_escaped_doc() {
+        assert!(pills("see http://x/#frag and a@b").is_empty());
+        assert!(pills("plain words").is_empty());
+        assert!(pills("[[ ]]").is_empty());
+    }
+
+    #[test]
+    fn dash_action_parses_task_line() {
+        let d = task_draft("+task fix login --group office --type today --tag bug,auth").unwrap();
+        assert_eq!(d.title, "fix login");
+        assert_eq!(d.group, "office");
+        assert_eq!(d.kind, "today");
+        assert_eq!(d.tags, "bug,auth");
+        let plain = task_draft("+task short one").unwrap();
+        assert_eq!(plain.title, "short one");
+        assert_eq!(plain.group, "personal");
+        assert_eq!(plain.kind, "quick");
+    }
+
+    #[test]
+    fn dash_action_rejects_non_task_lines() {
+        assert!(task_draft("plain text").is_none());
+        assert!(task_draft("+task").is_none());
+        assert!(task_draft("+tasky things").is_none());
+    }
+
+    #[test]
+    fn send_control_now_is_unchanged() {
+        let p = send_plan("just a note", 1000);
+        assert_eq!(p.mode, SendMode::Now);
+        assert_eq!(p.at, None);
+        assert_eq!(p.body, "just a note");
+        assert_eq!(send_plan("mail a@b", 0).body, "mail a@b");
+    }
+
+    #[test]
+    fn send_control_later_computes_time() {
+        let p = send_plan("ship it @later 10m", 1000);
+        assert_eq!(p.mode, SendMode::Later);
+        assert_eq!(p.at, Some(1600));
+        assert_eq!(p.body, "ship it");
+        assert_eq!(send_plan("ok @later 30s", 0).at, Some(30));
+        assert_eq!(send_plan("ok @later 1h", 0).at, Some(3600));
+        assert_eq!(send_plan("ok @later", 0).at, Some(300));
+    }
+
+    #[test]
+    fn send_control_continue_strips_token() {
+        let p = send_plan("do it @continue now", 0);
+        assert_eq!(p.mode, SendMode::Continue);
+        assert_eq!(p.at, None);
+        assert_eq!(p.body, "do it now");
+        assert_eq!(send_plan("email a@b", 0).mode, SendMode::Now);
+    }
+
+    #[test]
+    fn assist_tidy_and_shorten() {
+        assert_eq!(assist("  hello   world \n again ", AssistOp::Tidy), "Hello world again.");
+        let long = "x".repeat(200);
+        let short = assist(&long, AssistOp::Shorten);
+        assert!(short.chars().count() <= 141);
+        assert!(short.ends_with('…'));
+        assert_eq!(assist("short", AssistOp::Shorten), "Short.");
+    }
+
+    #[test]
+    fn assist_bullets_only_nonempty_lines() {
+        assert_eq!(assist("one\n\n two \nthree", AssistOp::Bullets), "- one\n- two\n- three");
+    }
+
+    #[test]
+    fn draft_round_trip_per_pane() {
+        let mut c = Chat::default();
+        c.save_draft("pr#3", "review this");
+        c.save_draft("dm-hy4", "hello");
+        assert_eq!(c.load_draft("pr#3"), "review this");
+        assert_eq!(c.load_draft("dm-hy4"), "hello");
+        assert_eq!(c.take_draft("pr#3"), Some("review this".into()));
+        assert_eq!(c.load_draft("pr#3"), "");
+    }
+
+    #[test]
+    fn draft_empty_clears_saved_copy() {
+        let mut c = Chat::default();
+        c.save_draft("pane", "text");
+        c.save_draft("pane", "   ");
+        assert!(c.drafts.is_empty());
+        assert_eq!(c.take_draft("pane"), None);
+    }
+
+    #[test]
+    fn draft_quote_keeps_author_and_lines() {
+        assert_eq!(quote("kiwi", "first\nsecond"), "@kiwi wrote:\n> first\n> second\n");
+    }
+
+    #[test]
+    fn composer_plan_creates_task() {
+        let p = compose_plan("+task fix login --group office --type today", 0, "talk");
+        let ComposeAction::CreateTask { draft } = p else { panic!("expected a task") };
+        assert_eq!(draft.title, "fix login");
+        assert_eq!(draft.group, "office");
+        assert_eq!(draft.kind, "today");
+    }
+
+    #[test]
+    fn composer_plan_assists_in_place() {
+        let p = compose_plan("@assist shorten this long text", 0, "agents");
+        let ComposeAction::Assist { op, body } = p else { panic!("expected an assist") };
+        assert_eq!(op, AssistOp::Shorten);
+        assert_eq!(body, "This long text.");
+        assert_eq!(compose_plan("~bullets one two", 0, "talk"), ComposeAction::Assist {
+            op: AssistOp::Bullets, body: "- one two".into(),
+        });
+    }
+
+    #[test]
+    fn composer_plan_routes_send_controls() {
+        let p = compose_plan("ship @kiwi @later 10m #general", 1000, "talk");
+        let ComposeAction::Send { body, mode, at, pills } = p else { panic!("expected a send") };
+        assert_eq!(body, "ship @kiwi #general");
+        assert_eq!(mode, SendMode::Later);
+        assert_eq!(at, Some(1600));
+        assert!(pills.iter().any(|x| x.kind == PillKind::Channel));
+        assert_eq!(compose_plan("", 0, "talk"), ComposeAction::Ignore);
+        assert_eq!(compose_plan("/clear", 0, "talk"), ComposeAction::Send {
+            body: "/clear".into(), mode: SendMode::Now, at: None, pills: Vec::new(),
+        });
     }
 }
