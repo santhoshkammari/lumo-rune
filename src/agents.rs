@@ -3,17 +3,23 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use opencode_kit::client::Server;
-use opencode_kit::model::{Message, ModelRef, SessionInfo, Transcript, parse_messages, parse_sessions};
-use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
+use opencode_kit::client::{Prompt, Server, message_id};
+use opencode_kit::model::{
+    Attachment, Message, ModelRef, Part, SessionInfo, Transcript, parse_messages, parse_sessions,
+};
+use opencode_kit::prompt::attachment_inputs;
+use rune::{FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
 use session_view::composer::{ComposerHost, is_stop_shortcut, land};
+use session_view::composer::attachments::{head, mime_for, name_of, push_unique};
 use session_view::TimelineHost;
 
 use crate::State;
+use crate::chat::{self, Chat, Choice, Kind, Suggest};
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -43,6 +49,9 @@ pub enum Menu {
     Agent,
     Model,
     Effort,
+    Slash,
+    At,
+    Children,
 }
 
 /// What the pickers offer: primary agents (id, name) and models (ref, name).
@@ -56,7 +65,8 @@ pub struct Catalog {
 
 pub fn load_catalog(server: Server) -> Catalog {
     let list = |v: &serde_json::Value| v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
-    let agents = server.read("/api/agent").map(|v| list(&v)).unwrap_or_default().iter()
+    let agent_list = server.read("/api/agent").map(|v| list(&v)).unwrap_or_default();
+    let agents = agent_list.iter()
         .filter(|a| a["mode"].as_str() != Some("subagent") && a["hidden"].as_bool() != Some(true))
         .map(|a| (a["id"].as_str().unwrap_or("").to_string(), a["name"].as_str().unwrap_or("").to_string()))
         .filter(|(id, _)| !id.is_empty()).collect();
@@ -146,6 +156,19 @@ pub struct Oc {
     pub model_search: TextEdit,
     pub catalog: Catalog,
     catalog_load: Latest<Catalog>,
+    /// Lightweight composer state: attachments, commands, @ choices, history, subagents.
+    pub chat: Chat,
+    pub slash_search: TextEdit,
+    pub at_search: TextEdit,
+    pub suggestion_sel: usize,
+    pub hovered_subagent: Option<String>,
+    child_parent: Option<String>,
+    media_ready: bool,
+    commands_load: Latest<Vec<chat::Command>>,
+    choices_load: Latest<Vec<Choice>>,
+    children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
+    children_at: Instant,
+    attach_load: Latest<Result<Vec<Attachment>, String>>,
 }
 
 impl Default for Oc {
@@ -173,6 +196,18 @@ impl Default for Oc {
             model_search: TextEdit::new(""),
             catalog: Catalog::default(),
             catalog_load: Latest::default(),
+            chat: Chat::default(),
+            slash_search: TextEdit::new(""),
+            at_search: TextEdit::new(""),
+            suggestion_sel: 0,
+            hovered_subagent: None,
+            child_parent: None,
+            media_ready: false,
+            commands_load: Latest::default(),
+            choices_load: Latest::default(),
+            children_load: Latest::default(),
+            children_at: long_ago,
+            attach_load: Latest::default(),
         }
     }
 }
@@ -183,6 +218,37 @@ fn find_server() -> Server {
 
 fn err(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
+}
+
+/// Points the timeline's image fetcher at the opencode server, once per server.
+fn wire_media(media: &mut session_view::images::MediaStore, ready: &mut bool, server: &Server) {
+    if *ready { return; }
+    let fetcher = server.clone();
+    media.set_fetch(Arc::new(move |hash: &str| fetcher.media(hash).map_err(|e| e.to_string())));
+    *ready = true;
+}
+
+/// Reads a picked file into an inline attachment, with the same cap opencode-rune uses.
+fn read_attachment(path: &Path) -> Result<Attachment, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", name_of(path)))?;
+    if bytes.len() > chat::MAX_BYTES {
+        return Err(format!("{} is over 20 MB", name_of(path)));
+    }
+    let head = head(path).unwrap_or_default();
+    Ok(Attachment {
+        mime: mime_for(path, &head).into(),
+        name: name_of(path),
+        bytes: bytes.into(),
+        media: None,
+    })
+}
+
+fn load_paths(paths: Vec<std::path::PathBuf>) -> Result<Vec<Attachment>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        push_unique(&mut out, read_attachment(&path)?);
+    }
+    Ok(out)
 }
 
 fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
@@ -203,16 +269,52 @@ fn working(s: &SessionInfo) -> bool {
 }
 
 /// A cheap transcript fingerprint: a full Debug of 80 messages was formatted on every poll tick.
+/// Folds bytes into the fingerprint with FNV-1a.
+fn hash_bytes(h: &mut u64, tag: &str, body: &str) {
+    for byte in tag.as_bytes().iter().chain(body.as_bytes()) {
+        *h ^= *byte as u64;
+        *h = h.wrapping_mul(1099511628211);
+    }
+}
+
+/// The label a tool part contributes, by its run state.
+fn tool_tag(status: &opencode_kit::model::ToolStatus) -> &'static str {
+    match status {
+        opencode_kit::model::ToolStatus::Pending => "p",
+        opencode_kit::model::ToolStatus::Running => "u",
+        opencode_kit::model::ToolStatus::Completed => "c",
+        opencode_kit::model::ToolStatus::Error => "e",
+    }
+}
+
+/// The last message's text is hashed so in-place streaming growth refreshes the frame.
 #[derive(Clone, PartialEq, Eq, Default)]
-struct TalkFp { len: usize, id: String, completed: Option<i64>, parts: usize }
+struct TalkFp { len: usize, id: String, completed: Option<i64>, parts: usize, text: u64 }
 
 fn talk_fp(t: &Transcript) -> TalkFp {
-    let (id, completed, parts) = match t.messages.last() {
-        Some(Message::Assistant(a)) => (a.id.clone(), a.completed, a.parts.len()),
-        Some(m) => (m.id().to_string(), None, 0),
-        None => (String::new(), None, 0),
+    let (id, completed, parts, text) = match t.messages.last() {
+        Some(Message::Assistant(a)) => {
+            let mut h = 1469598103934665603u64;
+            for part in &a.parts {
+                let (body, tag) = match part {
+                    Part::Text { text } => (text.as_str(), "t"),
+                    Part::Reasoning { text, .. } => (text.as_str(), "r"),
+                    Part::Tool { status, title, .. } => (title.as_str(), tool_tag(status)),
+                };
+                hash_bytes(&mut h, tag, body);
+            }
+            (a.id.clone(), a.completed, a.parts.len(), h)
+        }
+        Some(Message::User { id: uid, text, .. }) => {
+            let mut h = 1469598103934665603u64;
+            hash_bytes(&mut h, "", text);
+            (uid.clone(), None, 0, h)
+        }
+        None | Some(Message::Note { .. }) | Some(Message::Compaction(_)) | Some(Message::Notice(_)) => {
+            (String::new(), None, 0, 0)
+        }
     };
-    TalkFp { len: t.messages.len(), id, completed, parts }
+    TalkFp { len: t.messages.len(), id, completed, parts, text }
 }
 
 impl Oc {
@@ -221,7 +323,11 @@ impl Oc {
         self.talk_load.set_waker(w.clone());
         self.made.set_waker(w.clone());
         self.sent.set_waker(w.clone());
-        self.catalog_load.set_waker(w);
+        self.catalog_load.set_waker(w.clone());
+        self.commands_load.set_waker(w.clone());
+        self.choices_load.set_waker(w.clone());
+        self.children_load.set_waker(w.clone());
+        self.attach_load.set_waker(w);
     }
 
     /// Loads the agent and model pickers' catalog if nothing has yet (e.g. from Settings → Agents).
@@ -232,6 +338,107 @@ impl Oc {
                 load_catalog(server.unwrap_or_else(|| opencode_kit::local_service::discover_local_server(&Server::new(&opencode_kit::client::default_server()))))
             });
         }
+    }
+
+/// Reads one @-choice endpoint; a failed read yields no choices rather than breaking the list.
+fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
+    server.read(path).map(|v| Chat::parse_choices(&v, kind)).unwrap_or_default()
+}
+
+    /// Loads slash commands and @ choices once, off-thread; the catalogs are small and cached.
+    pub fn ensure_extras(&mut self) {
+        let Some(server) = self.server.clone() else { return };
+        if self.chat.commands_at.is_none() && !self.commands_load.is_pending() {
+            self.commands_load.request(server.clone(), |s| {
+                s.read("/api/command").map(|v| Chat::parse_commands(&v)).unwrap_or_default()
+            });
+        }
+        if self.chat.choices_at.is_none() && !self.choices_load.is_pending() {
+            self.choices_load.request(server, |s| {
+                let mut out = Self::choice_list(&s, "/api/agent", Kind::Agent);
+                out.extend(Self::choice_list(&s, "/api/skill", Kind::Skill));
+                out.extend(Self::choice_list(&s, "/api/session?limit=100", Kind::Session));
+                out
+            });
+        }
+    }
+
+    /// Loads the active session's child sessions so subagent rows can be opened.
+    pub fn refresh_children(&mut self) {
+        let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) else { return };
+        if self.children_load.is_pending() { return; }
+        self.children_at = Instant::now();
+        self.children_load.request((server, id), |(s, id)| {
+            let list = s.children(&id).map_err(err)?;
+            let data = serde_json::json!({
+                "data": list.iter().map(|c| serde_json::json!({
+                    "id": c.id, "title": c.title, "agent": c.agent,
+                    "time": { "busy": c.busy.is_some() }
+                })).collect::<Vec<_>>()
+            });
+            Ok((id, Chat::parse_children(&data)))
+        });
+    }
+
+    pub fn pick_command(&mut self, name: &str) {
+        self.menu = None;
+        if name == "clear" {
+            let dir = self.current().map(|c| c.directory.clone()).unwrap_or_default();
+            self.new_session(dir);
+            return;
+        }
+        self.edit = TextEdit::new(format!("/{name} "));
+        self.edit.focused = true;
+    }
+
+    pub fn pick_choice(&mut self, c: &Choice) {
+        self.menu = None;
+        let label = format!("@{}", c.label);
+        let id = format!("{:?}:{}", c.kind, c.id);
+        let range = match self.chat.suggestions.take() {
+            Some(Suggest::At { start, needle }) => Some(start..start + 1 + needle.len()),
+            _ => None,
+        };
+        if let Some(range) = range {
+            let at = range.start + label.len();
+            self.edit.replace_with_pill(range, id, &label);
+            self.edit.set_caret(at);
+        } else {
+            self.edit.insert(&label);
+        }
+        self.edit.focused = true;
+        self.suggestion_sel = 0;
+    }
+
+    /// Native, non-blocking file picker; bytes are read on a worker by `attach_load`.
+    pub fn pick_attachment_files(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions { title: "Attach images or files".into(), ..Default::default() };
+        tx.open_files(options, |s: &mut State, result, _| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.oc.attach_load.request(paths, load_paths);
+            }
+            Ok(_) => {}
+            Err(e) => s.oc.note = format!("Attach failed: {e}"),
+        });
+    }
+
+    pub fn open_child(&mut self, id: &str) {
+        if self.active.as_deref().is_some_and(|a| a != id) {
+            self.child_parent = self.active.clone();
+        }
+        self.open(id);
+        self.refresh_children();
+    }
+
+    pub fn open_parent(&mut self) {
+        if let Some(parent) = self.child_parent.take() {
+            self.open(&parent);
+            self.refresh_children();
+        }
+    }
+
+    pub fn current_parent(&self) -> Option<String> {
+        self.child_parent.clone()
     }
 
     pub fn status(&self, s: &SessionInfo) -> Status {
@@ -340,9 +547,21 @@ impl Oc {
 
     pub fn toggle_menu(&mut self, m: Menu) {
         self.menu = if self.menu == Some(m) { None } else { Some(m) };
-        if m == Menu::Model {
-            self.model_search = TextEdit::new("");
-            self.model_search.focused = true;
+        match m {
+            Menu::Model => {
+                self.model_search = TextEdit::new("");
+                self.model_search.focused = true;
+            }
+            Menu::Slash => {
+                self.slash_search = TextEdit::new("");
+                self.slash_search.focused = true;
+            }
+            Menu::At => {
+                self.at_search = TextEdit::new("");
+                self.at_search.focused = true;
+            }
+            Menu::Children => self.refresh_children(),
+            _ => {}
         }
     }
 
@@ -372,9 +591,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if oc.catalog.agents.is_empty() && !oc.catalog_load.is_pending() {
                     oc.catalog_load.request(server.clone(), load_catalog);
                 }
+                wire_media(&mut s.ov.media, &mut oc.media_ready, &server);
                 oc.server = Some(server);
                 oc.list = list;
                 oc.needs = needs;
+                oc.ensure_extras();
+                oc.refresh_children();
                 oc.note.clear();
                 if oc.active.is_none() {
                     if let Some(first) = oc.list.first().map(|s| s.id.clone()) {
@@ -407,6 +629,33 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         oc.catalog = c;
         changed = true;
     }
+    if let Some(c) = oc.commands_load.take() {
+        oc.chat.commands = c;
+        oc.chat.commands_at = Some(Instant::now());
+        changed = true;
+    }
+    if let Some(c) = oc.choices_load.take() {
+        oc.chat.choices = c;
+        oc.chat.choices_at = Some(Instant::now());
+        changed = true;
+    }
+    if let Some(r) = oc.children_load.take() {
+        match r {
+            Ok((id, children)) if oc.active.as_deref() == Some(id.as_str()) => {
+                oc.chat.children.insert(id, children);
+                changed = true;
+            }
+            Ok(_) => {}
+            Err(e) => { oc.note = e; changed = true; }
+        }
+    }
+    if let Some(r) = oc.attach_load.take() {
+        match r {
+            Ok(files) => for f in files { push_unique(&mut oc.chat.files, f); },
+            Err(e) => oc.note = e,
+        }
+        changed = true;
+    }
     if let Some(r) = oc.made.take() {
         match r {
             Ok(info) => {
@@ -433,9 +682,44 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if oc.talk_at.elapsed() > Duration::from_secs(every) && !oc.talk_load.is_pending() {
             oc.reload_talk();
         }
+        if oc.children_at.elapsed() > Duration::from_secs(4) && !oc.children_load.is_pending() {
+            oc.refresh_children();
+        }
+        if oc.chat.commands_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300))
+            || oc.chat.choices_at.is_some_and(|t| t.elapsed() > Duration::from_secs(300)) {
+            oc.chat.commands_at = None;
+            oc.chat.choices_at = None;
+            oc.ensure_extras();
+        }
         changed |= session_view::poll(s, now, tx);
     }
     changed
+}
+
+/// Applies a picked slash command or @ choice to the composer.
+fn apply_pick(oc: &mut Oc, slash: bool, id: &str) {
+    if slash {
+        oc.pick_command(id);
+        return;
+    }
+    if let Some(choice) = oc.chat.choices.iter().find(|c| c.id == id).cloned() {
+        oc.pick_choice(&choice);
+    }
+}
+
+/// Moves the picker selection with wraparound.
+fn move_selection(sel: &mut usize, down: bool, count: usize) {
+    *sel = if down { (*sel + 1) % count } else { (*sel + count - 1) % count };
+}
+
+/// The active suggestion as (is_slash, id), or None when the list has no hit at the cursor.
+fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
+    match chat.suggestions.as_ref()? {
+        Suggest::Slash { needle } => chat.command_hits(needle)
+            .get(sel).map(|cmd| (true, cmd.name.clone())),
+        Suggest::At { needle, .. } => chat.choice_hits(needle)
+            .get(sel).map(|choice| (false, choice.id.clone())),
+    }
 }
 
 /// The opencode-rune shortcuts that apply here: Ctrl+N new session, Ctrl+. agent, Esc / Ctrl+G stop.
@@ -447,6 +731,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
     }
     if e.key == Key::Escape && s.oc.menu.is_some() {
         s.oc.menu = None;
+        return true;
+    }
+    if e.key == Key::Escape && s.oc.chat.suggestions.is_some() {
+        s.oc.chat.suggestions = None;
         return true;
     }
     if e.mods.ctrl && e.is_command('\'') {
@@ -487,6 +775,31 @@ impl TimelineHost for State {
     fn is_session_live(&self, session: &str) -> bool {
         self.oc.active.as_deref() == Some(session) && self.oc.busy()
     }
+    fn session_directory(&self, _session: &str) -> Option<&str> {
+        self.oc.current().map(|s| s.directory.as_str())
+    }
+    fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        crate::rich::open_link(self, url, tx);
+    }
+    fn can_open_subagent(&self) -> bool { true }
+    fn subagent_hover(&self) -> Option<&str> {
+        self.oc.hovered_subagent.as_deref()
+    }
+    fn set_subagent_hover(&mut self, call: Option<String>) {
+        self.oc.hovered_subagent = call;
+    }
+    fn prefetch_subagent(&self, _child: &str) {}
+    fn open_subagent(&mut self, _parent: &str, child: &str, _title: &str, _agent: &str, _tx: &mut Tx) {
+        self.oc.open_child(child);
+    }
+    fn subagents_awaited(&self, session: &str) -> usize {
+        let Some(children) = self.oc.chat.children.get(session) else { return 0 };
+        children.iter().filter(|child| child.busy).count()
+    }
+    fn can_open_session(&self) -> bool { true }
+    fn open_session(&mut self, id: &str, _tx: &mut Tx) {
+        self.oc.open(id);
+    }
     session_view::delegate_view_state!(ov);
 }
 
@@ -506,6 +819,38 @@ impl ComposerHost for State {
     fn composer_toolbar_items(&self, _p: &session_view::palette::Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
         crate::view::agent_toolbar(self)
     }
+    fn composer_attachments(&self) -> &[Attachment] {
+        &self.oc.chat.files
+    }
+    fn composer_remove_attachment(&mut self, identity: &str) {
+        self.oc.chat.remove_file(identity);
+    }
+    fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
+        push_unique(&mut self.oc.chat.files, a)
+    }
+    fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if files.is_empty() { return false; }
+        self.oc.attach_load.request(files.to_vec(), load_paths);
+        true
+    }
+    fn composer_pick_attachment(&mut self, tx: &mut Tx) {
+        self.oc.pick_attachment_files(tx);
+    }
+    fn composer_has_extra_payload(&self) -> bool {
+        !self.oc.chat.files.is_empty()
+    }
+    fn composer_active_option(&self) -> Option<String> {
+        self.oc.chat.suggestions.as_ref().map(|s| match s {
+            Suggest::Slash { .. } => format!("oc-sug-cmd-{}", self.oc.suggestion_sel),
+            Suggest::At { .. } => format!("oc-sug-ctx-{}", self.oc.suggestion_sel),
+        })
+    }
+    fn composer_on_change(&mut self, _tx: &mut Tx) {
+        let (text, caret) = { let e = &self.oc.edit; (e.text.clone(), e.range().1) };
+        self.oc.chat.update_suggestions(&text, caret);
+        self.oc.suggestion_sel = 0;
+    }
+
     fn composer_send(&mut self, tx: &mut Tx) {
         let text = self.oc.edit.text.trim().to_owned();
         let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return };
@@ -519,14 +864,40 @@ impl ComposerHost for State {
             self.oc.new_session(dir);
             return;
         }
-        let mid = opencode_kit::client::message_id();
+        let (command, body) = match chat::Chat::slash(&text) {
+            Some((name, args)) if name != "clear" => (Some(name), args),
+            _ => (None, text.clone()),
+        };
+        let mut wire = chat::wire(&body, &self.oc.chat.choices);
+        wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
+        let prompt = Prompt {
+            id: Some(message_id()),
+            text: wire.text.clone(),
+            files: wire.files,
+            agents: wire.agents,
+            skills: wire.skills,
+            display_text: Some(if command.is_some() { text.clone() } else { wire.display.clone() }),
+            command,
+            ..Default::default()
+        };
+        let mid = message_id();
+        let echo = match &prompt.command {
+            Some(cmd) => format!("/{cmd} {}", wire.display),
+            None => wire.display,
+        };
         if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text: text.clone() });
+            t.messages.push(Message::User { id: mid.clone(), text: echo });
         }
+
+        self.oc.chat.remember(&text);
+
         let focused = self.oc.edit.focused;
         self.oc.edit = TextEdit::new("");
         self.oc.edit.focused = focused;
-        self.oc.sent.request((server, id.clone(), text), |(server, id, text)| server.send_prompt(&id, &text).map_err(err));
+        self.oc.chat.suggestions = None;
+        self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
+            server.send(&id, &prompt).map(|_| ()).map_err(err)
+        });
         self.oc.talk_at = Instant::now() - Duration::from_secs(4);
         land(self, &id, &mid, "prompt", tx);
     }
@@ -537,6 +908,35 @@ impl ComposerHost for State {
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.oc.busy() && is_stop_shortcut(ev) {
             self.composer_stop(tx);
+            return true;
+        }
+        if self.oc.chat.suggestions.is_some() && (ev.key == Key::Up || ev.key == Key::Down) {
+            let n = match &self.oc.chat.suggestions {
+                Some(Suggest::Slash { needle }) => self.oc.chat.command_hits(needle).len(),
+                Some(Suggest::At { needle, .. }) => self.oc.chat.choice_hits(needle).len(),
+                None => 0,
+            };
+            if n > 0 {
+                move_selection(&mut self.oc.suggestion_sel, ev.key == Key::Down, n);
+                tx.instant();
+                return true;
+            }
+        }
+        if self.oc.chat.suggestions.is_some() && (ev.key == Key::Enter || ev.key == Key::Tab) {
+            let picked = active_suggestion(&self.oc.chat, self.oc.suggestion_sel);
+            if let Some((slash, id)) = picked {
+                apply_pick(&mut self.oc, slash, &id);
+                tx.instant();
+                return true;
+            }
+        }
+        if ev.key == Key::Up && self.oc.edit.range().0 == 0 && self.oc.chat.history_up(&mut self.oc.edit) {
+            tx.instant();
+            return true;
+        }
+        let caret_end = self.oc.edit.range().1 == self.oc.edit.text.len();
+        if ev.key == Key::Down && caret_end && self.oc.chat.history_down(&mut self.oc.edit) {
+            tx.instant();
             return true;
         }
         false
