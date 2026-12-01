@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use opencode_kit::client::PathAttachment;
 use opencode_kit::model::Attachment;
-use opencode_kit::prompt::{AgentInput, FileInput, Mention, PathAttachment, SkillInput};
+use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
 use serde_json::Value;
 
@@ -71,7 +72,7 @@ pub enum Suggest {
 #[derive(Default)]
 pub struct Chat {
     pub files: Vec<Attachment>,
-    /// Files the model cannot take inline, referenced by their path on the server.
+    /// Files sent by path rather than inline (unsupported by the model, or uploaded remotely).
     pub paths: Vec<PathAttachment>,
     pub commands: Vec<Command>,
     pub choices: Vec<Choice>,
@@ -522,6 +523,20 @@ mod tests {
         assert_eq!(size_label(999), "999 B");
         assert_eq!(size_label(1024), "1.0 KB");
         assert_eq!(size_label(MAX_BYTES), "20.0 MB");
+    }
+
+    #[test]
+    fn landed_paths_dedupe_and_take() {
+        let mut c = Chat::default();
+        let p = PathAttachment { name: "a.png".into(), mime: "image/png".into(), path: "/tmp/a.png".into() };
+        assert!(c.add_path(p.clone()));
+        assert!(!c.add_path(p.clone()));
+        assert_eq!(c.paths.len(), 1);
+        assert_eq!(c.take_paths(), vec![p.clone()]);
+        assert!(c.paths.is_empty());
+        assert!(c.add_path(p.clone()));
+        c.remove_path("/tmp/a.png");
+        assert!(c.paths.is_empty());
     }
 
     #[test]
