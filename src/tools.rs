@@ -165,7 +165,7 @@ fn find_channel(c: &Connection, key: &str) -> Result<ChannelRow, String> {
 }
 
 fn find_agent(c: &Connection, handle: &str) -> Result<work::Member, String> {
-    let handle = handle.trim().trim_start_matches('@').to_lowercase();
+    let handle = handle.trim().trim_start_matches(['@', '/']).to_lowercase();
     c.query_row(&format!("SELECT {} FROM members WHERE handle = ?1 AND kind = 'agent'", work::MEMBER_COLUMNS), [&handle], work::member_row)
         .optional().map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no agent @{handle}"))
@@ -326,7 +326,7 @@ fn plan_dispatch(db: &Path, d: &Dispatch) -> Result<(Plan, Option<i64>), String>
         (None, None) => unreachable!("checked above"),
     };
     let body = match &agent {
-        Some(a) if ch.kind != "dm" && !work::mentions(&d.message).contains(&a.handle) => format!("@{} {}", a.handle, d.message),
+        Some(a) if ch.kind != "dm" && !work::mentions(&d.message).contains(&a.handle) => format!("/{} {}", a.handle, d.message),
         _ => d.message.clone(),
     };
     let handles = match &agent {
@@ -575,10 +575,17 @@ mod tests {
             from: "kiwi".into(), message: msg.into(), channel: channel.map(String::from), agent: agent.map(String::from), ..Dispatch::default()
         };
         // channel + agent: tags the agent in the channel and wakes it there
-        let (plan, _) = plan_dispatch(&db, &to(Some("#build"), Some("@pr"), "review 12")).unwrap();
+        let (plan, _) = plan_dispatch(&db, &to(Some("#build"), Some("/pr"), "review 12")).unwrap();
         assert_eq!(plan, Plan::Turns { channel: 2, handles: vec!["pr".into()] });
         let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
-        assert_eq!(body, "@pr review 12");
+        assert_eq!(body, "/pr review 12");
+        // An `@handle` still finds the agent, and a message that already tags it is not doubled.
+        let (_, _) = plan_dispatch(&db, &to(Some("#build"), Some("@pr"), "again")).unwrap();
+        let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "/pr again");
+        let (_, _) = plan_dispatch(&db, &to(Some("#build"), Some("pr"), "/pr already tagged")).unwrap();
+        let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "/pr already tagged");
         // agent only: its DM, created on demand
         let (plan, _) = plan_dispatch(&db, &to(None, Some("pr"), "status?")).unwrap();
         let Plan::Turns { channel, handles } = plan else { panic!() };
