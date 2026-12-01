@@ -94,13 +94,24 @@ struct LumoMark: View {
 /// Initials on a soft tile: lavender wash for agents, grey for people.
 struct Avatar: View {
     @Environment(\.accent) private var accent
+    @Environment(AppModel.self) private var model
     let name: String
     var size: CGFloat = 36
     var circle = false
 
     var body: some View {
+        if let mascot = model.mascot(name) {
+            Text(mascot).font(.system(size: size * 0.62))
+                .frame(width: size, height: size)
+                .background(Slack.bubble, in: .rect(cornerRadius: circle ? size / 2 : size * 0.3, style: .continuous))
+        } else {
+            letter
+        }
+    }
+
+    private var letter: some View {
         let agent = !Theme.isHuman(name) && !circle
-        Text(String(name.prefix(1)).uppercased())
+        return Text(String(name.prefix(1)).uppercased())
             .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
             .foregroundStyle(agent ? .white : .secondary)
             .frame(width: size, height: size)

@@ -24,7 +24,6 @@ private struct ChipRow<T: Hashable>: View {
 
 struct DMsView: View {
     @Environment(AppModel.self) private var model
-    @State private var path = NavigationPath()
     @State private var chip = Chip.all
     @State private var composing = false
 
@@ -43,11 +42,11 @@ struct DMsView: View {
             .sorted { (latest[$0.id]?.at ?? 0) > (latest[$1.id]?.at ?? 0) }
     }
 
+    @State private var opened: Channel?
+
     var body: some View {
-        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 0) {
-                    HeaderTitle(title: "DMs")
                     ChipRow(options: Chip.allCases, label: \.rawValue, selection: $chip)
                     let latest = Slackish.latest(model.feed)
                     let list = dms(latest)
@@ -58,8 +57,9 @@ struct DMsView: View {
             .scrollIndicators(.hidden)
             .overlay(alignment: .bottomTrailing) { FloatingPlus { composing = true } }
             .slackCanvas()
-            .toolbar(.hidden, for: .navigationBar)
-            .slackRoutes()
+            .navigationTitle("Direct messages")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $opened) { ChannelScreen(channel: $0) }
             .refreshable { await model.loadFeed() }
             .task {
                 while !Task.isCancelled {
@@ -67,8 +67,7 @@ struct DMsView: View {
                     try? await Task.sleep(for: .seconds(15))
                 }
             }
-            .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
-        }
+            .sheet(isPresented: $composing) { NewMessageSheet { opened = $0 } }
     }
 
     private func row(_ c: Channel, last: Slackish.Item?) -> some View {
@@ -204,6 +203,7 @@ struct MoreView: View {
     @State private var composing = false
 
     private let rows: [(Route, String, Color, String, String)] = [
+        (.dms, "bubble.left.and.bubble.right", .blue, "Direct messages", "Private chats with your agents"),
         (.agents, "person.2", .purple, "Agents", "Add and tune your teammates"),
         (.skills, "bookmark", .teal, "Skills", "What your agents know how to do"),
         (.connections, "server.rack", .gray, "Workspaces", "Laptops this phone connects to"),

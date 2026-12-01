@@ -556,11 +556,7 @@ struct SlackComposer: View {
         let m = model.member(h)
         let isMe = h == model.meHandle
         return HStack(spacing: 12) {
-            if m?.kind == "agent" || h == "lumo" {
-                Text(Mascot.of(h)).font(.system(size: 22)).frame(width: 30, height: 30)
-            } else {
-                PersonAvatar(handle: h, size: 30)
-            }
+            PersonAvatar(handle: h, size: 30)
             Text(m.map { $0.display.isEmpty ? $0.handle : $0.display } ?? h).font(.body.weight(.bold)).foregroundStyle(Slack.strong).lineLimit(1)
             Text(isMe ? "you" : "@\(h)").font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
             Spacer(minLength: 4)

@@ -33,7 +33,10 @@ final class AppModel {
     var activeID: UUID? { didSet { save() } }
     var repo: String { didSet { UserDefaults.standard.set(repo, forKey: "repo") } }
     var repos: [Repo] = []
-    var agents: [Member] = []
+    var agents: [Member] = [] { didSet { mascots = Mascot.assign(agents.map(\.handle)) } }
+    /// Each agent's own animal; agents past the cast keep their letter avatar.
+    var mascots: [String: String] = [:]
+    func mascot(_ handle: String) -> String? { handle == "lumo" ? "🦉" : mascots[handle] }
     var reachable = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
@@ -169,7 +172,7 @@ struct RootView: View {
         ZStack(alignment: .leading) {
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
-                Tab("DMs", systemImage: "bubble.left.and.bubble.right", value: "dms") { DMsView() }
+                Tab("Sessions", systemImage: "bolt.horizontal.circle", value: "sessions") { NavigationStack { AgentsView().slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
                 Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
                 Tab(value: "search", role: .search) { SearchView() }

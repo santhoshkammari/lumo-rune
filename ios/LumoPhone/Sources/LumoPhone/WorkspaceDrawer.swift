@@ -11,7 +11,6 @@ struct WorkspaceDrawer: View {
     /// The screens you open every day; only setup screens (agents, skills, workspaces) stay in More.
     private let shortcuts: [(Route, String, String)] = [
         (.chat, "sparkles", "Lumo chat"),
-        (.sessions, "bolt.horizontal.circle", "Sessions"),
         (.code, "chevron.left.forwardslash.chevron.right", "Code"),
         (.prs, "arrow.triangle.pull", "Pull requests"),
         (.activity, "bell", "Activity"),
