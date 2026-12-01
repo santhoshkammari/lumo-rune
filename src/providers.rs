@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::work::{self, Fuel, Usage};
@@ -57,13 +58,24 @@ pub fn name(id: &str) -> String {
     }
 }
 
+/// Reads one settings row from `c`, falling back to null JSON.
+fn read_setting(c: &Connection, key: &str) -> Value {
+    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .unwrap_or(Value::Null)
+}
+
 impl Prefs {
     pub fn load() -> Self {
-        let read = |key| serde_json::from_str::<Value>(&work::setting(key).unwrap_or_default()).unwrap_or(Value::Null);
-        let map = read(PREFS_KEY).as_object().map(|m| m.iter().map(|(id, p)| {
+        // One connection for both keys: `work::setting` opened the DB twice.
+        let Ok(c) = work::open_at(&work::board_db()) else { return Self::default() };
+        let prefs = read_setting(&c, PREFS_KEY);
+        let added_json = read_setting(&c, ADDED_KEY);
+        let map = prefs.as_object().map(|m| m.iter().map(|(id, p)| {
             (id.clone(), Pref { off: p["off"].as_bool().unwrap_or(false), sidebar: p["sidebar"].as_bool() })
         }).collect()).unwrap_or_default();
-        let added = read(ADDED_KEY).as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let added = added_json.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         Self { map, added }
     }
 

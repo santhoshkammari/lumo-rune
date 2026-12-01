@@ -45,7 +45,12 @@ pub fn chat() -> Response {
 /// Same as the desktop's chat: one OpenCode session in the workspace carries the whole chat.
 pub fn send_chat(req: &Request) -> Result<Response, Response> {
     let body = req.required("body")?.trim().to_string();
-    let notes = convo::add(&chat_dir(), CHAT, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
+    let dir = chat_dir();
+    // Mirror the desktop's talk dedup: one turn per (store, key, handle) at a time.
+    let Some(lock) = work::TalkLock::take(&dir, CHAT, "lumo") else {
+        return Err(Response::error(409, "a chat turn is already running"));
+    };
+    let notes = convo::add(&dir, CHAT, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
     let me = work::Member {
         handle: "lumo".into(),
         kind: "agent".into(),
@@ -55,8 +60,9 @@ pub fn send_chat(req: &Request) -> Result<Response, Response> {
         ..work::Member::default()
     };
     std::thread::spawn(move || {
-        if let Err(e) = convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo.") {
-            let _ = convo::add(&chat_dir(), CHAT, &me.handle, &format!("⚠️ my turn failed: {e}"));
+        let _lock = lock;
+        if let Err(e) = convo::ask(&dir, CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo.") {
+            let _ = convo::add(&dir, CHAT, &me.handle, &format!("⚠️ my turn failed: {e}"));
         }
     });
     Ok(Response::ok(notes_json(&notes)))

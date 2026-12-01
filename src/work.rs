@@ -2,8 +2,11 @@
 //! the board (channels, DMs, agents) in `board.db`, tasks via the `dash` CLI over `dash.csv`,
 //! and token fuel from OpenCode's own database. Agents answer through `opencode run`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
@@ -134,6 +137,25 @@ fn open() -> rusqlite::Result<Connection> {
     open_at(&board_db())
 }
 
+/// One reused connection for the 1-2 s sidebar polls. Opening SQLite and probing the schema on
+/// every tick used to dominate the refresh; writes still take their own connections.
+static BOARD_READ: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
+
+fn read_conn() -> rusqlite::Result<MutexGuard<'static, Option<(PathBuf, Connection)>>> {
+    let mut guard = BOARD_READ.lock().unwrap_or_else(|e| e.into_inner());
+    let path = board_db();
+    if guard.as_ref().is_none_or(|(p, _)| *p != path) {
+        *guard = Some((path.clone(), open_at(&path)?));
+    }
+    Ok(guard)
+}
+
+/// Cheap newest-id probe: the periodic sidebar refresh is skipped while this has not advanced.
+pub fn newest_message_id() -> i64 {
+    read_conn().ok().and_then(|g| g.as_ref().and_then(|(_, c)|
+        c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0)).ok())).unwrap_or(0)
+}
+
 /// The whole board as the sidebar needs it, plus the top-level messages of `channel`.
 pub fn load_board(channel: Option<i64>) -> Board {
     match read_board(channel) {
@@ -143,15 +165,19 @@ pub fn load_board(channel: Option<i64>) -> Board {
 }
 
 fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
-    let c = open()?;
+    let guard = read_conn()?;
+    let c = &guard.as_ref().expect("read_conn populated").1;
     let mut st = c.prepare(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE hidden = 0 ORDER BY kind DESC, handle"))?;
     let members = st.query_map([], member_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // All unread badges in one GROUP BY, instead of a correlated COUNT per channel.
     let mut st = c.prepare(
         "SELECT c.id, c.name, COALESCE(c.topic,''), c.kind = 'dm',
-           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.thread_id IS NULL AND m.author != ?1
-              AND m.id > COALESCE((SELECT last_read FROM reads WHERE handle = ?1 AND channel_id = c.id), 0))
-         FROM channels c WHERE c.archived_at IS NULL ORDER BY c.kind, c.name")?;
+           COUNT(CASE WHEN m.id > COALESCE(r.last_read, 0) THEN 1 END)
+         FROM channels c
+         LEFT JOIN reads r ON r.handle = ?1 AND r.channel_id = c.id
+         LEFT JOIN messages m ON m.channel_id = c.id AND m.thread_id IS NULL AND m.author != ?1
+         WHERE c.archived_at IS NULL GROUP BY c.id ORDER BY c.kind, c.name")?;
     let channels = st.query_map([HUMAN], |r| Ok(Channel { id: r.get(0)?, name: r.get(1)?, topic: r.get(2)?, dm: r.get(3)?, unread: r.get(4)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter().filter(|ch| {
@@ -168,8 +194,14 @@ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         messages.reverse();
         if let Some(last) = messages.last() {
-            c.execute("INSERT INTO reads (handle, channel_id, last_read) VALUES (?1, ?2, ?3)
-                       ON CONFLICT (handle, channel_id) DO UPDATE SET last_read = MAX(last_read, excluded.last_read)", params![HUMAN, ch, last.id])?;
+            let read: i64 = c.query_row(
+                "SELECT COALESCE((SELECT last_read FROM reads WHERE handle = ?1 AND channel_id = ?2), 0)",
+                params![HUMAN, ch], |r| r.get(0)).unwrap_or(0);
+            // The receipt only moves forward: skip the write lock when it did not change.
+            if last.id > read {
+                c.execute("INSERT INTO reads (handle, channel_id, last_read) VALUES (?1, ?2, ?3)
+                           ON CONFLICT (handle, channel_id) DO UPDATE SET last_read = MAX(last_read, excluded.last_read)", params![HUMAN, ch, last.id])?;
+            }
         }
     }
     Ok(Board { members, channels, messages, error: None })
@@ -343,8 +375,19 @@ pub const MAX_AGENT_HOPS: usize = 8;
 pub const BUSY: &str = "already answering in this channel";
 
 /// The newest message id in a channel (0 when empty).
-pub fn last_message_id(channel: i64) -> i64 {
-    open().ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
+pub fn last_message_id_at(db: &Path, channel: i64) -> i64 {
+    open_at(db).ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
+}
+
+/// Records when a turn began, so an agent tagging another wakes it exactly once. Shared by the
+/// desktop composer and the phone API.
+pub fn mark_turn_start(started: &mut HashMap<(String, i64), i64>, db: &Path, handle: &str, channel: i64) {
+    started.insert((handle.to_string(), channel), last_message_id_at(db, channel));
+}
+
+/// The agents a finished turn wakes. Shared by the desktop poll and the phone API.
+pub fn wake_after_turn(db: &Path, started: &HashMap<(String, i64), i64>, running: &[(String, i64)]) -> Vec<(String, i64)> {
+    pending_wakes(db, started, running)
 }
 
 /// Agents tagged by another agent's channel message who have not seen it yet: (handle, channel).
@@ -395,6 +438,21 @@ pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64
 /// board tools both run turns) so the same agent never answers the same channel twice at once.
 pub struct TurnLock(PathBuf);
 
+/// A lock is only reclaimable once it is old enough that a writer cannot be mid-creation.
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// Never delete a lock whose PID is momentarily empty, or one whose holder might still be alive.
+fn stale_lock(path: &Path) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
+    let Ok(age) = modified.elapsed() else { return false };
+    if age < LOCK_STALE_AFTER {
+        return false;
+    }
+    let pid = std::fs::read_to_string(path).unwrap_or_default();
+    let pid = pid.trim();
+    !pid.is_empty() && !Path::new("/proc").join(pid).exists()
+}
+
 impl TurnLock {
     fn path(handle: &str, channel: i64) -> PathBuf {
         std::env::temp_dir().join(format!("lumo-turn-{handle}-{channel}.lock"))
@@ -407,12 +465,15 @@ impl TurnLock {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     use std::io::Write;
+                    // Publish the PID before the file becomes visible to another process's probe.
                     let _ = write!(f, "{}", std::process::id());
+                    let _ = f.flush();
                     return Some(Self(path));
                 }
                 Err(_) if turn_busy(handle, channel) => return None,
-                // The holder died without cleaning up: clear the stale lock and retry.
-                Err(_) => { let _ = std::fs::remove_file(&path); }
+                // Only a dead holder's old lock is safe to clear.
+                Err(_) if stale_lock(&path) => { let _ = std::fs::remove_file(&path); }
+                Err(_) => return None,
             }
         }
         None
@@ -430,6 +491,62 @@ pub fn turn_busy(handle: &str, channel: i64) -> bool {
     let pid = std::fs::read_to_string(TurnLock::path(handle, channel)).unwrap_or_default();
     let pid = pid.trim();
     !pid.is_empty() && Path::new("/proc").join(pid).exists()
+}
+
+/// Per-(store, key, handle) in-flight guard, shared by the chat and talk HTTP handlers so two
+/// sends cannot run the same agent turn twice (and cost two model calls).
+static TALK_LOCKS: OnceLock<Mutex<HashSet<(PathBuf, String, String)>>> = OnceLock::new();
+
+pub struct TalkLock((PathBuf, String, String));
+
+impl TalkLock {
+    /// None while a turn for the same conversation and agent is already running.
+    pub fn take(store: &Path, key: &str, handle: &str) -> Option<Self> {
+        let id = (store.to_path_buf(), key.to_string(), handle.to_string());
+        let mut set = TALK_LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(id.clone()) {
+            return None;
+        }
+        Some(Self(id))
+    }
+}
+
+impl Drop for TalkLock {
+    fn drop(&mut self) {
+        let mut set = TALK_LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
+
+/// One agent turn followed by the agents it tagged, chained exactly like the desktop composer.
+/// The phone handler starts each chain on a background thread; the desktop tracks the same
+/// started/running state in `Ws` through `mark_turn_start` and `wake_after_turn`.
+pub fn run_turn_chain(
+    handle: String,
+    channel: i64,
+    deps: TurnDeps,
+    mut started: HashMap<(String, i64), i64>,
+    mut running: Vec<(String, i64)>,
+) {
+    if running.contains(&(handle.clone(), channel)) {
+        return;
+    }
+    running.push((handle.clone(), channel));
+    started.entry((handle.clone(), channel)).or_insert_with(|| last_message_id_at(&deps.board_db, channel));
+    let result = run_agent(&handle, channel, &deps);
+    running.retain(|x| *x != (handle.clone(), channel));
+    match result {
+        Ok(_) => {
+            for (next, ch) in wake_after_turn(&deps.board_db, &started, &running) {
+                let (deps, started, running) = (deps.clone(), started.clone(), running.clone());
+                std::thread::spawn(move || run_turn_chain(next, ch, deps, started, running));
+            }
+        }
+        Err(e) if e != BUSY => {
+            let _ = post_at(&deps.board_db, channel, &handle, &format!("⚠️ my turn failed: {e}"));
+        }
+        Err(_) => {}
+    }
 }
 
 /// One agent turn: the channel's messages since the agent last spoke go to its OpenCode session
@@ -579,12 +696,68 @@ pub(crate) fn dash(args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
-pub fn tasks(archive: bool) -> Result<Vec<Task>, String> {
-    let mut args = vec!["list", "--json", "-n", "400"];
-    if archive {
-        args.extend(["--view", "archive"]);
+/// The CSV the `dash` CLI reads and writes.
+fn dash_db() -> PathBuf {
+    std::env::var_os("DASH_DB").or_else(|| std::env::var_os("SLATE_DB"))
+        .map(PathBuf::from).unwrap_or_else(|| Path::new(WORKSPACE).join("dash.csv"))
+}
+
+/// Minimal RFC4180 reader: task bodies contain quoted commas and newlines.
+fn csv_rows(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => { chars.next(); field.push('"'); }
+                '"' => quoted = false,
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => quoted = true,
+            ',' => row.push(std::mem::take(&mut field)),
+            '\n' => { row.push(std::mem::take(&mut field)); rows.push(std::mem::take(&mut row)); }
+            '\r' => {}
+            _ => field.push(c),
+        }
     }
-    Ok(parse_tasks(&dash(&args)?))
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Read-only task views parse dash.csv directly: no CLI spawn, and both views read the same
+/// file in one pass. Writes still go through `dash`.
+pub fn tasks(archive: bool) -> Result<Vec<Task>, String> {
+    let fallback = |archive: bool| {
+        let mut args = vec!["list", "--json", "-n", "400"];
+        if archive {
+            args.extend(["--view", "archive"]);
+        }
+        dash(&args).map(|out| parse_tasks(&out))
+    };
+    let Ok(text) = std::fs::read_to_string(dash_db()) else { return fallback(archive) };
+    let mut rows = csv_rows(&text).into_iter();
+    let header = rows.next().unwrap_or_default();
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let (Some(id), Some(group), Some(title), Some(body), Some(kind), Some(tags), Some(state), Some(updated)) =
+        (col("id"), col("group"), col("title"), col("body"), col("type"), col("tags"), col("state"), col("updated"))
+    else { return fallback(archive) };
+    let want = if archive { "closed" } else { "open" };
+    let get = |r: &[String], i: usize| r.get(i).cloned().unwrap_or_default();
+    let mut out: Vec<Task> = rows.filter(|r| get(r, state) == want).map(|r| Task {
+        id: get(&r, id).parse().unwrap_or(0),
+        group: get(&r, group), title: get(&r, title), body: get(&r, body),
+        kind: get(&r, kind), tags: get(&r, tags), updated: get(&r, updated),
+    }).collect();
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out.truncate(400);
+    Ok(out)
 }
 
 pub fn parse_tasks(json: &str) -> Vec<Task> {
@@ -1014,6 +1187,25 @@ mod more_tests {
         assert_eq!(u[1].id, "x");
         assert_eq!(u[0].windows, vec![("5h".to_string(), 50.0, 1.0)]);
         assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
+    }
+
+    #[test]
+    fn reads_dash_csv_without_spawning_the_cli() {
+        let csv = "id,group,title,body,type,tags,state,milestone,created,updated,closed,comments\n\
+                   2,office,\"a, b\",\"line one\nline two\",today,\"x,y\",open,,,,,\n\
+                   1,personal,done,body,quick,z,closed,,,,,\n";
+        let rows = csv_rows(csv);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][3], "line one\nline two");
+        let parsed = |state: &str| -> Vec<Task> {
+            rows.iter().skip(1).filter(|r| r[6] == state).map(|r| Task {
+                id: r[0].parse().unwrap_or(0), group: r[1].clone(), title: r[2].clone(),
+                body: r[3].clone(), kind: r[4].clone(), tags: r[5].clone(), updated: r[9].clone(),
+            }).collect()
+        };
+        assert_eq!(parsed("open")[0].title, "a, b");
+        assert_eq!(parsed("open")[0].tags, "x,y");
+        assert_eq!(parsed("closed")[0].id, 1);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The right-click menu: one menu for the whole app, opened at the pointer over a folder,
 //! channel, agent, task, message or pull request, with that thing's actions.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use rune::{El, PointerPress, Tx};
@@ -220,12 +221,37 @@ static HASH_ICON: rune::Icon = rune::Icon {
     body: r#"<path d="M6 2.5L4.5 13.5M11.5 2.5L10 13.5M2.5 6H13.5M2 10.5H13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
 
-/// Mounts the open right-click menu, if any, into the overlay layer.
+thread_local! {
+    /// The open menu does not change between frames unless its target or the data behind
+    /// its choices changes; rebuilding dozens of labels every paint was pure waste.
+    static BUILT: RefCell<Option<(String, Vec<El>)>> = const { RefCell::new(None) };
+}
+
+/// Mounts the open right-click menu into the overlay layer.
 pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let Some(c) = &s.ctx else { return };
+    let Some(c) = &s.ctx else {
+        BUILT.with(|b| *b.borrow_mut() = None);
+        return;
+    };
+    let rev = format!("{:?}|{:?}|{}|{}|{}|{}", c.target, c.sub, s.oc.catalog.models.len(),
+        s.oc.catalog.agents.len(), s.ws.tasks.len(), s.ws.board.members.len());
+    let cached = BUILT.with(|b| {
+        let b = b.borrow();
+        match b.as_ref() {
+            Some((key, els)) if *key == rev => Some(els.clone()),
+            _ => None,
+        }
+    });
+    if let Some(els) = cached {
+        layer.extend(els);
+        return;
+    }
     let mut menu = Menu::new("ctx-menu").label("Actions").min_width(200.0).at(c.at.x, c.at.y).open(true).on_close(|s: &mut State| s.ctx = None);
     for item in items(s, &c.target) {
         menu = menu.item(item);
     }
-    let _ = menu.build(k, layer);
+    let mut els = Vec::new();
+    let _ = menu.build(k, &mut els);
+    BUILT.with(|b| *b.borrow_mut() = Some((rev, els.clone())));
+    layer.extend(els);
 }

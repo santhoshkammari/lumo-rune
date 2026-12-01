@@ -64,8 +64,18 @@ fn store_path(repo: &Path) -> Result<PathBuf, String> {
     Ok(git::git_dir(repo)?.join("lumo").join("prs.tsv"))
 }
 
+/// Read the store, refusing to guess an empty list when its location cannot be resolved.
+pub fn try_load(repo: &Path) -> Result<Vec<LocalPr>, String> {
+    let path = store_path(repo)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(decode(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn load(repo: &Path) -> Vec<LocalPr> {
-    store_path(repo).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| decode(&t)).unwrap_or_default()
+    try_load(repo).unwrap_or_default()
 }
 
 fn save(repo: &Path, prs: &[LocalPr]) -> Result<(), String> {
@@ -78,7 +88,7 @@ pub fn create(repo: &Path, source: &str, target: &str, title: &str) -> Result<Lo
     if source == target {
         return Err("source and target must differ".into());
     }
-    let mut prs = load(repo);
+    let mut prs = try_load(repo)?;
     let pr = LocalPr {
         id: prs.iter().map(|p| p.id).max().unwrap_or(0) + 1,
         status: Status::Open,
@@ -91,21 +101,29 @@ pub fn create(repo: &Path, source: &str, target: &str, title: &str) -> Result<Lo
     Ok(pr)
 }
 
-pub fn set_status(repo: &Path, id: u32, status: Status) -> Result<(), String> {
-    let mut prs = load(repo);
+fn set_status_in(prs: &mut [LocalPr], id: u32, status: Status) -> Result<(), String> {
     prs.iter_mut().find(|p| p.id == id).ok_or("no such PR")?.status = status;
+    Ok(())
+}
+
+pub fn set_status(repo: &Path, id: u32, status: Status) -> Result<(), String> {
+    let mut prs = try_load(repo)?;
+    set_status_in(&mut prs, id, status)?;
     save(repo, &prs)
 }
 
 /// Merges an open PR in the worktree that has its target branch checked out.
 pub fn merge(repo: &Path, id: u32) -> Result<(), String> {
-    let pr = load(repo).into_iter().find(|p| p.id == id && p.status == Status::Open).ok_or("no open PR with that id")?;
-    let tree = git::worktrees(repo)?
-        .into_iter()
-        .find(|w| w.branch.as_deref() == Some(pr.target.as_str()))
-        .ok_or_else(|| format!("{} is not checked out in any worktree", pr.target))?;
-    git::merge_branch(&tree.path, &pr.source, &format!("Merge PR #{}: {}", pr.id, pr.title))?;
-    set_status(repo, id, Status::Merged)
+    let mut prs = try_load(repo)?;
+    let pr = prs
+        .iter()
+        .find(|p| p.id == id && p.status == Status::Open)
+        .ok_or("no open PR with that id")?
+        .clone();
+    let tree = git::worktree_for_branch(repo, &pr.target)?;
+    git::merge_branch(&tree, &pr.source, &format!("Merge PR #{}: {}", pr.id, pr.title))?;
+    set_status_in(&mut prs, id, Status::Merged)?;
+    save(repo, &prs)
 }
 
 #[cfg(test)]

@@ -32,8 +32,9 @@ fn working(s: &SessionInfo) -> bool {
     s.busy.is_some_and(|b| s.idle.is_none_or(|i| b > i))
 }
 
-fn status(server: &Server, s: &SessionInfo) -> &'static str {
-    if working(s) && !server.pending(&s.id).is_empty() {
+fn status(s: &SessionInfo) -> &'static str {
+    // NeedsInput wins even when the session is not busy: a permission/form prompt blocks it.
+    if crate::agents::pending_has(&s.id) {
         "needs input"
     } else if working(s) {
         "working"
@@ -50,12 +51,17 @@ pub fn sessions() -> Response {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let list: Vec<Value> = parse_sessions(&v)
-        .iter()
+    let list: Vec<SessionInfo> = parse_sessions(&v).into_iter()
         .filter(|s| s.parent.is_none() && s.archived.is_none())
-        .map(|s| json!({ "id": s.id, "title": s.title, "directory": s.directory, "updated": s.updated, "status": status(&server, s), "model": s.model.id, "agent": s.agent }))
         .collect();
-    Response::ok(json!(list))
+    // Shared cached pending map: a bounded probe set, not two GETs for every session. The
+    // newest session stands in for the active one, so its prompts show NeedsInput too.
+    let active = list.first().map(|s| s.id.as_str());
+    crate::agents::refresh_pending(&server, &list, active);
+    let out: Vec<Value> = list.iter()
+        .map(|s| json!({ "id": s.id, "title": s.title, "directory": s.directory, "updated": s.updated, "status": status(s), "model": s.model.id, "agent": s.agent }))
+        .collect();
+    Response::ok(json!(out))
 }
 
 pub fn create(req: &Request) -> Result<Response, Response> {
@@ -100,13 +106,11 @@ pub fn messages(session: &str) -> Response {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let list: Vec<Value> = parse_messages(&v).iter().filter_map(flatten).collect();
-    let busy = server
-        .read("/api/session?limit=120")
-        .ok()
-        .map(|v| parse_sessions(&v).iter().any(|s| s.id == session && working(s)))
-        .unwrap_or(false);
-    Response::ok(json!({ "messages": list, "working": busy }))
+    let parsed = parse_messages(&v);
+    // Derive working from the transcript we already loaded; no second 120-session GET.
+    let working = parsed.iter().any(|m| matches!(m, Message::Assistant(a) if a.completed.is_none()));
+    let list: Vec<Value> = parsed.iter().filter_map(flatten).collect();
+    Response::ok(json!({ "messages": list, "working": working }))
 }
 
 pub fn prompt(session: &str, req: &Request) -> Result<Response, Response> {

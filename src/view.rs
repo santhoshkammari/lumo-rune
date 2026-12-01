@@ -1,6 +1,8 @@
 //! The window, built from rune-kit's shell: a folder sidebar, a tab strip over the center, and a
 //! pull request panel on the right.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, col, el, icon, oklch, row, text};
@@ -53,6 +55,136 @@ static REFRESH: Icon = Icon {
 };
 
 
+/// Derived display data. Recomputed in `poll`, read by the render functions, so
+/// no string formatting, file read or subprocess happens inside a paint.
+#[derive(Default)]
+pub struct ViewCache {
+    pub home: String,
+    pub tree_items: Vec<Item>,
+    pub branch_items: Vec<Item>,
+    pub tab_ids: Vec<String>,
+    pub tab_titles: Vec<String>,
+    pub tab_icons: Vec<&'static Icon>,
+    pub diff_counts: Vec<(usize, usize)>,
+    pub pr_counts: (usize, usize, usize),
+    pub pr_search: Vec<String>,
+    pub gh_search: Vec<String>,
+    pub issue_search: Vec<String>,
+    pub launcher_search: Vec<String>,
+    pub task_search: Vec<String>,
+    pub skill_search: Vec<String>,
+    pub channel_agents: String,
+    pub msg_rel: Vec<String>,
+    pub stat: String,
+    pub stat_key: Option<(String, String)>,
+    pub kit_key: String,
+    pub swatches: Vec<[Color; 3]>,
+    pub fuel_buckets: Vec<i64>,
+    pub fuel_per: usize,
+}
+
+/// Recomputes everything the view draws from state. Called once per poll, never per paint.
+pub fn recompute(s: &mut State) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let tree = s.tree_items();
+    let branches = s.branch_items();
+    let tab_ids: Vec<String> = s.tabs.iter().map(|t| t.id()).collect();
+    let mut titles = Vec::with_capacity(s.tabs.len());
+    let mut icons = Vec::with_capacity(s.tabs.len());
+    for t in &s.tabs {
+        let (title, icon) = tab_title(s, *t);
+        titles.push(title);
+        icons.push(icon);
+    }
+    let diff_counts = s.diff.files().iter().map(line_counts).collect();
+    let pr_counts = (
+        s.prs.iter().filter(|p| p.status == prs::Status::Open).count(),
+        s.prs.iter().filter(|p| p.status == prs::Status::Merged).count(),
+        s.prs.iter().filter(|p| p.status == prs::Status::Closed).count(),
+    );
+    let pr_search: Vec<String> = s.prs.iter()
+        .map(|p| format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase()).collect();
+    let gh_search: Vec<String> = s.remote.prs.iter()
+        .map(|p| format!("#{} {} {} {} {}", p.number, p.title, p.author, p.head, p.base).to_lowercase()).collect();
+    let issue_search: Vec<String> = s.remote.issues.iter()
+        .map(|p| format!("#{} {} {} {} {}", p.number, p.title, p.author, p.head, p.base).to_lowercase()).collect();
+    let launcher_search: Vec<String> = s.prs.iter()
+        .map(|p| format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase()).collect();
+    let task_search: Vec<String> = s.ws.tasks.iter()
+        .map(|t| format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase()).collect();
+    let skill_search: Vec<String> = s.ws.skills.iter()
+        .map(|x| format!("{} {}", x.name, x.description).to_lowercase()).collect();
+    let channel_agents = s.ws.board.members.iter().filter(|m| m.kind == "agent")
+        .map(|m| format!("@{}", m.handle)).collect::<Vec<_>>().join(" ");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let msg_rel = s.ws.board.messages.iter().map(|m| relative(m.at, now)).collect();
+    let fuel_per = (s.ws.card.hours.len() / 48).max(1);
+    let fuel_buckets: Vec<i64> = s.ws.card.hours.chunks(fuel_per).map(|c| c.iter().sum()).collect();
+    {
+        let c = &mut s.cache;
+        c.home = home;
+        c.tree_items = tree;
+        c.branch_items = branches;
+        c.tab_ids = tab_ids;
+        c.tab_titles = titles;
+        c.tab_icons = icons;
+        c.diff_counts = diff_counts;
+        c.pr_counts = pr_counts;
+        c.pr_search = pr_search;
+        c.gh_search = gh_search;
+        c.issue_search = issue_search;
+        c.launcher_search = launcher_search;
+        c.task_search = task_search;
+        c.skill_search = skill_search;
+        c.channel_agents = channel_agents;
+        c.msg_rel = msg_rel;
+        c.fuel_buckets = fuel_buckets;
+        c.fuel_per = fuel_per;
+    }
+    let stat_key = s.base.as_ref().zip(s.head.as_ref()).map(|(b, h)| (b.clone(), h.clone()));
+    if let Some((b, h)) = stat_key {
+        let key = format!("{}|{}", b, h);
+        if s.cache.stat_key.as_ref() != Some(&(b.clone(), h.clone())) {
+            s.cache.stat_key = Some((b.clone(), h.clone()));
+            s.stat_cache.clear();
+            s.cached_stat(&b, &h);
+        }
+        s.cache.stat = s.stat_cache.get(&key).cloned().unwrap_or_default();
+    } else {
+        s.cache.stat.clear();
+        s.cache.stat_key = None;
+    }
+    let kit_key = format!("{}|{}|{}|{}", s.theme.id, s.theme.custom[0].text,
+        s.theme.custom[1].text, s.theme.custom[2].text);
+    if s.cache.kit_key != kit_key {
+        s.cache.kit_key = kit_key;
+        s.kit = s.theme.kit();
+        clear_peek_cache();
+        s.cache.swatches = crate::theme::PRESETS.iter().map(crate::theme::swatches).collect();
+    }
+}
+
+/// Relative timestamp, computed once per frame instead of once per message per frame.
+fn relative(at: f64, now: i64) -> String {
+    let secs = (now as f64 - at).max(0.0) as u64;
+    if secs < 60 { "just now".into() }
+    else if secs < 3600 { format!("{}m ago", secs / 60) }
+    else if secs < 86400 { format!("{}h ago", secs / 3600) }
+    else { format!("{}d ago", secs / 86400) }
+}
+
+thread_local! {
+    /// A peeked file is immutable while open; build its Markdown element once instead of
+    /// re-formatting and re-parsing the whole file every frame.
+    static PEEK_EL: RefCell<HashMap<PathBuf, El>> = RefCell::new(HashMap::new());
+}
+
+/// Called when the theme changes, since cached elements bake in the old kit.
+pub fn clear_peek_cache() {
+    PEEK_EL.with(|c| c.borrow_mut().clear());
+}
+
 fn green() -> Color {
     rune::oklch(0.80, 0.15, 150.0)
 }
@@ -75,7 +207,10 @@ fn status_ink(st: prs::Status, k: &Kit) -> Color {
 }
 
 fn short(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((cut, _)) => { let mut out = s[..cut].to_string(); out.push('…'); out }
+    }
 }
 
 fn file_name(f: &FileDiff) -> String {
@@ -83,9 +218,17 @@ fn file_name(f: &FileDiff) -> String {
 }
 
 fn line_counts(f: &FileDiff) -> (usize, usize) {
-    let patch = f.patch();
-    let plus = patch.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count();
-    let minus = patch.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count();
+    let mut plus = 0;
+    let mut minus = 0;
+    for h in &f.hunks {
+        for line in &h.lines {
+            match line.kind {
+                rune_kit::diff::LineKind::Added => plus += 1,
+                rune_kit::diff::LineKind::Removed => minus += 1,
+                rune_kit::diff::LineKind::Context => {}
+            }
+        }
+    }
     (plus, minus)
 }
 
@@ -127,7 +270,10 @@ fn empty(title: &str, body: &str, k: &Kit) -> El {
 fn folder_rows(s: &State, p: &PathBuf, k: &Kit) -> Vec<El> {
     let on = *p == s.repo;
     let menu_open = s.menu.as_ref() == Some(p);
-    let parent = p.parent().map(|d| d.display().to_string().replace(&std::env::var("HOME").unwrap_or_default(), "~")).unwrap_or_default();
+    let parent = p.parent().map(|d| {
+        let text = d.display().to_string();
+        if s.cache.home.is_empty() { text } else { text.replace(&s.cache.home, "~") }
+    }).unwrap_or_default();
     let dots_path = p.clone();
     let dots = IconButton::new(&DOTS)
         .variant(IconButtonVariant::GhostMuted)
@@ -253,18 +399,30 @@ fn remote_row(s: &State, r: &remote::Remote, pane: Pane, k: &Kit) -> El {
 
 fn pr_panel(s: &State, k: &Kit) -> El {
     let needle = s.pr_search.text.to_lowercase();
-    let hit = |t: String| needle.is_empty() || t.to_lowercase().contains(&needle);
+    let hit = |t: &str| needle.is_empty() || t.contains(&needle);
     let pulls = s.side == Side::Pulls;
     let remote_items: &[remote::Remote] = if pulls { &s.remote.prs } else { &s.remote.issues };
+    let mut remote_counts = (0usize, 0usize, 0usize);
+    for r in remote_items {
+        match remote_status(&r.state) {
+            prs::Status::Open => remote_counts.0 += 1,
+            prs::Status::Merged => remote_counts.1 += 1,
+            prs::Status::Closed => remote_counts.2 += 1,
+        }
+    }
     let count = |st: prs::Status| {
-        remote_items.iter().filter(|r| remote_status(&r.state) == st).count() + if pulls { s.prs.iter().filter(|p| p.status == st).count() } else { 0 }
+        let remote = match st { prs::Status::Open => remote_counts.0, prs::Status::Merged => remote_counts.1, prs::Status::Closed => remote_counts.2 };
+        let local = if pulls {
+            match st { prs::Status::Open => s.cache.pr_counts.0, prs::Status::Merged => s.cache.pr_counts.1, prs::Status::Closed => s.cache.pr_counts.2 }
+        } else { 0 };
+        remote + local
     };
     let total = remote_items.len() + if pulls { s.prs.len() } else { 0 };
     let chip = |label: String, key: &'static str, on: bool, pick: Option<prs::Status>| {
         Button::new(label)
             .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
             .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State| s.pr_filter = pick)
+            .on_press(move |s: &mut State| { s.pr_filter = pick; s.persist(); })
             .build(k)
             .key(key)
     };
@@ -277,8 +435,10 @@ fn pr_panel(s: &State, k: &Kit) -> El {
     let mut list = col().w_full().gap(2.0);
     let mut any = false;
     if pulls {
-        let local: Vec<&prs::LocalPr> = s.prs.iter().rev().filter(|p| keep(p.status))
-            .filter(|p| hit(format!("#{} {} {} {}", p.id, p.title, p.source, p.target))).collect();
+        let local: Vec<&prs::LocalPr> = s.prs.iter().enumerate().rev()
+            .filter(|(_, p)| keep(p.status))
+            .filter(|(i, _)| hit(&s.cache.pr_search[*i]))
+            .map(|(_, p)| p).collect();
         if !local.is_empty() && !s.remote.prs.is_empty() {
             list = list.child(row().h(24.0).px(8.0).center_y().child(caption("Local", k)));
         }
@@ -287,8 +447,10 @@ fn pr_panel(s: &State, k: &Kit) -> El {
             list = list.child(pr_row(s, p, k));
         }
     }
-    let remote_hits: Vec<&remote::Remote> = remote_items.iter().filter(|r| keep(remote_status(&r.state)))
-        .filter(|r| hit(format!("#{} {} {} {} {}", r.number, r.title, r.author, r.head, r.base))).collect();
+    let remote_hits: Vec<&remote::Remote> = remote_items.iter().enumerate()
+        .filter(|(_, r)| keep(remote_status(&r.state)))
+        .filter(|(i, _)| hit(if pulls { &s.cache.gh_search[*i] } else { &s.cache.issue_search[*i] }))
+        .map(|(_, r)| r).collect();
     if !remote_hits.is_empty() {
         list = list.child(row().h(24.0).px(8.0).center_y().child(caption(&format!("GitHub · {}", s.remote.github.clone().unwrap_or_default()), k)));
     }
@@ -349,9 +511,9 @@ fn tab_title(s: &State, p: Pane) -> (String, &'static Icon) {
 }
 
 fn tab_strip(s: &State, k: &Kit) -> El {
-    let ids: Vec<String> = s.tabs.iter().map(|t| t.id()).collect();
-    let titles: Vec<(String, &'static Icon)> = s.tabs.iter().map(|t| tab_title(s, *t)).collect();
-    let items = ids.iter().zip(&titles).map(|(id, (title, ic))| TabItem::new(id.as_str(), title.as_str()).icon(ic).closable(true));
+    let items = s.cache.tab_ids.iter()
+        .zip(s.cache.tab_titles.iter().zip(s.cache.tab_icons.iter()))
+        .map(|(id, (title, ic))| TabItem::new(id.as_str(), title.as_str()).icon(*ic).closable(true));
     let cur = s.cur.map(|c| c.id());
     let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
         .label("New tab").help("New tab").shortcut("Ctrl+T")
@@ -373,7 +535,7 @@ fn tab_strip(s: &State, k: &Kit) -> El {
         .build(k)
 }
 
-fn dropdown(s: &State, k: &Kit, id: Dd, glyph: &'static Icon, current: String, items: Vec<Item>, pick: fn(&mut State, String)) -> El {
+fn dropdown(s: &State, k: &Kit, id: Dd, glyph: &'static Icon, current: String, items: &[Item], pick: fn(&mut State, String)) -> El {
     let open = s.dd == Some(id);
     let trigger = row().key(format!("dd-{}", id.key())).w_full().h(32.0).px(10.0).gap(8.0).center_y().radius(k.radius.md)
         .fill(k.c.layer_01).border(1.0, if open { k.c.border_focus } else { k.c.border_weak })
@@ -462,7 +624,7 @@ fn diff_pane(s: &State, k: &Kit) -> El {
 fn code_view(s: &State, k: &Kit) -> El {
     let current = s.worktrees.iter().find(|w| w.path == s.active)
         .map(|w| w.branch.clone().unwrap_or_else(|| "(detached)".into())).unwrap_or_else(|| "Choose a worktree".into());
-    let picker = dropdown(s, k, Dd::Tree, &BRANCH, current, s.tree_items(), |s, v| {
+    let picker = dropdown(s, k, Dd::Tree, &BRANCH, current, &s.cache.tree_items, |s, v| {
         s.active = PathBuf::from(v);
         s.selected = None;
         s.refresh();
@@ -547,7 +709,7 @@ fn pr_new_view(s: &State, k: &Kit) -> El {
     let ready = s.base.is_some() && s.head.is_some() && s.base != s.head;
     let summary = match (&s.base, &s.head) {
         (Some(b), Some(h)) if b != h => {
-            let stat = git::diff_stat(&s.repo, b, h);
+            let stat = &s.cache.stat;
             let last = stat.lines().last().unwrap_or("").trim().to_string();
             if last.is_empty() { format!("{h} has no changes over {b}.") } else { last }
         }
@@ -557,10 +719,10 @@ fn pr_new_view(s: &State, k: &Kit) -> El {
     let head_label = s.head.clone().unwrap_or_else(|| "Choose a branch".into());
     let pickers = row().w_full().gap(10.0).items_start()
         .child(col().grow(1.0).w(0.0).min_w(0.0).gap(6.0).child(caption("Base, merge into", k))
-            .child(dropdown(s, k, Dd::Base, &BRANCH, base_label, s.branch_items(), |s, b| s.base = Some(b))))
+            .child(dropdown(s, k, Dd::Base, &BRANCH, base_label, &s.cache.branch_items, |s, b| s.base = Some(b))))
         .child(col().pt(26.0).child(icon(&glyphs::ARROW_RIGHT, 16.0).color(k.c.icon_faint).rotate(180.0)))
         .child(col().grow(1.0).w(0.0).min_w(0.0).gap(6.0).child(caption("Compare, changes from", k))
-            .child(dropdown(s, k, Dd::Head, &BRANCH, head_label, s.branch_items(), |s, b| s.head = Some(b))));
+            .child(dropdown(s, k, Dd::Head, &BRANCH, head_label, &s.cache.branch_items, |s, b| s.head = Some(b))));
     let card = col().w_full().max_w(720.0).padding(24.0).gap(18.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak)
         .child(col().gap(4.0)
             .child(text("Open a pull request").font(k.ty.body_medium).color(k.c.text_base))
@@ -702,9 +864,9 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     };
     let needle = s.launch_search.text.to_lowercase();
     let mut list = col().w_full().gap(2.0);
-    let hits: Vec<&prs::LocalPr> = s.prs.iter().rev()
-        .filter(|p| needle.is_empty() || format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase().contains(&needle))
-        .collect();
+    let hits: Vec<&prs::LocalPr> = s.prs.iter().enumerate().rev()
+        .filter(|(i, _)| needle.is_empty() || s.cache.launcher_search[*i].contains(&needle))
+        .map(|(_, p)| p).collect();
     if hits.is_empty() {
         list = list.child(empty("No pull requests", "Create one from any branch.", k));
     }
@@ -757,8 +919,17 @@ fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
         Ok(_) if crate::rich::is_image(&p.path) => crate::rich::markdown(&format!("![]({})", p.path.display()), k),
         Ok(t) if p.path.extension().is_some_and(|e| e == "md") => crate::rich::markdown(t, k),
         Ok(t) => {
-            let lang = p.path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            Markdown::new(format!("````{lang}\n{t}\n````")).selectable(true).build(k)
+            let cached = PEEK_EL.with(|c| c.borrow().get(&p.path).cloned());
+            cached.unwrap_or_else(|| {
+                let lang = p.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let el = Markdown::new(format!("````{lang}\n{t}\n````")).selectable(true).build(k);
+                PEEK_EL.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() >= 8 { c.clear(); }
+                    c.insert(p.path.clone(), el.clone());
+                });
+                el
+            })
         }
     };
     col().w_full().h_full().min_h(0.0).child(head)
@@ -952,8 +1123,8 @@ fn right_side(s: &State, k: &Kit) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    s.persist();
-    let k = s.theme.kit();
+    let profile = crate::prof_start();
+    let k = &s.kit;
     let title = if s.has_repo() { projects::name(&s.repo) } else { "Lumo".into() };
     let branch = s.worktrees.iter().find(|w| w.path == s.active).and_then(|w| w.branch.clone()).unwrap_or_default();
     let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
@@ -976,10 +1147,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_press(|s: &mut State| s.run_job("Push")).build(&k).key("push"))
         .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
             .control_size(ControlSize::Small).icon(&PULL)
-            .on_press(|s: &mut State| s.right.toggle()).build(&k).key("pulls-toggle"))
+            .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(&k).key("pulls-toggle"))
         .child(IconButton::new(&shell::INSPECTOR).variant(IconButtonVariant::GhostMuted).expanded(s.right.is_open())
             .label(if s.right.is_open() { "Hide pull requests" } else { "Show pull requests" }).shortcut("Ctrl+Shift+B")
-            .on_press(|s: &mut State| s.right.toggle()).build(&k).key("inspector-toggle"));
+            .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(&k).key("inspector-toggle"));
     let toolbar = Toolbar::new().leading(lead).trailing(trail);
     let mut overlays = Vec::new();
     crate::ctx::mount(s, &k, &mut overlays);
@@ -996,5 +1167,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
-    rune_kit::root(base, overlays)
+    let root = rune_kit::root(base, overlays);
+    crate::prof_end("view", profile);
+    root
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rune::{Color, El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{Color, El, Icon, Latest, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput, glyphs, scrim};
 
 use crate::space::{Space, Tab};
@@ -32,18 +32,20 @@ pub struct Hit {
     pub go: Go,
 }
 
-#[derive(Clone, Debug)]
 pub struct Palette {
     pub query: TextEdit,
     pub hits: Vec<Hit>,
     pub sel: usize,
+    msg_load: Latest<Vec<work::Found>>,
+    msg_hits: Vec<work::Found>,
+    last_q: String,
 }
 
 impl Palette {
     pub fn new() -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
-        Self { query, hits: vec![], sel: 0 }
+        Self { query, hits: vec![], sel: 0, msg_load: Latest::default(), msg_hits: vec![], last_q: String::new() }
     }
 }
 
@@ -103,15 +105,21 @@ fn candidates(s: &State) -> Vec<Hit> {
 
 /// Recomputes the hits for the current query, message text included.
 pub fn search(s: &mut State) {
-    let Some(p) = &s.palette else { return };
-    let q = p.query.text.trim().to_lowercase();
+    let Some(q) = s.palette.as_ref().map(|p| p.query.text.trim().to_lowercase()) else { return };
+    if q.chars().count() >= 2 && s.palette.as_ref().is_some_and(|p| p.last_q != q) {
+        if let Some(p) = s.palette.as_mut() {
+            p.last_q = q.clone();
+            if let Some(w) = s.waker.clone() { p.msg_load.set_waker(w); }
+            p.msg_load.request(q.clone(), move |q| work::search_messages(&q, MESSAGE_HITS));
+        }
+    }
     let mut scored: Vec<(u8, usize, Hit)> = candidates(s).into_iter().enumerate()
         .filter_map(|(i, h)| score(&q, &h.title, &h.sub).map(|sc| (sc, i, h)))
         .collect();
     scored.sort_by_key(|(sc, i, _)| (*sc, *i));
     let mut hits: Vec<Hit> = scored.into_iter().map(|(_, _, h)| h).take(MAX_HITS).collect();
-    if q.chars().count() >= 2 {
-        for m in work::search_messages(&q, MESSAGE_HITS) {
+    if let Some(p) = &s.palette {
+        for m in &p.msg_hits {
             let line = m.body.lines().find(|l| l.to_lowercase().contains(&q)).unwrap_or(&m.body).trim().to_string();
             hits.push(Hit { group: "Messages", title: line.chars().take(90).collect(), sub: format!("#{} · {}", m.channel, m.author), go: Go::Channel(m.channel_id) });
         }
@@ -127,6 +135,19 @@ pub fn search(s: &mut State) {
     if let Some(p) = &mut s.palette {
         p.hits = hits;
         p.sel = 0;
+    }
+}
+
+/// Message search runs on a worker so a keystroke never blocks on SQLite.
+pub fn poll(s: &mut State) -> bool {
+    let found = s.palette.as_mut().and_then(|p| p.msg_load.take());
+    match found {
+        Some(found) => {
+            if let Some(p) = s.palette.as_mut() { p.msg_hits = found; }
+            search(s);
+            true
+        }
+        None => false,
     }
 }
 

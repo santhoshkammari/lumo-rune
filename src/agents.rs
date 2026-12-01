@@ -2,6 +2,8 @@
 //! opencode-rune's own session timeline and composer (`session-view`).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use opencode_kit::client::Server;
@@ -58,12 +60,14 @@ pub fn load_catalog(server: Server) -> Catalog {
         .filter(|a| a["mode"].as_str() != Some("subagent") && a["hidden"].as_bool() != Some(true))
         .map(|a| (a["id"].as_str().unwrap_or("").to_string(), a["name"].as_str().unwrap_or("").to_string()))
         .filter(|(id, _)| !id.is_empty()).collect();
-    let models = server.read("/api/model").map(|v| list(&v)).unwrap_or_default().iter()
+    // One /api/model read builds both the model picker and its reasoning efforts.
+    let model_list = server.read("/api/model").map(|v| list(&v)).unwrap_or_default();
+    let models = model_list.iter()
         .filter(|m| m["type"].as_str().is_none_or(|t| t == "chat"))
         .map(|m| (ModelRef { id: m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("").to_string(), provider: m["providerID"].as_str().unwrap_or("").to_string(), variant: String::new() },
             m["name"].as_str().unwrap_or("").to_string()))
         .collect();
-    let efforts = server.read("/api/model").map(|v| list(&v)).unwrap_or_default().iter()
+    let efforts = model_list.iter()
         .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
             m["variants"].as_array().map(|a| a.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()))
         .collect();
@@ -71,6 +75,53 @@ pub fn load_catalog(server: Server) -> Catalog {
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
+
+#[derive(Clone, Copy)]
+struct PendingEntry { has: bool, at: Instant }
+
+impl Default for PendingEntry {
+    fn default() -> Self {
+        Self { has: false, at: Instant::now() - Duration::from_secs(60) }
+    }
+}
+
+/// One pending/status cache shared by the desktop poll loop and the phone API. pending() is two
+/// blocking GETs; probing every session on every refresh used to cost 240 GETs for 120 sessions.
+/// Only sessions that can have changed are probed, at most CAP per refresh.
+static PENDING: OnceLock<Mutex<HashMap<String, PendingEntry>>> = OnceLock::new();
+const PENDING_TTL: Duration = Duration::from_secs(5);
+const PENDING_PROBE_CAP: usize = 8;
+
+fn pending_map() -> &'static Mutex<HashMap<String, PendingEntry>> {
+    PENDING.get_or_init(Default::default)
+}
+
+/// Cached answer, no HTTP and no working() gate: a prompt stays NeedsInput until a probe clears it.
+pub fn pending_has(id: &str) -> bool {
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|e| e.has)
+}
+
+fn pending_stale(id: &str) -> bool {
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(id)
+        .is_none_or(|e| e.at.elapsed() >= PENDING_TTL)
+}
+
+/// Probes only the active session, working sessions and ones with an open prompt (capped), then
+/// returns every session with a pending request. Callers use this instead of one probe per session.
+pub fn refresh_pending(server: &Server, sessions: &[SessionInfo], active: Option<&str>) -> Vec<String> {
+    let mut probes: Vec<&str> = sessions.iter()
+        .filter(|s| active == Some(s.id.as_str()) || working(s) || pending_has(&s.id))
+        .filter(|s| pending_stale(&s.id))
+        .map(|s| s.id.as_str())
+        .take(PENDING_PROBE_CAP)
+        .collect();
+    for id in probes.drain(..) {
+        let has = !server.pending(id).is_empty();
+        let mut map = pending_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(id.to_string(), PendingEntry { has, at: Instant::now() });
+    }
+    sessions.iter().filter(|s| pending_has(&s.id)).map(|s| s.id.clone()).collect()
+}
 
 pub struct Oc {
     pub server: Option<Server>,
@@ -81,6 +132,7 @@ pub struct Oc {
     list_at: Instant,
     pub active: Option<String>,
     pub talk: RefCell<Option<Transcript>>,
+    talk_fp: TalkFp,
     talk_load: Latest<Result<Transcript, String>>,
     talk_at: Instant,
     made: Latest<Result<SessionInfo, String>>,
@@ -107,6 +159,7 @@ impl Default for Oc {
             list_at: long_ago,
             active: None,
             talk: RefCell::new(None),
+            talk_fp: TalkFp::default(),
             talk_load: Latest::default(),
             talk_at: long_ago,
             made: Latest::default(),
@@ -132,11 +185,11 @@ fn err(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
 }
 
-fn load_list(known: Option<Server>) -> Listing {
+fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
     let server = known.unwrap_or_else(find_server);
     let v = server.read("/api/session?limit=120").map_err(err)?;
     let list: Vec<SessionInfo> = parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && s.archived.is_none()).collect();
-    let needs = list.iter().filter(|s| working(s)).filter(|s| !server.pending(&s.id).is_empty()).map(|s| s.id.clone()).collect();
+    let needs = refresh_pending(&server, &list, active.as_deref());
     Ok((server, list, needs))
 }
 
@@ -147,6 +200,19 @@ fn load_talk((server, id): (Server, String)) -> Result<Transcript, String> {
 
 fn working(s: &SessionInfo) -> bool {
     s.busy.is_some_and(|b| s.idle.is_none_or(|i| b > i))
+}
+
+/// A cheap transcript fingerprint: a full Debug of 80 messages was formatted on every poll tick.
+#[derive(Clone, PartialEq, Eq, Default)]
+struct TalkFp { len: usize, id: String, completed: Option<i64>, parts: usize }
+
+fn talk_fp(t: &Transcript) -> TalkFp {
+    let (id, completed, parts) = match t.messages.last() {
+        Some(Message::Assistant(a)) => (a.id.clone(), a.completed, a.parts.len()),
+        Some(m) => (m.id().to_string(), None, 0),
+        None => (String::new(), None, 0),
+    };
+    TalkFp { len: t.messages.len(), id, completed, parts }
 }
 
 impl Oc {
@@ -169,7 +235,7 @@ impl Oc {
     }
 
     pub fn status(&self, s: &SessionInfo) -> Status {
-        if self.needs.contains(&s.id) {
+        if pending_has(&s.id) {
             Status::NeedsInput
         } else if working(s) {
             Status::Working
@@ -191,7 +257,7 @@ impl Oc {
 
     pub fn refresh(&mut self) {
         self.list_at = Instant::now();
-        self.list_load.request(self.server.clone(), load_list);
+        self.list_load.request((self.server.clone(), self.active.clone()), load_list);
         self.reload_talk();
     }
 
@@ -208,6 +274,7 @@ impl Oc {
         }
         self.active = Some(id.to_string());
         *self.talk.borrow_mut() = None;
+        self.talk_fp = TalkFp::default();
         self.edit = TextEdit::new("");
         self.edit.focused = true;
         self.reload_talk();
@@ -322,9 +389,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(r) = oc.talk_load.take() {
         match r {
             Ok(t) if oc.active.as_deref() == Some(t.session.as_str()) => {
-                let same = oc.talk.borrow().as_ref().is_some_and(|old| format!("{:?}", old.messages) == format!("{:?}", t.messages));
-                if !same {
+                let fp = talk_fp(&t);
+                if oc.talk_fp != fp {
                     *oc.talk.borrow_mut() = Some(t);
+                    oc.talk_fp = fp;
                     changed = true;
                 }
             }
@@ -359,7 +427,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let oc = &mut s.oc;
         if oc.list_at.elapsed() > Duration::from_secs(3) && !oc.list_load.is_pending() {
             oc.list_at = Instant::now();
-            oc.list_load.request(oc.server.clone(), load_list);
+            oc.list_load.request((oc.server.clone(), oc.active.clone()), load_list);
         }
         let every = if oc.busy() { 1 } else { 5 };
         if oc.talk_at.elapsed() > Duration::from_secs(every) && !oc.talk_load.is_pending() {

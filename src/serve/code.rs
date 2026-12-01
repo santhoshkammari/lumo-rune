@@ -205,6 +205,18 @@ pub fn send_talk(req: &Request) -> Result<Response, Response> {
     let repo = repo(req)?;
     let (key, kind, n) = talk_key(req)?;
     let body = req.required("body")?.trim().to_string();
+    let store = convo::repo_dir(&repo);
+    let agents = convo::tagged(&body);
+    // Same in-flight guard as the desktop and the chat handler: a second send for an agent
+    // already answering this conversation is rejected before any side effect (GitHub comment,
+    // conversation append or model call).
+    let mut locks = Vec::new();
+    for agent in &agents {
+        match crate::work::TalkLock::take(&store, &key, &agent.handle) {
+            Some(lock) => locks.push(lock),
+            None => return Err(Response::error(409, format!("@{} is already answering", agent.handle))),
+        }
+    }
     let github = match kind.as_str() {
         "gh" => remote::github_of(&repo).map(|g| (g, "pr", n)),
         "issue" => remote::github_of(&repo).map(|g| (g, "issue", n)),
@@ -213,12 +225,12 @@ pub fn send_talk(req: &Request) -> Result<Response, Response> {
     if let Some((slug, gh_kind, n)) = &github {
         remote::comment(slug, gh_kind, *n, &body).map_err(fail)?;
     }
-    let store = convo::repo_dir(&repo);
     let notes = convo::add(&store, &key, crate::work::HUMAN, &body).map_err(fail)?;
     let (context, dir) = talk_context(req, &repo, &kind, n);
-    for agent in convo::tagged(&body) {
+    for (agent, lock) in agents.into_iter().zip(locks) {
         let (store, key, context, dir, github) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
         std::thread::spawn(move || {
+            let _lock = lock;
             let reply = convo::ask(&store, &key, &agent, &dir, &context);
             let text = match reply {
                 Ok(r) => r,

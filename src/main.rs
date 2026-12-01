@@ -29,6 +29,33 @@ use rune::{AppSpec, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_kit::diff::{DiffState, FileDiff, parse};
 use rune_kit::shell::PaneState;
 
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static PROFILE: OnceLock<bool> = OnceLock::new();
+
+/// Enable with LUMO_PROFILE=1 to log frame and poll durations to stderr.
+pub fn prof_start() -> Option<Instant> {
+    (*PROFILE.get_or_init(|| std::env::var_os("LUMO_PROFILE").is_some())).then(Instant::now)
+}
+
+pub fn prof_end(label: &str, start: Option<Instant>) {
+    if let Some(start) = start {
+        eprintln!("[lumo:profile] {label} {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+
+/// Everything the Code sidebar needs, gathered on a background thread so the frame
+/// thread never forks git. Applied atomically in `poll`.
+#[derive(Clone, Default)]
+struct RefreshData {
+    worktrees: Vec<git::Worktree>,
+    branches: Vec<String>,
+    prs: Vec<prs::LocalPr>,
+    changes: Vec<git::Change>,
+}
+
 pub struct State {
     config: PathBuf,
     repos: Vec<PathBuf>,
@@ -71,6 +98,24 @@ pub struct State {
     job: Latest<Result<String, String>>,
     busy: Option<&'static str>,
     detail: Latest<Detail>,
+    refresh_job: Latest<RefreshData>,
+    diff_job: Latest<String>,
+    pr_patch_job: Latest<(u32, String)>,
+    /// Key of the PR whose patch produced `pr_files`, so re-opening a tab does not re-diff.
+    pr_patch_key: Option<(u32, String, String)>,
+    stat_job: Latest<(String, String)>,
+    /// Desktop folder picker (zenity) runs off the UI thread.
+    folder_job: Latest<Result<Option<PathBuf>, String>>,
+    /// Repo duplication runs off the UI thread; reflink makes it near-instant.
+    duplicate_job: Latest<Result<PathBuf, String>>,
+    stat_cache: HashMap<String, String>,
+    review_hash: HashMap<u32, u64>,
+    /// Derived display data recomputed in `poll`, never in the render function.
+    cache: view::ViewCache,
+    /// Built once per theme change, reused by every frame.
+    kit: rune_kit::Kit,
+    /// The UI waker, so jobs started from key handlers can wake the frame loop.
+    waker: Option<Waker>,
     shown: Option<Detail>,
     reply: TextEdit,
     note: String,
@@ -210,6 +255,18 @@ impl State {
             pr_file: 0,
             reviews: HashMap::new(),
             review_job: Latest::default(),
+            refresh_job: Latest::default(),
+            diff_job: Latest::default(),
+            pr_patch_job: Latest::default(),
+            pr_patch_key: None,
+            stat_job: Latest::default(),
+            folder_job: Latest::default(),
+            duplicate_job: Latest::default(),
+            stat_cache: HashMap::new(),
+            review_hash: HashMap::new(),
+            cache: view::ViewCache::default(),
+            kit: theme::Theme::default().kit(),
+            waker: None,
             pr_thread: false,
             side: Side::Pulls,
             remote: remote::Sync::default(),
@@ -298,14 +355,20 @@ impl State {
         let (left, right) = (self.left.clone(), self.right.clone());
         let filter = self.pr_filter;
         let (syncing, job, detail) = (std::mem::take(&mut self.syncing), std::mem::take(&mut self.job), std::mem::take(&mut self.detail));
+        let theme = self.theme.clone();
+        self.review_job.cancel();
+        self.reviews.clear();
+        self.review_hash.clear();
+        self.cache = view::ViewCache::default();
         syncing.cancel();
         job.cancel();
         detail.cancel();
         let ws = std::mem::take(&mut self.ws);
-        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, active: path.clone(), repo: path, ..State::blank(config) };
+        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, active: path.clone(), repo: path, ..State::blank(config) };
         self.sync();
         self.refresh();
         self.restore_tabs();
+        self.persist();
     }
 
     /// Reopens the tabs this folder had last time.
@@ -316,7 +379,8 @@ impl State {
         let saved = session::load(&session::path(&self.config), Some(&self.repo));
         let tabs: Vec<Pane> = saved.tabs.iter().filter_map(|t| Pane::parse(t))
             .filter(|p| match p {
-                Pane::Pr(id) => self.prs.iter().any(|x| x.id == *id),
+                // The PR list is loaded on a worker; keep the saved tab until it lands.
+                Pane::Pr(id) => self.prs.is_empty() || self.prs.iter().any(|x| x.id == *id),
                 _ => true,
             })
             .collect();
@@ -353,19 +417,17 @@ impl State {
     }
 
     fn add_folder(&mut self) {
-        let picked = match projects::pick_folder() {
-            Ok(Some(p)) => p,
-            Ok(None) => return,
-            Err(e) => {
-                self.status = e;
-                return;
-            }
-        };
-        if let Err(e) = projects::ensure_repo(&picked) {
-            self.status = e;
+        if self.folder_job.is_pending() {
             return;
         }
-        self.register(picked);
+        self.status = "Choosing folder…".into();
+        self.folder_job.request((), |_| {
+            let Some(picked) = projects::pick_folder()? else {
+                return Ok(None);
+            };
+            projects::ensure_repo(&picked)?;
+            Ok(Some(picked))
+        });
     }
 
     fn register(&mut self, path: PathBuf) {
@@ -377,10 +439,12 @@ impl State {
     }
 
     fn duplicate_repo(&mut self, path: &Path) {
-        match projects::duplicate(path) {
-            Ok(copy) => self.register(copy),
-            Err(e) => self.status = e,
+        if self.duplicate_job.is_pending() {
+            return;
         }
+        self.status = format!("Copying {} into a sibling folder…", projects::name(path));
+        let source = path.to_path_buf();
+        self.duplicate_job.request(source, |src| projects::duplicate(&src));
     }
 
     fn rename_repo(&mut self, path: &Path) {
@@ -419,31 +483,36 @@ impl State {
         }
     }
 
+    /// Requests the Code sidebar data on a worker; poll applies it. No git fork runs on the frame thread.
     fn refresh(&mut self) {
-        if !self.has_repo() {
+        if !self.has_repo() || self.refresh_job.is_pending() {
             return;
         }
-        match (git::worktrees(&self.repo), git::branches(&self.repo)) {
-            (Ok(w), Ok(b)) => {
-                self.worktrees = w;
-                self.branches = b;
-                self.prs = prs::load(&self.repo);
-                self.changes = git::changes(&self.active).unwrap_or_default();
-                if self.cur == Some(Pane::Code) {
-                    self.load_diff();
-                }
-            }
-            (Err(e), _) | (_, Err(e)) => self.status = e,
-        }
+        let repo = self.repo.clone();
+        let active = self.active.clone();
+        self.refresh_job.request((repo, active), |(repo, active)| RefreshData {
+            worktrees: git::worktrees(&repo).unwrap_or_default(),
+            branches: git::branches(&repo).unwrap_or_default(),
+            prs: prs::load(&repo),
+            changes: git::changes(&active).unwrap_or_default(),
+        });
     }
 
+    /// Requests the selected file's patch on a worker.
     fn load_diff(&mut self) {
         if self.selected.as_ref().is_none_or(|p| !self.changes.iter().any(|c| &c.path == p)) {
             self.selected = self.changes.first().map(|c| c.path.clone());
         }
-        let change = self.selected.as_ref().and_then(|p| self.changes.iter().find(|c| &c.path == p));
-        let patch = change.map(|c| git::file_patch(&self.active, c)).unwrap_or_default();
-        self.diff.set_files(parse(&patch));
+        if self.diff_job.is_pending() {
+            return;
+        }
+        let Some(change) = self.selected.as_ref()
+            .and_then(|p| self.changes.iter().find(|c| &c.path == p)).cloned() else {
+            self.diff.set_files(vec![]);
+            return;
+        };
+        let tree = self.active.clone();
+        self.diff_job.request((tree, change), |(tree, change)| git::file_patch(&tree, &change));
     }
 
     fn toggle_dd(&mut self, d: Dd) {
@@ -460,9 +529,16 @@ impl State {
         self.ws.space = space::Space::Code;
         self.load_talk(pane);
         if let Pane::Pr(id) = pane {
-            let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
-            self.pr_files = parse(&git::range_patch(&self.repo, &p.target, &p.source));
-            self.pr_file = 0;
+            let key = self.prs.iter().find(|p| p.id == id)
+                .map(|p| (id, p.target.clone(), p.source.clone()));
+            if let Some((id, target, source)) = key {
+                if self.pr_patch_key.as_ref() != Some(&(id, target.clone(), source.clone())) {
+                    self.pr_patch_key = Some((id, target.clone(), source.clone()));
+                    let repo = self.repo.clone();
+                    self.pr_patch_job.request((id, target, source), move |(id, target, source)|
+                        (id, git::range_patch(&repo, &target, &source)));
+                }
+            }
         }
         if !self.tabs.contains(&pane) {
             self.tabs.push(pane);
@@ -485,6 +561,7 @@ impl State {
             }
             _ => {}
         }
+        self.persist();
     }
 
     /// The "+" button: a fresh tab that offers Code, a new pull request, or any pull request.
@@ -514,6 +591,7 @@ impl State {
                 None => self.cur = None,
             }
         }
+        self.persist();
     }
 
     /// Fetches and lists the remote side, off the main thread.
@@ -600,34 +678,65 @@ impl State {
         self.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch)).map(|w| w.path.clone()).unwrap_or_else(|| self.repo.clone())
     }
 
+    /// Diff stat for an agent prompt, fetched once per (target, source) on a worker.
+    fn cached_stat(&mut self, target: &str, source: &str) -> String {
+        let key = format!("{}|{}", target, source);
+        if let Some(stat) = self.stat_cache.get(&key) {
+            return stat.clone();
+        }
+        if !self.stat_job.is_pending() {
+            let repo = self.repo.clone();
+            self.stat_job.request((target.to_string(), source.to_string()), move |(target, source)| {
+                (format!("{}|{}", target, source), git::diff_stat(&repo, &target, &source))
+            });
+        }
+        String::new()
+    }
+
     /// What a tagged agent is told about the conversation it was tagged in, and where it works.
-    fn talk_context(&self, pane: Pane) -> (String, PathBuf) {
+    fn talk_context(&mut self, pane: Pane) -> (String, PathBuf) {
         let repo = self.repo.display().to_string();
-        let pr = |title: &str, src: &str, dst: &str, extra: &str| {
-            let tree = self.tree_of(src);
-            let stat = git::diff_stat(&self.repo, dst, src);
-            (format!("Context:\n- Repository folder: {repo}\n- Pull request: {title}\n- Changes from branch `{src}` into `{dst}`\n- Your working folder (the `{src}` checkout): {}\n{extra}- Diff stat:\n{stat}",
-                tree.display()), tree)
-        };
-        match pane {
-            Pane::Pr(n) => match self.prs.iter().find(|p| p.id == n) {
-                Some(p) => {
-                    let review = self.reviews.get(&n).map(|r| format!("- AI review of this PR:\n{r}\n")).unwrap_or_default();
-                    pr(&format!("#{n} {} (local, {})", p.title, p.status.label()), &p.source, &p.target, &review)
-                }
-                None => (format!("Repository folder: {repo}"), self.repo.clone()),
-            },
+        let info = match pane {
+            Pane::Pr(n) => self.prs.iter().find(|p| p.id == n).map(|p| {
+                let review = self.reviews.get(&n).map(|r| format!("- AI review of this PR:
+{r}
+")).unwrap_or_default();
+                (format!("#{n} {} (local, {})", p.title, p.status.label()), p.source.clone(), p.target.clone(), review)
+            }),
             Pane::New => match (&self.base, &self.head) {
-                (Some(b), Some(h)) => pr(&format!("new, not yet opened: {}", self.pr_title.text), h, b, "- The PR is being drafted; help shape it.\n"),
-                _ => (format!("Context:\n- Repository folder: {repo}\n- A new pull request is being drafted; no branches chosen yet."), self.repo.clone()),
+                (Some(b), Some(h)) => Some((format!("new, not yet opened: {}", self.pr_title.text), h.clone(), b.clone(), "- The PR is being drafted; help shape it.
+".to_string())),
+                _ => None,
             },
-            Pane::Gh(n) => match self.remote.prs.iter().find(|p| p.number == n) {
-                Some(p) => pr(&format!("GitHub #{n} {} ({}) {}", p.title, p.state, p.url), &p.head, &p.base, &format!("- Description: {}\n", p.body)),
-                None => (format!("Repository folder: {repo}"), self.repo.clone()),
-            },
+            Pane::Gh(n) => self.remote.prs.iter().find(|p| p.number == n).map(|p|
+                (format!("GitHub #{n} {} ({}) {}", p.title, p.state, p.url), p.head.clone(), p.base.clone(), format!("- Description: {}
+", p.body))),
+            _ => None,
+        };
+        if let Some((title, src, dst, extra)) = info {
+            let tree = self.tree_of(&src);
+            let stat = self.cached_stat(&dst, &src);
+            let context = format!("Context:
+- Repository folder: {repo}
+- Pull request: {title}
+- Changes from branch `{src}` into `{dst}`
+- Your working folder (the `{src}` checkout): {}
+{extra}- Diff stat:
+{stat}", tree.display());
+            return (context, tree);
+        }
+        match pane {
+            Pane::Pr(_) | Pane::Gh(_) => (format!("Repository folder: {repo}"), self.repo.clone()),
+            Pane::New => (format!("Context:
+- Repository folder: {repo}
+- A new pull request is being drafted; no branches chosen yet."), self.repo.clone()),
             Pane::Issue(n) => {
                 let i = self.remote.issues.iter().find(|p| p.number == n);
-                (format!("Context:\n- Repository folder: {repo}\n- GitHub issue #{n}: {}\n- {}\n- Body: {}", i.map(|i| i.title.as_str()).unwrap_or(""), i.map(|i| i.url.as_str()).unwrap_or(""), i.map(|i| i.body.as_str()).unwrap_or("")), self.repo.clone())
+                (format!("Context:
+- Repository folder: {repo}
+- GitHub issue #{n}: {}
+- {}
+- Body: {}", i.map(|i| i.title.as_str()).unwrap_or(""), i.map(|i| i.url.as_str()).unwrap_or(""), i.map(|i| i.body.as_str()).unwrap_or("")), self.repo.clone())
             }
             _ => (String::new(), self.repo.clone()),
         }
@@ -663,7 +772,11 @@ impl State {
             Err(e) => self.status = e,
         }
         let (context, dir) = self.talk_context(pane);
-        for agent in convo::tagged(&body) {
+        let tags = work::mentions(&body);
+        let agents: Vec<work::Member> = self.ws.board.members.iter()
+            .filter(|m| m.kind == "agent" && tags.contains(&m.handle))
+            .cloned().collect();
+        for agent in agents {
             let (store, key2, context, dir, gh) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
             let a = agent.clone();
             let thread = matches!(pane, Pane::Pr(_));
@@ -685,8 +798,18 @@ impl State {
     fn review_pr(&mut self, id: u32) {
         let Some(p) = self.prs.iter().find(|p| p.id == id) else { return };
         let patch = git::range_patch(&self.repo, &p.target, &p.source);
-        self.reviews.remove(&id);
-        self.review_job.request((id, patch), |(id, patch)| (id, ai::review(&patch).unwrap_or_else(|e| format!("Review failed: {e}"))));
+        let digest = ai::patch_hash(&patch);
+        if let Some(cached) = ai::cached_review(digest) {
+            self.reviews.insert(id, cached);
+        }
+        if self.review_hash.get(&id) == Some(&digest) {
+            return;
+        }
+        self.review_hash.insert(id, digest);
+        self.review_job.request((id, patch), |(id, patch)| {
+            let digest = ai::patch_hash(&patch);
+            (id, ai::review_cached(digest, &patch).unwrap_or_else(|e| format!("Review failed: {e}")))
+        });
     }
 
     fn create_pr(&mut self) {
@@ -730,11 +853,21 @@ impl State {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    s.waker = Some(waker.clone());
     s.syncing.set_waker(waker.clone());
     s.job.set_waker(waker.clone());
     s.detail.set_waker(waker.clone());
     s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
+    s.refresh_job.set_waker(waker.clone());
+    s.diff_job.set_waker(waker.clone());
+    s.pr_patch_job.set_waker(waker.clone());
+    s.stat_job.set_waker(waker.clone());
+    s.folder_job.set_waker(waker.clone());
+    s.duplicate_job.set_waker(waker.clone());
+    // `new()` requested this before a waker existed; re-issue so the first refresh wakes the UI.
+    s.refresh_job.cancel();
+    s.refresh();
     s.ov.setup(waker.clone(), false);
     rich::setup(waker.clone());
     s.ws.set_waker(waker);
@@ -742,18 +875,67 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let profile = prof_start();
     let mut changed = s.ws.poll();
     changed |= agents::poll(s, now, tx);
+    changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
         if key == s.talk_key && s.has_repo() {
             s.talk = convo::load(&s.talk_store(), &key);
         }
+        // Only invalidate the detail of the tab that actually finished, not whichever
+        // tab happens to be visible (the old code reloaded the wrong pane).
+        let key_pane = Pane::parse(&key);
         if key.starts_with("gh-") || key.starts_with("issue-") {
-            if let Some(p) = s.cur {
+            if key_pane.is_some() && key_pane == s.cur {
                 s.shown = None;
-                s.load_detail(p);
+                s.load_detail(key_pane.unwrap());
             }
         }
+    }
+    // Background results are applied here; a full refresh is requested at most once
+    // per frame even when several events land together.
+    let mut need_refresh = false;
+    if let Some(d) = s.refresh_job.take() {
+        s.worktrees = d.worktrees;
+        s.branches = d.branches;
+        s.prs = d.prs;
+        s.changes = d.changes;
+        s.pr_patch_key = None;
+        s.stat_cache.clear();
+        s.load_diff();
+        changed = true;
+    }
+    if let Some(patch) = s.diff_job.take() {
+        s.diff.set_files(parse(&patch));
+        changed = true;
+    }
+    if let Some((id, patch)) = s.pr_patch_job.take() {
+        s.pr_files = parse(&patch);
+        s.pr_file = 0;
+        if s.cur == Some(Pane::Pr(id)) {
+            s.show_pr_file();
+        }
+        changed = true;
+    }
+    if let Some((key, stat)) = s.stat_job.take() {
+        s.stat_cache.insert(key, stat);
+        changed = true;
+    }
+    if let Some(picked) = s.folder_job.take() {
+        match picked {
+            Ok(Some(p)) => s.register(p),
+            Ok(None) => {},
+            Err(e) => s.status = e,
+        }
+        changed = true;
+    }
+    if let Some(copy) = s.duplicate_job.take() {
+        match copy {
+            Ok(c) => s.register(c),
+            Err(e) => s.status = e,
+        }
+        changed = true;
     }
     if let Some(sync) = s.syncing.take() {
         if let Some(e) = &sync.error {
@@ -765,7 +947,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             };
         }
         s.remote = sync;
-        s.refresh();
+        need_refresh = true;
         changed = true;
     }
     if let Some(r) = s.job.take() {
@@ -774,8 +956,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(out) => s.note = format!("{what} done. {}", out.lines().last().unwrap_or("").trim()),
             Err(e) => s.status = format!("{what} failed: {e}"),
         }
-        s.refresh();
+        need_refresh = true;
         changed = true;
+    }
+    if need_refresh {
+        s.refresh();
     }
     if let Some((id, text)) = s.review_job.take() {
         s.reviews.insert(id, text);
@@ -784,7 +969,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(d) = s.detail.take() {
         if d.pane.is_some() && d.pane == s.shown.as_ref().and_then(|x| x.pane) {
             if !d.diff.is_empty() {
-                s.pr_files = rune_kit::diff::parse(&d.diff);
+                s.pr_files = parse(&d.diff);
                 s.pr_file = 0;
                 if s.cur == d.pane {
                     s.show_pr_file();
@@ -794,9 +979,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    view::recompute(s);
     if changed {
         tx.instant();
     }
+    prof_end("poll", profile);
     changed
 }
 
@@ -813,6 +1000,7 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }
+        s.persist();
         return true;
     }
     if e.mods.ctrl && e.is_command('w') {
