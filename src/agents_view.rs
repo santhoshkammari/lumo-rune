@@ -90,7 +90,12 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
         .child(head)
         .child(col().w_full().grow(1.0).min_h(0.0).child(timeline))
         .children(suggestion_view(s, k))
-        .child(session_view::composer::dock(s, p))
+        // A timeline image dragged out of Lumo attaches on the composer; external files are
+        // refused here so the page's drop target handles them.
+        .child(session_view::composer::dock(s, p)
+            .on_drop_files(crate::dropzone::drop)
+            .accepts_files(session_view::images::drag::is_own)
+            .on_drop_hover(crate::dropzone::hover))
 }
 
 /// The inline picker shown while the draft starts with `/` or contains `@`.
