@@ -1122,6 +1122,14 @@ fn right_side(s: &State, k: &Kit) -> El {
         .child(space_view::fuel_card(s, k))
 }
 
+/// The timeline's find bar and image viewer, mounted only in the Agents space.
+fn agents_overlays(s: &State, cx: &mut Cx<State>) -> Vec<rune::El> {
+    let p = session_view::palette::pal(true);
+    let mut layers = agents_view::menu_layer(s, &p);
+    layers.extend(session_view::overlays(s, &p, cx));
+    layers
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let profile = crate::prof_start();
     let k = &s.kit;
@@ -1155,6 +1163,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut overlays = Vec::new();
     crate::ctx::mount(s, &k, &mut overlays);
     crate::palette::mount(s, &k, &mut overlays);
+
+    if s.ws.space == crate::space::Space::Agents {
+        overlays.extend(agents_overlays(s, cx));
+    }
+
     let base = SplitView::new(center(s, &k))
         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
         .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
