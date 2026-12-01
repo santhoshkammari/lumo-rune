@@ -13,6 +13,8 @@ use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
 use serde_json::Value;
 
+use crate::prompt_history;
+
 /// Largest file accepted as an attachment (20 MiB), matching opencode-rune.
 pub const MAX_BYTES: usize = 20 << 20;
 
@@ -68,6 +70,26 @@ pub enum Suggest {
     At { start: usize, needle: String },
 }
 
+/// Shift+Up's search list: a query over sent prompts, the highlighted preview row and the
+/// draft that was showing before the list opened. Kept out of the history Vec so a recalled
+/// prompt never overwrites what the person was typing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistorySearch {
+    pub query: String,
+    /// Matching prompts, newest first.
+    pub rows: Vec<String>,
+    /// Highlighted index into rows.
+    pub at: usize,
+    /// The draft before recall, restored on cancel or on a scope/shell switch.
+    pub saved: String,
+    /// Caret of the saved draft.
+    pub caret: usize,
+    /// Session this list belongs to; a switch restores the saved draft.
+    pub scope: Option<String>,
+    /// Shell mode this list belongs to; a switch restores the saved draft.
+    pub shell: bool,
+}
+
 /// The chatbox's state.
 #[derive(Default)]
 pub struct Chat {
@@ -79,10 +101,15 @@ pub struct Chat {
     pub history: Vec<String>,
     /// Index into history while walking it; None means the live draft is showing.
     pub hist_at: Option<usize>,
-    /// Shell commands, kept apart from prompts as opencode-rune keeps mode-specific history.
+    /// True after the saved document has been read; sends before then are overlaid on hydrate.
+    pub hydrated: bool,
+    /// Shell prompts, stored in their own list in the document (newest last).
     pub shell_history: Vec<String>,
     /// Index into shell_history while walking it.
     pub shell_hist_at: Option<usize>,
+    /// Open Shift+Up search list, if any.
+    pub search: Option<HistorySearch>,
+
     pub suggestions: Option<Suggest>,
     pub children: HashMap<String, Vec<Child>>,
     pub commands_at: Option<Instant>,
@@ -326,33 +353,16 @@ impl Chat {
 
     /// Records a sent prompt: at most 100, never empty nor a repeat of the newest entry.
     pub fn remember(&mut self, text: &str) {
-        if self.hist_at.take().is_some() && !self.history.is_empty() {
-            self.history.pop();
-        }
-        Self::record(&mut self.history, text);
-    }
+        self.remember_in(text, false);
 
-    /// Records a sent shell command in its own history.
-    pub fn remember_shell(&mut self, text: &str) {
-        if self.shell_hist_at.take().is_some() && !self.shell_history.is_empty() {
-            self.shell_history.pop();
-        }
-        Self::record(&mut self.shell_history, text);
-    }
-
-    fn record(history: &mut Vec<String>, text: &str) {
-        if text.trim().is_empty() || history.last().is_some_and(|last| last == text) {
-            return;
-        }
-        history.push(text.to_owned());
-        if history.len() > 100 {
-            history.remove(0);
-        }
     }
 
     fn put(draft: &mut TextEdit, text: &str) {
         draft.replace_text(text);
     }
+
+    /// Records a sent shell command in its own history.
+    pub fn remember_shell(&mut self, text: &str) { self.remember_in(text, true); }
 
     /// Walks toward the newest entry, restoring the saved draft on the last press.
     pub fn history_down(&mut self, draft: &mut TextEdit) -> bool {
@@ -420,6 +430,166 @@ impl Chat {
             }
         }
     }
+
+    /// The list a prompt walk or search reads, kept apart for shell mode.
+    pub fn entries(&self, shell: bool) -> &[String] {
+        if shell { &self.shell_history } else { &self.history }
+    }
+
+    fn entries_mut(&mut self, shell: bool) -> &mut Vec<String> {
+        if shell { &mut self.shell_history } else { &mut self.history }
+    }
+
+    /// Count and filter stats for the Shift+Up list (consumed by the popover renderer).
+    #[allow(dead_code)]
+    pub fn history_count(&self, query: &str, shell: bool) -> usize {
+        prompt_history::count(self.entries(shell), query)
+    }
+
+    #[allow(dead_code)]
+    pub fn history_hits(&self, query: &str, shell: bool) -> Vec<&String> {
+        prompt_history::filter(self.entries(shell), query)
+    }
+
+    /// Records a sent prompt in one scope's list (no file I/O; the caller saves the doc).
+    pub fn remember_in(&mut self, text: &str, shell: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        // While walking history the live draft sits in the last slot; drop it first.
+        if !shell && self.hist_at.take().is_some() && !self.history.is_empty() {
+            self.history.pop();
+        }
+        if prompt_history::push(self.entries_mut(shell), text) {
+            self.search = None;
+        }
+    }
+
+    /// Takes the saved lists and overlays prompts sent while the read was in flight.
+    pub fn hydrate(&mut self, normal: Vec<String>, shell: Vec<String>) -> bool {
+        if self.hydrated {
+            return false;
+        }
+        // A walk parks its live draft in the list; it is not a sent prompt.
+        if self.hist_at.take().is_some() && !self.history.is_empty() {
+            self.history.pop();
+        }
+        let mut n = normal;
+        let mut s = shell;
+        for text in &std::mem::take(&mut self.history) {
+            prompt_history::push(&mut n, text);
+        }
+        for text in &std::mem::take(&mut self.shell_history) {
+            prompt_history::push(&mut s, text);
+        }
+        prompt_history::prune(&mut n);
+        prompt_history::prune(&mut s);
+        let changed = !n.is_empty() || !s.is_empty();
+        self.history = n;
+        self.shell_history = s;
+        self.hydrated = true;
+        changed
+    }
+
+    /// Puts the highlighted row in the composer so the search list can preview it live.
+    fn search_preview(&self, draft: &mut TextEdit) -> bool {
+        let Some(s) = &self.search else { return false };
+        let Some(text) = s.rows.get(s.at) else { return false };
+        Self::put(draft, text);
+        draft.set_caret(draft.text.len());
+        true
+    }
+
+    /// Shift+Up on an empty draft: open the list, with the newest entry previewed.
+    pub fn history_search_open(
+        &mut self, draft: &mut TextEdit, shell: bool, scope: Option<String>,
+    ) -> bool {
+        if !draft.text.trim().is_empty() || self.entries(shell).is_empty() {
+            return false;
+        }
+        let rows: Vec<String> = prompt_history::filter(self.entries(shell), "")
+            .into_iter().rev().cloned().collect();
+        if rows.is_empty() {
+            return false;
+        }
+        let saved = draft.text.clone();
+        let caret = draft.range().1.min(draft.text.len());
+        self.hist_at = None;
+        self.suggestions = None;
+        self.search = Some(HistorySearch { query: String::new(), rows, at: 0, saved, caret, scope, shell });
+        self.search_preview(draft)
+    }
+
+    /// Types into the search field: refilter and preview the highlighted row.
+    pub fn history_search_query(&mut self, query: String, draft: &mut TextEdit) -> bool {
+        let Some(cur) = self.search.as_ref() else { return false };
+        let shell = cur.shell;
+        let rows: Vec<String> = prompt_history::filter(self.entries(shell), &query)
+            .into_iter().rev().cloned().collect();
+        let at = cur.at.min(rows.len().saturating_sub(1));
+        if let Some(s) = self.search.as_mut() {
+            s.query = query;
+            s.rows = rows;
+            s.at = at;
+        }
+        let _ = self.search_preview(draft);
+        // The key belongs to the search field even when nothing matches.
+        true
+    }
+
+    /// Up walks toward older rows; Down past the newest restores the saved draft.
+    pub fn history_search_step(&mut self, up: bool, draft: &mut TextEdit) -> bool {
+        let Some(cur) = self.search.as_ref() else { return false };
+        let (at, len) = (cur.at, cur.rows.len());
+        if len == 0 {
+            return false;
+        }
+        if up {
+            if at + 1 < len {
+                self.search.as_mut().unwrap().at = at + 1;
+                self.search_preview(draft);
+            }
+            true
+        } else if at == 0 {
+            self.history_search_restore(draft)
+        } else {
+            self.search.as_mut().unwrap().at = at - 1;
+            self.search_preview(draft);
+            true
+        }
+    }
+
+    /// Tab or Enter keeps the previewed row as the draft and closes the list.
+    pub fn history_search_accept(&mut self, draft: &mut TextEdit) -> bool {
+        if self.search.take().is_none() {
+            return false;
+        }
+        draft.set_caret(draft.text.len());
+        true
+    }
+
+    /// Escape, Ctrl+G or an edit of the preview: put the original draft back.
+    pub fn history_search_restore(&mut self, draft: &mut TextEdit) -> bool {
+        let Some(s) = self.search.take() else { return false };
+        Self::put(draft, &s.saved);
+        draft.set_caret(s.caret.min(draft.text.len()));
+        true
+    }
+
+    /// Drops list state without touching the draft (used when a session opens).
+    pub fn history_search_cancel(&mut self) {
+        self.search = None;
+    }
+
+    /// Restores the saved draft when the scope or shell mode changed under an open list
+    /// (called by shell-mode and scope switches as those land).
+    #[allow(dead_code)]
+    pub fn history_search_sync(
+        &mut self, draft: &mut TextEdit, shell: bool, scope: Option<String>,
+    ) -> bool {
+        let changed = self.search.as_ref().is_some_and(|s| s.shell != shell || s.scope != scope);
+        if changed { self.history_search_restore(draft) } else { false }
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +599,10 @@ mod tests {
 
     fn att(name: &str, mime: &str, len: usize) -> Attachment {
         Attachment { mime: mime.into(), name: name.into(), bytes: Arc::from(vec![0u8; len]), media: None }
+    }
+
+    fn list(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -704,5 +878,140 @@ mod tests {
         let sent = c.take_files();
         assert_eq!(sent.len(), 1);
         assert_eq!(session_view::images::identity(&sent[0]), session_view::images::identity(&keep));
+    }
+
+    #[test]
+    fn hydrate_overlays_sends_and_persists() {
+        let mut c = Chat::default();
+        assert!(!c.hydrated);
+        c.remember("sent while loading");
+        assert!(c.hydrate(list(&["older"]), list(&["shell cmd"])));
+        assert!(c.hydrated);
+        assert_eq!(c.history, list(&["older", "sent while loading"]));
+        assert_eq!(c.shell_history, list(&["shell cmd"]));
+        // Once loaded, sends go into the same list and can be written to a doc.
+        c.remember("after load");
+        let path = std::env::temp_dir().join(format!("lumo-chat-hydrate-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        prompt_history::save(&path, &c.history, &c.shell_history).unwrap();
+        let (normal, shell) = prompt_history::load(&path);
+        assert_eq!(normal, c.history);
+        assert_eq!(shell, c.shell_history);
+        // A fresh chat reads the same doc back.
+        let mut fresh = Chat::default();
+        let (n, s) = prompt_history::load(&path);
+        fresh.hydrate(n, s);
+        assert_eq!(fresh.history, list(&["older", "sent while loading", "after load"]));
+        assert_eq!(fresh.shell_history, list(&["shell cmd"]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hydrate_prunes_to_cap_and_dedupes_newest() {
+        let mut c = Chat::default();
+        let many: Vec<String> = (0..150).map(|i| format!("p{i}")).collect();
+        c.hydrate(many, Vec::new());
+        assert_eq!(c.history.len(), 100);
+        assert_eq!(c.history[0], "p50");
+        assert_eq!(c.history[99], "p149");
+        c.remember("p149");
+        assert_eq!(c.history.len(), 100);
+        assert_eq!(c.history[99], "p149");
+    }
+
+    #[test]
+    fn shift_up_search_previews_and_restores() {
+        let mut c = Chat::default();
+        c.remember("one");
+        c.remember("two");
+        let mut d = TextEdit::new("");
+        assert!(c.history_search_open(&mut d, false, Some("ses_1".into())));
+        assert_eq!(d.text, "two");
+        let s = c.search.as_ref().unwrap();
+        assert_eq!(s.rows, list(&["two", "one"]));
+        assert_eq!(s.at, 0);
+        assert_eq!(s.saved, "");
+        // Up clamps at the oldest row; Down walks back toward the newest.
+        assert!(c.history_search_step(true, &mut d));
+        assert_eq!(d.text, "one");
+        assert!(c.history_search_step(true, &mut d));
+        assert_eq!(d.text, "one");
+        assert!(c.history_search_step(false, &mut d));
+        assert_eq!(d.text, "two");
+        // Down past the newest restores the draft and closes the list.
+        assert!(c.history_search_step(false, &mut d));
+        assert_eq!(d.text, "");
+        assert!(c.search.is_none());
+        // The plain walk still works after a search closed.
+        assert!(c.history_up(&mut d));
+        assert_eq!(d.text, "two");
+        assert!(c.history_down(&mut d));
+        assert_eq!(d.text, "");
+    }
+
+    #[test]
+    fn search_query_accept_escape_and_saved_draft() {
+        let mut c = Chat::default();
+        c.remember("Deploy app");
+        c.remember("list files");
+        let mut d = TextEdit::new("");
+        assert!(c.history_search_open(&mut d, false, None));
+        assert_eq!(c.search.as_ref().unwrap().saved, "");
+        assert_eq!(d.text, "list files");
+        assert_eq!(c.history_count("deploy", false), 1);
+        assert_eq!(c.history_hits("DEPLOY", false).len(), 1);
+        // Typing in the search field filters and previews the first hit.
+        assert!(c.history_search_query("deploy".into(), &mut d));
+        assert_eq!(c.search.as_ref().unwrap().rows, list(&["Deploy app"]));
+        assert_eq!(d.text, "Deploy app");
+        // Tab keeps the previewed prompt as the draft.
+        assert!(c.history_search_accept(&mut d));
+        assert_eq!(d.text, "Deploy app");
+        assert!(c.search.is_none());
+        // Escape restores the draft that was showing when the list opened.
+        d.replace_text("");
+        assert!(c.history_search_open(&mut d, false, None));
+        assert_eq!(c.search.as_ref().unwrap().saved, "");
+        assert!(c.history_search_restore(&mut d));
+        assert_eq!(d.text, "");
+        assert!(c.search.is_none());
+        // A saved draft with text (e.g. one captured before recall) is restored with its caret.
+        c.search = Some(HistorySearch {
+            query: String::new(), rows: list(&["Deploy app"]), at: 0,
+            saved: "half typed".into(), caret: 4, scope: None, shell: false,
+        });
+        d.replace_text("Deploy app");
+        assert!(c.history_search_restore(&mut d));
+        assert_eq!(d.text, "half typed");
+        assert_eq!(d.range().1, 4);
+        assert!(c.search.is_none());
+        // An empty draft with no history cannot open.
+        let mut empty = Chat::default();
+        assert!(!empty.history_search_open(&mut TextEdit::new(""), false, None));
+    }
+
+    #[test]
+    fn search_isolated_by_scope_and_shell() {
+        let mut c = Chat::default();
+        c.remember("normal prompt");
+        c.remember_in("shell prompt", true);
+        let mut d = TextEdit::new("");
+        assert!(c.history_search_open(&mut d, true, Some("ses_1".into())));
+        assert_eq!(d.text, "shell prompt");
+        // Switching shell mode restores the saved draft.
+        assert!(c.history_search_sync(&mut d, false, Some("ses_1".into())));
+        assert_eq!(d.text, "");
+        assert!(c.search.is_none());
+        // Switching session also restores it.
+        assert!(c.history_search_open(&mut d, false, Some("ses_1".into())));
+        assert_eq!(d.text, "normal prompt");
+        assert!(c.history_search_sync(&mut d, false, Some("ses_2".into())));
+        assert_eq!(d.text, "");
+        // Dropping state on a session switch leaves the current draft alone.
+        assert!(c.history_search_open(&mut d, false, None));
+        c.history_search_cancel();
+        assert!(c.search.is_none());
+        assert_eq!(d.text, "normal prompt");
+
     }
 }
