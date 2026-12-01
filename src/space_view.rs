@@ -2,7 +2,7 @@
 //! and the fuel strip pinned to the bottom of the right sidebar.
 
 use super::*;
-use crate::space::{Space, Tab};
+use crate::space::{Space, SuggestKind, Tab};
 use crate::work::{self, HUMAN};
 
 static HASH: Icon = Icon {
@@ -330,9 +330,10 @@ fn channel_view(s: &State, k: &Kit) -> El {
         let pick = ws.mention_pick.min(matches.len() - 1);
         let mut menu = col().w_full().padding(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
         for (i, m) in matches.into_iter().enumerate() {
-            let lead = match &m.avatar {
-                Some(h) => avatar(h, 20.0, k),
-                None => row().size(20.0, 20.0).center().child(icon(&HASH, 14.0).color(k.c.icon_faint)),
+            let lead = match m.kind {
+                SuggestKind::Member => avatar(m.avatar.as_deref().unwrap_or_default(), 20.0, k),
+                SuggestKind::Channel => row().size(20.0, 20.0).center().child(icon(&HASH, 14.0).color(k.c.icon_faint)),
+                SuggestKind::Skill => row().size(20.0, 20.0).center().child(icon(&glyphs::SPARKLE, 14.0).color(k.c.icon_faint)),
             };
             let insert = m.insert.clone();
             let mut r = row().w_full().gap(8.0).px(8.0).py(5.0).center_y().radius(k.radius.sm)

@@ -100,15 +100,27 @@ impl Space {
 /// Channel slash commands and what they do.
 pub const COMMANDS: &[(&str, &str)] = &[("/clear", "Clear every message in this channel")];
 
+/// How many skills/workflows the @ picker adds after the member matches.
+const SKILL_SUGGEST_CAP: usize = 4;
+
 type AgentDone = (String, i64, Result<String, String>);
 type TalkDone = (String, String, Result<String, String>);
+
+/// What a composer suggestion inserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestKind {
+    Member,
+    Channel,
+    Skill,
+}
 
 /// One entry in the composer's tag popup.
 pub struct Suggestion {
     pub insert: String,
     pub sub: String,
-    /// The member handle to draw an avatar for; channels have none.
+    /// The member handle to draw an avatar for; channels and skills have none.
     pub avatar: Option<String>,
+    pub kind: SuggestKind,
 }
 
 pub struct Ws {
@@ -159,6 +171,7 @@ pub struct Ws {
     pub fuel_load: Latest<Fuel>,
     pub tab: Tab,
     pub skills: Vec<Skill>,
+    skills_loaded: bool,
     pub skills_load: Latest<Vec<Skill>>,
     pub skill_search: TextEdit,
     pub usage: Result<Vec<Usage>, String>,
@@ -246,6 +259,7 @@ impl Default for Ws {
             fuel_load: Latest::default(),
             tab: Tab::Agents,
             skills: vec![],
+            skills_loaded: false,
             skills_load: Latest::default(),
             skill_search: TextEdit::new(""),
             usage: Ok(vec![]),
@@ -331,7 +345,7 @@ impl Ws {
         self.tab = tab;
         match tab {
             Tab::Agents => self.reload_board(),
-            Tab::Skills if self.skills.is_empty() => self.skills_load.request((), work::skills),
+            Tab::Skills if !self.skills_loaded && !self.skills_load.is_pending() => self.skills_load.request((), work::skills),
             Tab::Usage => self.usage_load.request((), crate::fuel::load),
             Tab::Fuel => {
                 self.reload_fuel();
@@ -434,19 +448,33 @@ impl Ws {
     /// What the `@word` (members, agents first) or `#word` (channels) at the caret could be.
     pub fn tag_matches(&self) -> Vec<Suggestion> {
         let Some((_, sigil, q)) = self.tag_query() else { return vec![] };
-        let mut out: Vec<Suggestion> = if sigil == '#' {
+        let out: Vec<Suggestion> = if sigil == '#' {
             let mut chans: Vec<&work::Channel> = self.board.channels.iter()
                 .filter(|c| !c.dm && c.name.to_lowercase().contains(&q)).collect();
             chans.sort_by_key(|c| !c.name.to_lowercase().starts_with(&q));
-            chans.into_iter().map(|c| Suggestion { insert: format!("#{}", c.name), sub: c.topic.clone(), avatar: None }).collect()
+            chans.into_iter().take(6).map(|c| Suggestion {
+                insert: format!("#{}", c.name), sub: c.topic.clone(), avatar: None, kind: SuggestKind::Channel,
+            }).collect()
         } else {
             let mut m: Vec<&Member> = self.board.members.iter()
                 .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
                 .collect();
             m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
-            m.into_iter().map(|m| Suggestion { insert: format!("@{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()) }).collect()
+            let mut out: Vec<Suggestion> = m.into_iter().take(6).map(|m| Suggestion {
+                insert: format!("@{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()), kind: SuggestKind::Member,
+            }).collect();
+            let mut skills: Vec<&Skill> = self.skills.iter()
+                .filter(|sk| sk.name.to_lowercase().contains(&q))
+                .collect();
+            skills.sort_by_key(|sk| !sk.name.to_lowercase().starts_with(&q));
+            out.extend(skills.into_iter().take(SKILL_SUGGEST_CAP).map(|sk| Suggestion {
+                insert: format!("@{}", sk.name),
+                sub: if sk.workflow { "Workflow".into() } else { sk.description.clone() },
+                avatar: None,
+                kind: SuggestKind::Skill,
+            }));
+            out
         };
-        out.truncate(6);
         out
     }
 
@@ -884,7 +912,12 @@ impl Ws {
         }
         if let Some(sk) = self.skills_load.take() {
             self.skills = sk;
+            self.skills_loaded = true;
             changed = true;
+        }
+        // The @ picker offers skills alongside agents, so load them once at startup too.
+        if !self.skills_loaded && !self.skills_load.is_pending() {
+            self.skills_load.request((), work::skills);
         }
         if let Some(u) = self.usage_load.take() {
             // A provider that failed this round keeps its last windows (Claude's 5h / 7d).
@@ -914,8 +947,8 @@ impl Ws {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_task, Ws};
-    use crate::work::Member;
+    use super::{parse_task, SuggestKind, Ws};
+    use crate::work::{Member, Skill};
     use rune::TextEdit;
 
     #[test]
@@ -960,6 +993,16 @@ mod tests {
         assert_eq!(first.map(|s| s.insert), Some("@kiwi".to_string()));
         ws.accept_tag("@kiwi");
         assert_eq!(ws.draft.text, "@kiwi ");
+    }
+
+    #[test]
+    fn at_matches_include_skills_after_members() {
+        let mut ws = Ws { draft: TextEdit::new("@"), ..Ws::default() };
+        ws.board.members = vec![Member { handle: "kiwi".into(), kind: "agent".into(), display: "Kiwi".into(), ..Member::default() }];
+        ws.skills = vec![Skill { name: "skill-one".into(), description: "A skill".into(), ..Skill::default() }];
+        let hits = ws.tag_matches();
+        assert_eq!(hits.iter().map(|h| h.insert.as_str()).collect::<Vec<_>>(), vec!["@kiwi", "@skill-one"]);
+        assert_eq!(hits[1].kind, SuggestKind::Skill);
     }
 
     #[test]
