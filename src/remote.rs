@@ -604,6 +604,68 @@ pub fn comment(slug: &str, kind: &str, number: u32, body: &str) -> Result<(), St
     out
 }
 
+/// Forgets the cached PR/issue list so the next sync shows a write at once.
+pub fn forget(repo: &Path) {
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    if let Ok(mut c) = SYNC_CACHE.lock() {
+        c.remove(&key);
+    }
+}
+
+/// The last line of gh's output: the URL it printed, or its message.
+fn last_line(out: String) -> String {
+    out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string()
+}
+
+/// Pushes `head` to origin, then opens a GitHub PR from it into `base`; returns the PR URL.
+pub fn create_pr(repo: &Path, slug: &str, head: &str, base: &str, title: &str, body: &str, draft: bool) -> Result<String, String> {
+    git_cmd(repo, &["push", "-u", "origin", head], NET_TIMEOUT)?;
+    let mut args = vec!["pr", "create", "-R", slug, "--head", head, "--base", base, "--title", title, "--body", body];
+    if draft {
+        args.push("--draft");
+    }
+    let out = gh(&args).map(last_line);
+    forget(repo);
+    out
+}
+
+pub fn create_issue(repo: &Path, slug: &str, title: &str, body: &str) -> Result<String, String> {
+    let out = gh(&["issue", "create", "-R", slug, "--title", title, "--body", body]).map(last_line);
+    forget(repo);
+    out
+}
+
+/// `method` is merge, squash or rebase.
+pub fn merge_pr(repo: &Path, slug: &str, number: u32, method: &str, delete_branch: bool) -> Result<String, String> {
+    let flag = format!("--{method}");
+    let n = number.to_string();
+    let mut args = vec!["pr", "merge", &n, "-R", slug, &flag];
+    if delete_branch {
+        args.push("--delete-branch");
+    }
+    let out = gh(&args).map(last_line);
+    forget(repo);
+    out
+}
+
+/// `action` is close or reopen; `kind` is pr or issue.
+pub fn set_state(repo: &Path, slug: &str, kind: &str, number: u32, action: &str) -> Result<String, String> {
+    let out = gh(&[kind, action, &number.to_string(), "-R", slug]).map(last_line);
+    forget(repo);
+    out
+}
+
+/// `event` is approve, request-changes or comment.
+pub fn review(slug: &str, number: u32, event: &str, body: &str) -> Result<String, String> {
+    let flag = format!("--{event}");
+    let n = number.to_string();
+    let mut args = vec!["pr", "review", &n, "-R", slug, &flag];
+    if !body.is_empty() {
+        args.extend(["--body", body]);
+    }
+    gh(&args).map(last_line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

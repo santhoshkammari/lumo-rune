@@ -390,7 +390,12 @@ struct SlackMessageRow: View {
                 .padding(.top, compact ? 6 : 16)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    if showName && !compact { Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted) }
+                    if showName && !compact {
+                        HStack(spacing: 6) {
+                            Text(Mascot.of(message.author)).font(.system(size: 16))
+                            Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
+                        }
+                    }
                     MarkdownText(text: message.body).foregroundStyle(Slack.text)
                     if message.replies > 0 {
                         Label(Slackish.replies(message.replies), systemImage: "bubble.left")
@@ -463,5 +468,57 @@ extension View {
     /// The near-black Slack canvas behind a screen.
     func slackCanvas() -> some View {
         background(Slack.background.ignoresSafeArea())
+    }
+}
+
+/// Every agent gets its own little character, picked from its handle so it never changes.
+enum Mascot {
+    static let cast = ["🐱", "🦊", "🐼", "🐸", "🐨", "🐙", "🐧", "🐰", "🐵", "🦝", "🐯", "🐻", "🦄", "🐳", "🐝", "🦖"]
+
+    static func of(_ handle: String) -> String {
+        if handle == "lumo" { return "🦉" }
+        // djb2: stable across launches, unlike hashValue.
+        let h = handle.lowercased().unicodeScalars.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1.value) }
+        return cast[Int(h % UInt64(cast.count))]
+    }
+}
+
+/// While an agent works, its character climbs up behind the message box like a cat on a wall,
+/// sways and looks around, with a small "on it" bubble.
+struct PeekingAgent: View {
+    let handle: String
+    let name: String
+    @State private var up = false
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Text(Mascot.of(handle))
+                .font(.system(size: 38))
+                .phaseAnimator([0, 1, 2, 3, 4, 5]) { face, phase in
+                    face
+                        .rotationEffect(.degrees([0, -12, 0, 12, 0, 0][phase]), anchor: .bottom)
+                        .offset(y: [0, -3, 0, -3, -9, 0][phase])
+                        .scaleEffect(x: phase == 2 ? -1 : 1)
+                } animation: { phase in
+                    phase == 4 ? .spring(duration: 0.3, bounce: 0.6) : .easeInOut(duration: 0.5)
+                }
+                .offset(y: up ? 10 : 56)
+            HStack(spacing: 4) {
+                Text("\(name) is on it").font(.caption.weight(.semibold)).foregroundStyle(Slack.strong)
+                Image(systemName: "ellipsis").font(.caption.weight(.bold)).foregroundStyle(Slack.muted)
+                    .symbolEffect(.variableColor.iterative, options: .repeating)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.bottom, 14)
+            .opacity(up ? 1 : 0)
+            .scaleEffect(up ? 1 : 0.6, anchor: .bottomLeading)
+            Spacer(minLength: 0)
+        }
+        .frame(height: 52, alignment: .bottom)
+        .clipped()
+        .padding(.leading, 30)
+        .onAppear { withAnimation(.spring(duration: 0.55, bounce: 0.45).delay(0.05)) { up = true } }
+        .accessibilityLabel("\(name) is working")
     }
 }

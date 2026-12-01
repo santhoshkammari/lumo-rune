@@ -58,6 +58,7 @@ struct PRsView: View {
     @State private var loaded = false
     @State private var error: String?
     @State private var creating = false
+    @State private var filing = false
     @FocusState private var searching: Bool
 
     static let sources = [("local", "Local", "laptopcomputer"), ("github", "GitHub", "arrow.triangle.pull"), ("issues", "Issues", "smallcircle.filled.circle")]
@@ -120,9 +121,15 @@ struct PRsView: View {
         .navigationDestination(for: FilePatch.self) { FilePatchView(file: $0) }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
         .toolbar(.hidden, for: .tabBar)
-        .sheet(isPresented: $creating) { NewPRView { Task { await load(force: true) } } }
+        .sheet(isPresented: $creating) {
+            NewPRView(github: remote?.github, onGitHub: source == "github") { onGitHub in
+                if onGitHub { source = "github" }
+                Task { await load(force: true) }
+            }
+        }
+        .sheet(isPresented: $filing) { NewIssueView { Task { await load(force: true) } } }
         .refreshable { await load(force: true) }
-        .task(id: model.repo) { remote = nil; loaded = false; await load() }
+        .task(id: model.repo) { remote = nil; local = []; loaded = false; await load() }
         .onChange(of: source) { loaded = false; Task { await load() } }
     }
 
@@ -131,6 +138,7 @@ struct PRsView: View {
         VStack(spacing: 8) {
             if !searching {
                 HStack(spacing: 8) {
+                    RepoChip()
                     let s = Self.sources.first { $0.0 == source } ?? Self.sources[0]
                     DropChip(title: s.1, symbol: s.2, on: true) {
                         Picker("Source", selection: $source) {
@@ -158,12 +166,16 @@ struct PRsView: View {
                 }
                 .padding(.horizontal, 14).frame(height: 44)
                 .glassEffect(.regular, in: .capsule)
-                if source == "local" {
-                    Button("New pull request", systemImage: "plus") { creating = true }
-                        .labelStyle(.iconOnly).font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
+                Button(source == "issues" ? "New issue" : "New pull request", systemImage: "plus") {
+                    if source == "issues" { filing = true; return }
+                    Task {
+                        if remote == nil { remote = try? await model.lumo.get("/api/github", ["repo": model.repo]) }
+                        creating = true
+                    }
                 }
+                .labelStyle(.iconOnly).font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
+                .frame(width: 44, height: 44)
+                .glassEffect(.regular.interactive(), in: .circle)
             }
         }
         .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
@@ -202,6 +214,24 @@ struct DropChip<Content: View>: View {
                 Image(systemName: "chevron.down").font(.caption2.weight(.bold))
             }
             .foregroundStyle(on ? Slack.strong : Slack.muted)
+            .padding(.horizontal, 12).frame(height: 34)
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
+    }
+}
+
+/// The repo you're in, as a drop-down chip: switch folders without leaving the screen.
+struct RepoChip: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        RepoMenu {
+            HStack(spacing: 5) {
+                Image(systemName: "folder").font(.footnote.weight(.semibold))
+                Text(model.repoName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+            }
+            .foregroundStyle(Slack.strong)
             .padding(.horizontal, 12).frame(height: 34)
             .glassEffect(.regular.interactive(), in: .capsule)
         }
@@ -255,6 +285,10 @@ struct PRDetailView: View {
     @State private var error: String?
     @State private var draft = ""
     @State private var confirmMerge = false
+    @State private var reviewing: String?
+    @State private var reviewNote = ""
+    @State private var toast: String?
+    @State private var busy = false
     @FocusState private var focused: Bool
 
     init(info: PRInfo) {
@@ -282,7 +316,28 @@ struct PRDetailView: View {
             ToolbarItem(placement: .topBarTrailing) { actions }
         }
         .confirmationDialog("Merge \(info.head) into \(info.base)?", isPresented: $confirmMerge, titleVisibility: .visible) {
-            Button("Merge") { Task { await act("merge", [:], then: "merged") } }
+            if info.kind == .local {
+                Button("Merge") { Task { await act("merge", [:], then: "merged") } }
+            } else {
+                Button("Create a merge commit") { Task { await gh("pr/\(info.number)/merge", ["method": "merge"], then: "merged", "Merged") } }
+                Button("Squash and merge") { Task { await gh("pr/\(info.number)/merge", ["method": "squash"], then: "merged", "Squashed and merged") } }
+                Button("Rebase and merge") { Task { await gh("pr/\(info.number)/merge", ["method": "rebase"], then: "merged", "Rebased and merged") } }
+                Button("Squash, merge and delete branch") {
+                    Task { await gh("pr/\(info.number)/merge", ["method": "squash", "delete": "true"], then: "merged", "Merged, branch deleted") }
+                }
+            }
+        }
+        .alert(reviewing == "approve" ? "Approve" : "Request changes", isPresented: Binding(get: { reviewing != nil }, set: { if !$0 { reviewing = nil } })) {
+            TextField(reviewing == "approve" ? "Optional note" : "What needs to change?", text: $reviewNote, axis: .vertical)
+            Button("Cancel", role: .cancel) { reviewNote = "" }
+            Button(reviewing == "approve" ? "Approve" : "Request changes") {
+                let event = reviewing ?? "approve", note = reviewNote
+                reviewNote = ""
+                Task { await gh("pr/\(info.number)/review", ["event": event, "body": note], then: nil, event == "approve" ? "Approved" : "Changes requested") }
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let toast { Toast(text: toast) { self.toast = nil }.padding(.top, 4) }
         }
         .task {
             guard info.isPR else { return }
@@ -309,10 +364,28 @@ struct PRDetailView: View {
                     Button("Reopen", systemImage: "arrow.uturn.backward") { Task { await act("status", ["status": "open"], then: "open") } }
                 }
             }
-        } else if let url = URL(string: info.url) {
+        } else {
             Menu("Actions", systemImage: "ellipsis") {
-                Link(destination: url) { Label("Open on GitHub", systemImage: "safari") }
-                ShareLink(item: url)
+                if info.isPR && state == "open" {
+                    Button("Merge…", systemImage: "arrow.triangle.merge") { confirmMerge = true }
+                    Button("Approve", systemImage: "checkmark.seal") { reviewing = "approve" }
+                    Button("Request changes", systemImage: "exclamationmark.bubble") { reviewing = "request-changes" }
+                }
+                let kind = info.isPR ? "pr" : "issue"
+                if state == "open" {
+                    Button("Close", systemImage: "xmark.circle", role: .destructive) {
+                        Task { await gh("\(kind)/\(info.number)/state", ["action": "close"], then: "closed", "Closed") }
+                    }
+                } else if state == "closed" {
+                    Button("Reopen", systemImage: "arrow.uturn.backward") {
+                        Task { await gh("\(kind)/\(info.number)/state", ["action": "reopen"], then: "open", "Reopened") }
+                    }
+                }
+                if let url = URL(string: info.url), !info.url.isEmpty {
+                    Divider()
+                    Link(destination: url) { Label("Open on GitHub", systemImage: "safari") }
+                    ShareLink(item: url)
+                }
             }
         }
     }
@@ -337,17 +410,33 @@ struct PRDetailView: View {
             }
             if !info.body.isEmpty { MarkdownText(text: info.body).foregroundStyle(Slack.text).padding(.top, 4) }
             if info.isPR { filesRow }
-            if info.kind == .local && state == "open" {
+            if info.isPR && state == "open" {
                 Button { confirmMerge = true } label: {
-                    Label("Merge into \(info.base)", systemImage: "arrow.triangle.merge")
+                    Label(busy ? "Working…" : "Merge into \(info.base)", systemImage: "arrow.triangle.merge")
                         .font(.body.weight(.semibold)).foregroundStyle(Slack.onSend)
                         .frame(maxWidth: .infinity).frame(height: 46)
                         .background(Slack.send, in: .capsule)
                 }
                 .buttonStyle(.plain)
+                .disabled(busy)
+                if info.kind == .github {
+                    HStack(spacing: 8) {
+                        reviewButton("Approve", "checkmark.seal", "approve")
+                        reviewButton("Request changes", "exclamationmark.bubble", "request-changes")
+                    }
+                }
             }
         }
         .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
+    }
+
+    private func reviewButton(_ title: String, _ symbol: String, _ event: String) -> some View {
+        Button { reviewing = event } label: {
+            Label(title, systemImage: symbol).font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
+                .frame(maxWidth: .infinity).frame(height: 40)
+                .glassEffect(.regular.interactive(), in: .capsule)
+        }
+        .buttonStyle(.plain)
     }
 
     private func branch(_ name: String) -> some View {
@@ -410,6 +499,21 @@ struct PRDetailView: View {
         await load()
     }
 
+    /// A GitHub write through gh on the laptop; `next` is the new state, `done` the toast.
+    private func gh(_ path: String, _ body: [String: String], then next: String?, _ done: String) async {
+        busy = true
+        defer { busy = false }
+        do {
+            let _: Output = try await model.lumo.post("/api/github/\(path)", body.merging(["repo": model.repo]) { $1 })
+            if let next { withAnimation { state = next } }
+            toast = done
+            error = nil
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func act(_ action: String, _ body: [String: String], then next: String) async {
         do {
             try await model.lumo.run("/api/prs/\(info.number)/\(action)", body.merging(["repo": model.repo]) { $1 })
@@ -429,53 +533,96 @@ private extension PRInfo {
     }
 }
 
-/// Open a local PR: pick the branch to merge and where it goes.
+/// Open a PR, on GitHub or locally: pick or make the branch, where it goes, a title and a description.
 struct NewPRView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    let created: () -> Void
+    let github: String?
+    let created: (Bool) -> Void
+    @State private var onGitHub: Bool
     @State private var branches: [String] = []
     @State private var base = ""
     @State private var head = ""
     @State private var title = ""
+    @State private var details = ""
+    @State private var draft = false
+    @State private var naming = false
+    @State private var newBranch = ""
     @State private var busy = false
     @State private var error: String?
 
+    init(github: String?, onGitHub: Bool, created: @escaping (Bool) -> Void) {
+        self.github = github
+        self.created = created
+        _onGitHub = State(initialValue: onGitHub && github != nil)
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                TextField("Title (defaults to the branch)", text: $title, axis: .vertical)
-                    .font(.title3.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1...3)
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    .glassEffect(.regular, in: .rect(cornerRadius: 18))
-                HStack(spacing: 8) {
-                    pick("Merge", $head)
-                    Image(systemName: "arrow.right").font(.footnote.weight(.bold)).foregroundStyle(Slack.muted)
-                    pick("Into", $base)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let github {
+                        Picker("Where", selection: $onGitHub) {
+                            Text("GitHub").tag(true)
+                            Text("Local").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        Text(onGitHub ? "Pushes \(head.isEmpty ? "the branch" : head) and opens the PR on \(github)." : "A PR that lives in Lumo only; merge it from here.")
+                            .font(.footnote).foregroundStyle(Slack.muted)
+                    }
+                    HStack(spacing: 8) {
+                        pick("Merge", $head)
+                        Image(systemName: "arrow.right").font(.footnote.weight(.bold)).foregroundStyle(Slack.muted)
+                        pick("Into", $base)
+                    }
+                    Button { naming = true } label: {
+                        Label("New branch from \(base.isEmpty ? "HEAD" : base)", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
+                            .padding(.horizontal, 14).frame(height: 36)
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    TextField("Title (defaults to the branch)", text: $title, axis: .vertical)
+                        .font(.title3.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1...3)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                    if onGitHub {
+                        TextField("Description (markdown)", text: $details, axis: .vertical)
+                            .foregroundStyle(Slack.strong).lineLimit(4...12)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                        Toggle("Draft", isOn: $draft).tint(.gray).foregroundStyle(Slack.strong)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                    }
+                    if let error { ErrorPill(text: error) }
                 }
-                Text("Merges \(head.isEmpty ? "…" : head) into \(base.isEmpty ? "…" : base) in \(model.repoName).")
-                    .font(.footnote).foregroundStyle(Slack.muted)
-                if let error { ErrorPill(text: error) }
-                Spacer()
+                .padding(16)
             }
-            .padding(16)
+            .scrollDismissesKeyboard(.interactively)
             .slackCanvas()
             .navigationTitle("New pull request")
+            .navigationSubtitle(model.repoName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create", systemImage: "checkmark") { Task { await create() } }
-                        .disabled(base.isEmpty || head.isEmpty || base == head || busy)
+                    if busy { ProgressView() } else {
+                        Button("Create", systemImage: "checkmark") { Task { await create() } }
+                            .disabled(base.isEmpty || head.isEmpty || base == head)
+                    }
                 }
             }
-            .task {
-                branches = (try? await model.lumo.get("/api/branches", ["repo": model.repo])) ?? []
-                base = branches.first { $0 == "main" || $0 == "master" } ?? branches.first ?? ""
-                head = branches.first { $0 != base } ?? ""
+            .alert("New branch", isPresented: $naming) {
+                TextField("feature/name", text: $newBranch).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Cancel", role: .cancel) { newBranch = "" }
+                Button("Create") { Task { await makeBranch() } }
+            } message: {
+                Text("Made from \(base.isEmpty ? "HEAD" : base). Commit to it from Code.")
             }
+            .task { await loadBranches() }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
     }
 
     private func pick(_ label: String, _ value: Binding<String>) -> some View {
@@ -493,11 +640,92 @@ struct NewPRView: View {
         }
     }
 
+    private func loadBranches() async {
+        branches = (try? await model.lumo.get("/api/branches", ["repo": model.repo])) ?? []
+        if !branches.contains(base) { base = branches.first { $0 == "main" || $0 == "master" } ?? branches.first ?? "" }
+        if !branches.contains(head) || head == base { head = branches.first { $0 != base } ?? "" }
+    }
+
+    private func makeBranch() async {
+        let name = newBranch.trimmingCharacters(in: .whitespaces)
+        newBranch = ""
+        guard !name.isEmpty else { return }
+        do {
+            try await model.lumo.run("/api/branches", ["repo": model.repo, "name": name, "from": base])
+            await loadBranches()
+            head = name
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func create() async {
         busy = true
         defer { busy = false }
         do {
-            let _: LocalPR = try await model.lumo.post("/api/prs", ["repo": model.repo, "source": head, "target": base, "title": title])
+            if onGitHub {
+                let _: Output = try await model.lumo.post("/api/github/prs", [
+                    "repo": model.repo, "head": head, "base": base, "title": title, "body": details, "draft": draft ? "true" : "false",
+                ])
+            } else {
+                let _: LocalPR = try await model.lumo.post("/api/prs", ["repo": model.repo, "source": head, "target": base, "title": title])
+            }
+            created(onGitHub)
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+/// File a GitHub issue from the phone.
+struct NewIssueView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let created: () -> Void
+    @State private var title = ""
+    @State private var details = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                TextField("Title", text: $title, axis: .vertical)
+                    .font(.title3.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1...3)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                TextField("Description (markdown)", text: $details, axis: .vertical)
+                    .foregroundStyle(Slack.strong).lineLimit(5...14)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                if let error { ErrorPill(text: error) }
+                Spacer()
+            }
+            .padding(16)
+            .slackCanvas()
+            .navigationTitle("New issue")
+            .navigationSubtitle(model.repoName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy { ProgressView() } else {
+                        Button("Create", systemImage: "checkmark") { Task { await create() } }
+                            .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+
+    private func create() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let _: Output = try await model.lumo.post("/api/github/issues", ["repo": model.repo, "title": title, "body": details])
             created()
             dismiss()
         } catch {

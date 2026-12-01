@@ -396,6 +396,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "repos"]) => code::repos(),
         ("GET", ["api", "worktrees"]) => code::worktrees(req)?,
         ("GET", ["api", "branches"]) => code::branches(req)?,
+        ("POST", ["api", "branches"]) => code::create_branch(req)?,
         ("GET", ["api", "changes"]) => code::changes(req)?,
         ("GET", ["api", "diff"]) => code::file_diff(req)?,
         ("POST", ["api", "stage"]) => code::stage(req, true)?,
@@ -415,6 +416,11 @@ fn route(req: &Request) -> Result<Response, Response> {
 
         // GitHub
         ("GET", ["api", "github"]) => code::github(req)?,
+        ("POST", ["api", "github", "prs"]) => code::github_create_pr(req)?,
+        ("POST", ["api", "github", "issues"]) => code::github_create_issue(req)?,
+        ("POST", ["api", "github", "pr", n, "merge"]) => code::github_merge(req, id(n)? as u32)?,
+        ("POST", ["api", "github", "pr", n, "review"]) => code::github_review(req, id(n)? as u32)?,
+        ("POST", ["api", "github", kind, n, "state"]) => code::github_state(req, kind, id(n)? as u32)?,
         ("GET", ["api", "github", "pr", n, "diff"]) => code::github_diff(req, id(n)? as u32)?,
         ("GET", ["api", "github", kind, n, "comments"]) => code::github_comments(req, kind, id(n)? as u32)?,
         ("POST", ["api", "github", kind, n, "comments"]) => code::github_comment(req, kind, id(n)? as u32)?,

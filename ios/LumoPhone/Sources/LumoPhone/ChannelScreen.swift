@@ -15,6 +15,12 @@ struct SlackThread<Header: View>: View {
     let send: (String) -> Void
     @ViewBuilder var header: () -> Header
     @State private var scroll = ScrollPosition(edge: .bottom)
+    @Environment(AppModel.self) private var model
+
+    static func name(_ handle: String, _ model: AppModel) -> String {
+        if handle == "lumo" { return "Lumo" }
+        return model.member(handle).map { $0.display.isEmpty ? $0.handle : $0.display } ?? handle
+    }
 
     var body: some View {
         let days = Slackish.daySeparators(messages.map(\.at))
@@ -33,10 +39,13 @@ struct SlackThread<Header: View>: View {
                         && Slackish.continues(prevAuthor: prev?.author, prevAt: prev?.at ?? 0, author: m.author, at: m.at),
                         showName: !inChannel.isEmpty)
                         .opacity(m.id < 0 ? 0.6 : 1)
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.85, anchor: .bottomTrailing)).combined(with: .opacity),
+                            removal: .opacity))
                 }
-                if let waiting { WorkingRow(handle: waiting) }
                 Color.clear.frame(height: 10)
             }
+            .animation(.spring(duration: 0.4, bounce: 0.25), value: messages.last?.id)
         }
         .scrollPosition($scroll)
         .defaultScrollAnchor(.bottom)
@@ -50,31 +59,18 @@ struct SlackThread<Header: View>: View {
             if on { withAnimation(.snappy(duration: 0.2)) { scroll.scrollTo(edge: .bottom) } }
         }
         .slackCanvas()
+        .animation(.spring(duration: 0.45, bounce: 0.3), value: waiting)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 6) {
-                if let error { ErrorPill(text: error) }
+            VStack(spacing: 0) {
+                if let error { ErrorPill(text: error).padding(.bottom, 6) }
+                if let waiting {
+                    PeekingAgent(handle: waiting, name: Self.name(waiting, model))
+                        .id(waiting)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
                 SlackComposer(placeholder: placeholder, draft: $draft, focused: focused, inChannel: inChannel, send: send)
             }
         }
-    }
-}
-
-/// "rbi is working…" under the last message while an agent replies.
-struct WorkingRow: View {
-    @Environment(AppModel.self) private var model
-    let handle: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Circle().fill(Slack.strong).frame(width: 10, height: 10)
-                .phaseAnimator([1.0, 0.35]) { c, o in c.opacity(o) } animation: { _ in .easeInOut(duration: 0.7) }
-            Text("\(handle == "lumo" ? "Lumo" : model.member(handle)?.display ?? handle) is working")
-                .font(.subheadline).foregroundStyle(Slack.muted)
-            Image(systemName: "ellipsis").font(.subheadline.weight(.bold)).foregroundStyle(Slack.muted)
-                .symbolEffect(.variableColor.iterative, options: .repeating)
-        }
-        .padding(.horizontal, 16).padding(.top, 12)
-        .transition(.opacity)
     }
 }
 
@@ -348,8 +344,9 @@ struct LumoChatScreen: View {
 
 // MARK: Composer
 
-/// Slack's composer. Collapsed: a capsule with "+", placeholder and mic. Focused: a box with the
-/// text on top and + / Aa / emoji / @ / slash tools under it, and a send button that turns green.
+/// The composer. Collapsed: a capsule with "+", placeholder and mic. Focused: a box with the text
+/// on top and engineer tools under it: @mention, code block, formatting, changed files, quick asks.
+/// Tools are plain buttons and inline trays (no menus), so the keyboard never drops mid-tap.
 struct SlackComposer: View {
     @Environment(AppModel.self) private var model
     let placeholder: String
@@ -358,20 +355,34 @@ struct SlackComposer: View {
     var inChannel: Set<String> = []
     let send: (String) -> Void
     @State private var tray: Tray?
+    @State private var files: [Change]?
 
-    enum Tray { case format, emoji }
+    enum Tray { case format, files, asks }
 
-    static let emoji = ["👍", "🙏", "✅", "👀", "🎉", "🔥", "🚀", "❤️", "😂", "🤔", "⚠️", "🐛"]
     static let commands = [("clear", "Clear this conversation's history")]
+    static let asks = [
+        ("Review", "Review the latest changes and list real bugs only."),
+        ("Fix tests", "Run the tests, fix what fails, and show the numbers."),
+        ("Explain", "Explain how this works, short and with file:line refs."),
+        ("Write tests", "Write tests for the latest change and run them."),
+        ("Open PR", "Commit the work on a branch and open a PR."),
+        ("Status", "Where are you? Result first, then what's left."),
+    ]
 
-    private var expanded: Bool { focused.wrappedValue || !draft.isEmpty }
+    private var expanded: Bool { focused.wrappedValue || !draft.isEmpty || tray != nil }
 
     var body: some View {
         VStack(spacing: 8) {
             suggestions
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    if !expanded { plusMenu }
+                    if !expanded {
+                        Button { focused.wrappedValue = true; tray = .asks } label: {
+                            Image(systemName: "plus").font(.system(size: 19)).foregroundStyle(Slack.strong)
+                                .frame(width: 38, height: 38).background(Slack.line, in: .circle)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Quick asks")
+                    }
                     TextField(placeholder, text: $draft, axis: .vertical)
                         .lineLimit(1...8)
                         .focused(focused)
@@ -386,55 +397,39 @@ struct SlackComposer: View {
                     }
                 }
                 if expanded {
-                    if let tray { trayView(tray) }
+                    if let tray { trayView(tray).transition(.move(edge: .bottom).combined(with: .opacity)) }
                     tools
                 }
             }
             .padding(.horizontal, expanded ? 12 : 6)
             .padding(.vertical, expanded ? 12 : 6)
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: expanded ? 24 : 30))
+            .glassEffect(.regular, in: .rect(cornerRadius: expanded ? 24 : 30))
         }
         .padding(.horizontal, expanded ? 8 : 16)
         .padding(.bottom, 6)
         .animation(.snappy(duration: 0.18), value: expanded)
         .animation(.snappy(duration: 0.18), value: tray)
-    }
-
-    private var plusMenu: some View {
-        Menu {
-            Button("Mention someone", systemImage: "at") { insert("@") }
-            Button("Code block", systemImage: "chevron.left.forwardslash.chevron.right") { draft = Slackish.apply(.codeBlock, to: draft) }
-            Button("Slash command", systemImage: "slash.circle") { draft = "/"; focused.wrappedValue = true }
-        } label: {
-            Image(systemName: "plus").font(.system(size: 19, weight: .regular)).foregroundStyle(Slack.strong)
-                .frame(width: 38, height: 38)
-                .background(Slack.line, in: .circle)
-        }
-        .accessibilityLabel("Add")
+        .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { tray = nil } }
     }
 
     private var tools: some View {
-        HStack(spacing: 22) {
-            plusMenu
-            toolButton("textformat", "Formatting", on: tray == .format) { tray = tray == .format ? nil : .format }
-            toolButton("face.smiling", "Emoji", on: tray == .emoji) { tray = tray == .emoji ? nil : .emoji }
-            toolButton("at", "Mention", on: false) { insert("@") }
-            toolButton("square.slash", "Slash command", on: false) { if draft.isEmpty { draft = "/" } }
-                .opacity(draft.isEmpty ? 1 : 0.4)
+        HStack(spacing: 20) {
+            toolButton("at", "Mention", on: Slackish.mentionQuery(draft) != nil) { insert("@") }
+            toolButton("chevron.left.forwardslash.chevron.right", "Code block", on: false) {
+                draft = Slackish.apply(.codeBlock, to: draft); focused.wrappedValue = true
+            }
+            toolButton("textformat", "Formatting", on: tray == .format) { toggle(.format) }
+            toolButton("doc.text", "Changed files", on: tray == .files) { toggle(.files) }
+            toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
             Spacer()
-            Button {
-                let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard Slackish.canSend(text) else { return }
-                draft = ""
-                tray = nil
-                send(text)
-            } label: {
+            Button(action: submit) {
                 let ready = Slackish.canSend(draft)
-                Image(systemName: "paperplane.fill").font(.system(size: 17, weight: .semibold))
-                    .rotationEffect(.degrees(45)).offset(x: -1)
+                Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold))
                     .foregroundStyle(ready ? Slack.onSend : Slack.muted.opacity(0.6))
-                    .frame(width: 40, height: 40)
-                    .background(ready ? Slack.send : .clear, in: .circle)
+                    .frame(width: 38, height: 38)
+                    .background(ready ? Slack.send : Slack.line, in: .circle)
+                    .scaleEffect(ready ? 1 : 0.9)
+                    .animation(.spring(duration: 0.25, bounce: 0.5), value: ready)
             }
             .buttonStyle(.plain)
             .disabled(!Slackish.canSend(draft))
@@ -442,12 +437,41 @@ struct SlackComposer: View {
         }
     }
 
+    private func submit() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Slackish.canSend(text) else { return }
+        tray = nil
+        draft = ""
+        // A vertical TextField can keep its text while the keyboard still holds a prediction or
+        // dictation; clear again on the next run loop so the box is really empty.
+        Task { @MainActor in draft = "" }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        send(text)
+    }
+
+    private func toggle(_ t: Tray) {
+        tray = tray == t ? nil : t
+        if tray == .files && files == nil { Task { await loadFiles() } }
+    }
+
     private func toolButton(_ symbol: String, _ label: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
-            Image(systemName: symbol).font(.system(size: 21)).foregroundStyle(on ? Slack.strong : Slack.muted).frame(width: 30, height: 34)
+            Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(on ? Slack.strong : Slack.muted)
+                .frame(width: 30, height: 34).contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    private func chip(_ title: String, symbol: String? = nil, _ tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 5) {
+                if let symbol { Image(systemName: symbol).font(.caption.weight(.semibold)) }
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+            }
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(Slack.line, in: .capsule)
+        }
     }
 
     @ViewBuilder private func trayView(_ t: Tray) -> some View {
@@ -458,12 +482,23 @@ struct SlackComposer: View {
                     ForEach([(Slackish.Format.bold, "bold"), (.italic, "italic"), (.strike, "strikethrough"), (.code, "chevron.left.forwardslash.chevron.right"),
                              (.codeBlock, "curlybraces"), (.quote, "text.quote")], id: \.0) { f, symbol in
                         Button { draft = Slackish.apply(f, to: draft) } label: {
-                            Image(systemName: symbol).frame(width: 36, height: 32).background(Slack.line, in: .rect(cornerRadius: 8))
+                            Image(systemName: symbol).frame(width: 38, height: 32).background(Slack.line, in: .rect(cornerRadius: 8))
                         }
                     }
-                case .emoji:
-                    ForEach(Self.emoji, id: \.self) { e in
-                        Button { draft += e } label: { Text(e).font(.title2).frame(width: 38, height: 34) }
+                case .files:
+                    if let files {
+                        if files.isEmpty {
+                            Text("No changed files in \(model.repoName)").font(.subheadline).foregroundStyle(Slack.muted)
+                        }
+                        ForEach(files) { f in
+                            chip((f.path as NSString).lastPathComponent, symbol: "doc") { insert("`\(f.path)`") }
+                        }
+                    } else {
+                        ProgressView().padding(.horizontal, 8)
+                    }
+                case .asks:
+                    ForEach(Self.asks, id: \.0) { title, text in
+                        chip(title) { insert(text) }
                     }
                 }
             }
@@ -471,6 +506,10 @@ struct SlackComposer: View {
             .foregroundStyle(Slack.strong)
         }
         .scrollIndicators(.hidden)
+    }
+
+    private func loadFiles() async {
+        files = (try? await model.lumo.get("/api/changes", ["repo": model.repo])) ?? []
     }
 
     /// @mention list or slash commands above the composer.
@@ -496,7 +535,7 @@ struct SlackComposer: View {
                     ForEach(list, id: \.0) { cmd, help in
                         Button { draft = "/\(cmd)" } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: "square.slash").font(.title3).foregroundStyle(Slack.muted).frame(width: 30)
+                                Image(systemName: "slash.circle").font(.title3).foregroundStyle(Slack.muted).frame(width: 30)
                                 Text("/\(cmd)").font(.body.weight(.bold))
                                 Text(help).font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
                                 Spacer()
@@ -517,9 +556,12 @@ struct SlackComposer: View {
         let m = model.member(h)
         let isMe = h == model.meHandle
         return HStack(spacing: 12) {
-            PersonAvatar(handle: h, size: 30)
+            if m?.kind == "agent" || h == "lumo" {
+                Text(Mascot.of(h)).font(.system(size: 22)).frame(width: 30, height: 30)
+            } else {
+                PersonAvatar(handle: h, size: 30)
+            }
             Text(m.map { $0.display.isEmpty ? $0.handle : $0.display } ?? h).font(.body.weight(.bold)).foregroundStyle(Slack.strong).lineLimit(1)
-            if m?.kind == "agent" { TypeBadge(text: "Agent") }
             Text(isMe ? "you" : "@\(h)").font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
             Spacer(minLength: 4)
             if !inChannel.isEmpty && !inChannel.contains(h) && !isMe {
