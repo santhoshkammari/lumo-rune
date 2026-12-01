@@ -68,11 +68,6 @@ struct DMsView: View {
                 }
             }
             .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
-            .onChange(of: model.go, initial: true) { _, route in
-                guard let route else { return }
-                path = NavigationPath([route])
-                model.go = nil
-            }
         }
     }
 
@@ -210,15 +205,8 @@ struct MoreView: View {
     @State private var composing = false
 
     private let rows: [(Route, String, Color, String, String)] = [
-        (.activity, "bell", .orange, "Activity", "Mentions, replies and threads"),
-        (.code, "chevron.left.forwardslash.chevron.right", .blue, "Code", "Changes, diffs, commit and push"),
-        (.prs, "arrow.triangle.pull", .green, "Pull requests", "Local and GitHub PRs"),
-        (.sessions, "bolt.horizontal.circle", .pink, "Sessions", "Agent sessions working now"),
         (.agents, "person.2", .purple, "Agents", "Add and tune your teammates"),
         (.skills, "bookmark", .teal, "Skills", "What your agents know how to do"),
-        (.usage, "gauge.with.needle", .indigo, "AI usage", "Limits and spend"),
-        (.fuel, "fuelpump", .red, "Fuel", "Your energy for the day"),
-        (.chat, "sparkles", .mint, "Lumo chat", "Ask Lumo anything"),
         (.connections, "server.rack", .gray, "Workspaces", "Laptops this phone connects to"),
     ]
 

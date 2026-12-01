@@ -8,7 +8,7 @@ struct WorkspaceDrawer: View {
     @State private var preferences = false
     @State private var help = false
 
-    /// The screens you open every day; setup screens (agents, skills, workspaces) stay in More.
+    /// The screens you open every day; only setup screens (agents, skills, workspaces) stay in More.
     private let shortcuts: [(Route, String, String)] = [
         (.chat, "sparkles", "Lumo chat"),
         (.sessions, "bolt.horizontal.circle", "Sessions"),
@@ -71,11 +71,15 @@ struct WorkspaceDrawer: View {
             .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 8)
     }
 
-    /// Opens a screen on the More tab and closes the sidebar.
+    /// Closes the sidebar and pushes the screen onto Home, where the sidebar lives.
     private func jump(_ route: Route) {
-        model.tab = "more"
+        model.tab = "home"
         model.go = route
-        withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
+        // Let the screen land under the sidebar first, then slide the sidebar away over it.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
+        }
     }
 
     private func row(_ c: Connection) -> some View {
