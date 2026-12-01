@@ -61,6 +61,8 @@ pub struct Catalog {
     pub models: Vec<(ModelRef, String)>,
     /// Reasoning efforts per "provider/model".
     pub efforts: std::collections::HashMap<String, Vec<String>>,
+    /// Native inputs (image, pdf) per "provider/model" for the drop overlay's label.
+    pub inputs: std::collections::HashMap<String, Vec<String>>,
 }
 
 pub fn load_catalog(server: Server) -> Catalog {
@@ -81,7 +83,11 @@ pub fn load_catalog(server: Server) -> Catalog {
         .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
             m["variants"].as_array().map(|a| a.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()))
         .collect();
-    Catalog { agents, models, efforts }
+    let inputs = model_list.iter()
+        .map(|m| (format!("{}/{}", m["providerID"].as_str().unwrap_or(""), m["modelID"].as_str().or(m["id"].as_str()).unwrap_or("")),
+            m["capabilities"]["input"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()))
+        .collect();
+    Catalog { agents, models, efforts, inputs }
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
@@ -619,6 +625,14 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         let Some(m) = self.current().map(|c| c.model.clone()).filter(|m| !m.id.is_empty()) else { return "Default model".into() };
         let name = self.catalog.models.iter().find(|x| x.0.id == m.id && x.0.provider == m.provider).map(|x| x.1.clone()).unwrap_or(m.id.clone());
         format!("{} / {name}", m.provider)
+    }
+
+    /// What the selected model reads natively besides text: the drop overlay's hint.
+    pub fn attachment_input(&self) -> opencode_kit::model::AttachmentInput {
+        let Some(m) = self.current().map(|c| c.model.clone()) else { return Default::default() };
+        let inputs = self.catalog.inputs.get(&format!("{}/{}", m.provider, m.id));
+        let has = |kind: &str| inputs.is_some_and(|v| v.iter().any(|i| i == kind));
+        opencode_kit::model::AttachmentInput { image: has("image"), pdf: has("pdf") }
     }
 
     /// The open session's model efforts, and the one it runs with ("" = default).
