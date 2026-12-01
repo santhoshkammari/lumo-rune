@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
+use rune::{Color, Cx, El, Icon, Key, KeyEvent, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
 pub(crate) mod space_view;
@@ -1203,6 +1203,18 @@ fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
     let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; @agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: @fix work on this" };
     let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
+        .on_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| {
+            if (e.key == Key::Escape || ((e.mods.cmd || e.mods.ctrl) && e.is_command('g')))
+                && !tx.key_repeat()
+                && s.talk_draft.text.trim().is_empty()
+                && s.talk_busy()
+            {
+                s.stop_talk();
+                tx.instant();
+                return true;
+            }
+            false
+        })
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
     let at = chat_tool("@", "Tag an agent", "talk-tag".into(), k, |s: &mut State| {
         let n = s.talk_draft.text.len();
