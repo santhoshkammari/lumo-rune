@@ -106,6 +106,23 @@ impl Response {
 }
 
 /// A random DNS label so the public URL cannot be guessed from the tunnel hostname.
+/// The tunnel route, kept in `serve.route` beside the token: a fresh random route on every start
+/// would give the phone a new URL each time the server restarts.
+fn saved_route() -> String {
+    let path = token_path().with_file_name("serve.route");
+    let saved = std::fs::read_to_string(&path).unwrap_or_default().trim().to_string();
+    if valid_route(&saved) {
+        return saved;
+    }
+    let route = route_name();
+    let _ = std::fs::write(&path, &route);
+    route
+}
+
+fn valid_route(r: &str) -> bool {
+    r.len() == 21 && r.starts_with("lumo-") && r[5..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn route_name() -> String {
     let mut bytes = [0u8; 8];
     if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
@@ -125,7 +142,7 @@ fn public_url(route: &str, hostname: &str) -> String {
 /// the bridge is ready. The tunnel lives on a dedicated thread for the rest of the process: TLS
 /// terminates there, and the hosted relay forwards visitors to the loopback listener over WSS.
 fn start_remote(port: u16) -> Result<String, String> {
-    let route = route_name();
+    let route = saved_route();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("lumo-tunnel".into()).spawn(move || {
         let started = (|| -> Result<(tokio::runtime::Runtime, opentunnel::Tunnel, String), String> {
@@ -434,6 +451,7 @@ mod tests {
         assert!(route.starts_with("lumo-"));
         assert_eq!(route.len(), 21);
         assert!(route[5..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert!(valid_route(&route) && !valid_route("lumo-xyz") && !valid_route(""));
         assert_eq!(public_url(&route, "abc.opentunnel.xyz"), format!("https://{route}.abc.opentunnel.xyz"));
     }
 
