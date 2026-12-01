@@ -1,7 +1,9 @@
 //! Conversations: a pull request's (or the assistant chat's) comments, kept as JSON files, and
 //! agent turns that answer a `@handle` tag with full context through `opencode run`.
 
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -37,12 +39,76 @@ pub fn load(dir: &Path, key: &str) -> Vec<Note> {
     }).collect()).unwrap_or_default()
 }
 
+const LOCK_STALE: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(10);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTEXT_WINDOW: usize = 50;
+
+struct FileLock {
+    path: PathBuf,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_age(path: &Path) -> Option<Duration> {
+    std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+fn wait_for_lock(path: &Path, started: Instant) -> Result<(), String> {
+    if lock_age(path).is_some_and(|age| age > LOCK_STALE) {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    if started.elapsed() > LOCK_TIMEOUT {
+        return Err("conversation is busy".into());
+    }
+    std::thread::sleep(LOCK_POLL);
+    Ok(())
+}
+
+/// create_new is atomic across processes, so desktop and server cannot write at once.
+fn acquire_lock(dir: &Path, key: &str) -> Result<FileLock, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{key}.lock"));
+    let started = Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut guard) => {
+                let _ = write!(guard, "{}", std::process::id());
+                return Ok(FileLock { path });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => wait_for_lock(&path, started)?,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn write_notes(dir: &Path, key: &str, notes: &[Note]) -> Result<(), String> {
+    let values: Vec<Value> = notes
+        .iter()
+        .map(|n| json!({ "author": n.author, "body": n.body, "at": n.at }))
+        .collect();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, Value::Array(values).to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, file(dir, key)).map_err(|e| e.to_string())
+}
+
+/// Bounded slice of a conversation for a model prompt, ending at the newest note.
+fn context_window(notes: &[Note], since: usize) -> &[Note] {
+    let start = since.max(notes.len().saturating_sub(CONTEXT_WINDOW)).min(notes.len());
+    &notes[start..]
+}
+
 pub fn add(dir: &Path, key: &str, author: &str, body: &str) -> Result<Vec<Note>, String> {
+    let _lock = acquire_lock(dir, key)?;
     let mut notes = load(dir, key);
     notes.push(Note { author: author.into(), body: body.into(), at: now() });
-    let v: Vec<Value> = notes.iter().map(|n| json!({ "author": n.author, "body": n.body, "at": n.at })).collect();
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(file(dir, key), Value::Array(v).to_string()).map_err(|e| e.to_string())?;
+    write_notes(dir, key, &notes)?;
     Ok(notes)
 }
 
@@ -86,12 +152,15 @@ fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str
     let skey = format!("{key}|{}", agent.handle);
     let session = if fresh { None } else { all[&skey].as_str().map(String::from) };
     let since = if fresh { 0 } else { notes.iter().rposition(|n| n.author == agent.handle).map(|i| i + 1).unwrap_or(0) };
-    let talk: Vec<String> = notes[since..].iter().map(|n| format!("@{}: {}", n.author, n.body)).collect();
+    let talk: Vec<String> = context_window(&notes, since)
+        .iter()
+        .map(|n| format!("@{}: {}", n.author, n.body))
+        .collect();
     let place = if fresh { "thread" } else { "conversation" };
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!("You are @{} ({}). {}\n\n{context}\n\nYou were tagged in this {place}. Do the work asked, then reply in plain text; your whole reply is posted back into the {place}.{}\n\n", agent.handle, agent.display, agent.persona,
-            if fresh { " This is a new session: the whole thread so far follows." } else { "" }));
+            if fresh { " This is a new session: the latest notes follow." } else { "" }));
     } else {
         prompt.push_str(&format!("{context}\n\n"));
     }

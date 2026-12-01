@@ -23,3 +23,9 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664be
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

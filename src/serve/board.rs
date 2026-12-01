@@ -54,12 +54,19 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
     };
     let id = work::post(channel, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
     if !work::board_service_up() {
-        for handle in work::targets(&board, &ch, &body) {
-            std::thread::spawn(move || {
-                if let Err(e) = work::run_agent(&handle, channel, &work::TurnDeps::production()) {
-                    let _ = work::post(channel, &handle, &format!("⚠️ my turn failed: {e}"));
-                }
-            });
+        // Same chain as the desktop composer: record when each turn began, then wake the
+        // agents a reply tags. Without the turn-start record, chained agents never fire.
+        let deps = work::TurnDeps::production();
+        let mut started = std::collections::HashMap::new();
+        let mut running = Vec::new();
+        let targets = work::targets(&board, &ch, &body);
+        for handle in &targets {
+            work::mark_turn_start(&mut started, &deps.board_db, handle, channel);
+            running.push((handle.clone(), channel));
+        }
+        for handle in targets {
+            let (deps, started, running) = (deps.clone(), started.clone(), running.clone());
+            std::thread::spawn(move || work::run_turn_chain(handle, channel, deps, started, running));
         }
     }
     Ok(Response::ok(json!({ "id": id })))

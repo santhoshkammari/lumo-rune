@@ -1,7 +1,9 @@
 //! Thin wrappers over the `git` CLI: worktrees, branches and status.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -19,6 +21,30 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+/// Git stdout even on exit 1, which --no-index uses to mean files differ.
+fn git_ok_1(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|e| e.to_string())?;
+    if out.status.success() || out.status.code() == Some(1) {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Count porcelain entries from raw bytes; no String allocation for the full output.
+fn status_count(path: &Path) -> Result<usize, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout.split(|&b| b == b'\n').filter(|line| !line.is_empty()).count())
 }
 
 pub fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
@@ -43,19 +69,75 @@ pub fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
 
 pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
     let mut list = parse_worktrees(&git(repo, &["worktree", "list", "--porcelain"])?);
-    for wt in list.iter_mut().filter(|w| !w.bare) {
-        wt.dirty = git(&wt.path, &["status", "--porcelain"]).map(|s| s.lines().count()).unwrap_or(0);
+    let targets: Vec<(usize, PathBuf)> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, wt)| !wt.bare)
+        .map(|(i, wt)| (i, wt.path.clone()))
+        .collect();
+    let counts: Vec<(usize, usize)> = std::thread::scope(|scope| {
+        let mut found = Vec::new();
+
+        for batch in targets.chunks(4) {
+            let spawned: Vec<_> = batch
+                .iter()
+                .map(|(index, path)| scope.spawn(move || (*index, status_count(path))))
+                .collect();
+
+            let ready = spawned
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .filter_map(|(index, result)| result.ok().map(|count| (index, count)));
+
+            found.extend(ready);
+        }
+        found
+    });
+    for (index, count) in counts {
+        list[index].dirty = count;
     }
     Ok(list)
 }
 
+/// Worktree that has `branch` checked out, without asking for per-worktree status.
+pub fn worktree_for_branch(repo: &Path, branch: &str) -> Result<PathBuf, String> {
+    let porcelain = git(repo, &["worktree", "list", "--porcelain"])?;
+    parse_worktrees(&porcelain)
+        .into_iter()
+        .find(|wt| wt.branch.as_deref() == Some(branch))
+        .map(|wt| wt.path)
+        .ok_or_else(|| format!("{branch} is not checked out in any worktree"))
+}
+
+static GIT_DIR_CACHE: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
+
+/// Forget cached git dirs, e.g. after a repo folder is renamed.
+pub fn invalidate() {
+    if let Ok(mut cache) = GIT_DIR_CACHE.lock() {
+        *cache = None;
+    }
+}
+
 pub fn git_dir(repo: &Path) -> Result<PathBuf, String> {
+    if let Ok(cache) = GIT_DIR_CACHE.lock() {
+        if let Some(dir) = cache.as_ref().and_then(|map| map.get(repo)) {
+            return Ok(dir.clone());
+        }
+    }
     let out = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    Ok(PathBuf::from(out.trim()))
+    let dir = PathBuf::from(out.trim());
+    if let Ok(mut cache) = GIT_DIR_CACHE.lock() {
+        cache.get_or_insert_with(HashMap::new).insert(repo.to_path_buf(), dir.clone());
+    }
+    Ok(dir)
+}
+
+pub fn try_diff_stat(repo: &Path, target: &str, source: &str) -> Result<String, String> {
+    git(repo, &["diff", "--stat", &format!("{target}...{source}")])
 }
 
 pub fn diff_stat(repo: &Path, target: &str, source: &str) -> String {
-    git(repo, &["diff", "--stat", &format!("{target}...{source}")]).unwrap_or_default()
+    try_diff_stat(repo, target, source).unwrap_or_default()
 }
 
 pub fn merge_branch(tree: &Path, source: &str, message: &str) -> Result<(), String> {
@@ -120,20 +202,28 @@ pub fn commit(tree: &Path, message: &str) -> Result<(), String> {
 
 /// The patch for one file: staged changes when `staged`, else the working tree
 /// (untracked files diff against nothing).
-pub fn file_patch(tree: &Path, change: &Change) -> String {
+pub fn try_file_patch(tree: &Path, change: &Change) -> Result<String, String> {
     if change.code == "??" {
-        return git(tree, &["diff", "--no-index", "--", "/dev/null", &change.path]).unwrap_or_else(|_| {
-            // `--no-index` exits 1 when files differ, which `git` reports as an error.
-            let out = Command::new("git").arg("-C").arg(tree).args(["diff", "--no-index", "--", "/dev/null", &change.path]).output();
-            out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
-        });
+        return git_ok_1(tree, &["diff", "--no-index", "--", "/dev/null", &change.path]);
     }
-    let args: &[&str] = if change.staged && !change.unstaged { &["diff", "--cached", "--", &change.path] } else { &["diff", "HEAD", "--", &change.path] };
-    git(tree, args).unwrap_or_default()
+    let args: &[&str] = if change.staged && !change.unstaged {
+        &["diff", "--cached", "--", &change.path]
+    } else {
+        &["diff", "HEAD", "--", &change.path]
+    };
+    git(tree, args)
+}
+
+pub fn file_patch(tree: &Path, change: &Change) -> String {
+    try_file_patch(tree, change).unwrap_or_default()
+}
+
+pub fn try_range_patch(repo: &Path, target: &str, source: &str) -> Result<String, String> {
+    git(repo, &["diff", &format!("{target}...{source}")])
 }
 
 pub fn range_patch(repo: &Path, target: &str, source: &str) -> String {
-    git(repo, &["diff", &format!("{target}...{source}")]).unwrap_or_default()
+    try_range_patch(repo, target, source).unwrap_or_default()
 }
 
 #[cfg(test)]

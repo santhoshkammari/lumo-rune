@@ -50,7 +50,7 @@ fn trigger(label: String, key: &str, k: &Kit, m: Menu) -> El {
 
 /// The composer's toolbar, as in opencode-rune: the + menu, the agent, and provider / model.
 pub fn agent_toolbar(s: &State) -> Vec<El> {
-    let k = s.theme.kit();
+    let k = &s.kit;
     let plus = IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Add")
         .on_press(|s: &mut State| s.oc.toggle_menu(Menu::Plus)).build(&k).key("oc-plus");
     let mut items = vec![

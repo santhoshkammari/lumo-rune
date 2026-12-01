@@ -202,14 +202,14 @@ fn header(title: String, sub: String, k: &Kit) -> El {
 
 // ---------- channels ----------
 
-fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, k: &Kit) -> El {
+fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, rel: &str, k: &Kit) -> El {
     let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
     let body = crate::rich::markdown(&m.body, k);
     let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
     if !grouped {
         c = c.child(row().gap(8.0).center_y()
             .child(text(m.author.clone()).font(k.ty.ui_medium).color(author_color(&m.author)))
-            .child(text(when(m.at)).font(k.ty.small).color(k.c.text_faint)));
+            .child(text(rel.to_string()).font(k.ty.small).color(k.c.text_faint)));
     }
     c = c.child(body);
     if m.replies > 0 {
@@ -225,16 +225,6 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, k: 
     let line = row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().hover_group()
         .child(avatar).child(c).child(crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k));
     crate::ctx::on_right(line, crate::ctx::Target::Message { channel, body: m.body.clone() })
-}
-
-fn when(at: f64) -> String {
-    let secs = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) - at).max(0.0) as u64;
-    match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", secs / 60),
-        3600..86400 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86400),
-    }
 }
 
 /// Writes the channel's whole history, threads included, to ~/.config/lumo/exports, then
@@ -260,15 +250,15 @@ fn channel_view(s: &State, k: &Kit) -> El {
         return panel(k).grow(1.0).h_full().center().child(empty("Channels", &hint, k));
     };
     let title = if ch.dm { format!("@{}", ch.name.trim_start_matches("dm-")) } else { format!("#{}", ch.name) };
-    let agents: Vec<String> = ws.board.members.iter().filter(|m| m.kind == "agent").map(|m| format!("@{}", m.handle)).collect();
-    let sub = if !ch.topic.is_empty() { ch.topic.clone() } else { format!("Agents: {}", agents.join(" ")) };
+    let sub = if !ch.topic.is_empty() { ch.topic.clone() } else { format!("Agents: {}", s.cache.channel_agents) };
     let mut list = col().w_full().pb(12.0);
     if ws.board.messages.is_empty() {
         list = list.child(empty("No messages yet", "Say something, or tag an agent with /name.", k));
     }
     let mut prev = None;
-    for m in &ws.board.messages {
-        list = list.child(message_el(m, prev, ws.channel.unwrap_or_default(), k));
+    for (i, m) in ws.board.messages.iter().enumerate() {
+        let rel = s.cache.msg_rel.get(i).map(String::as_str).unwrap_or("");
+        list = list.child(message_el(m, prev, ws.channel.unwrap_or_default(), rel, k));
         prev = Some(m);
     }
     for (h, c) in &ws.running {
@@ -346,7 +336,9 @@ fn dash_view(s: &State, k: &Kit) -> El {
     let in_group: Vec<&work::Task> = ws.tasks.iter().filter(|t| ws.group_filter.is_none_or(|g| t.group == g)).collect();
     let shown: Vec<&work::Task> = in_group.iter().copied()
         .filter(|t| ws.kind_filter.is_none_or(|x| t.kind == x))
-        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
+        .enumerate()
+        .filter(|(i, _)| needle.is_empty() || s.cache.task_search.get(*i).is_some_and(|k| k.contains(&needle)))
+        .map(|(_, t)| t)
         .collect();
     let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
     let kinds = |x: &str| in_group.iter().filter(|t| t.kind == x).count();
@@ -378,7 +370,7 @@ fn dash_view(s: &State, k: &Kit) -> El {
         let hint = if ws.task_load.is_pending() { "Loading…" } else { "Nothing matches." };
         list = list.child(empty("No tasks", hint, k));
     }
-    for t in shown.iter().take(300) {
+    for t in &shown {
         list = list.child(task_row(s, t, k));
         if ws.open_task == Some(t.id) {
             list = list.child(task_detail(s, t, k));
@@ -537,9 +529,8 @@ fn fuel_view(s: &State, k: &Kit) -> El {
         .child(stat("Your prompts", work::compact(f.prompts), k))
         .child(stat("Sessions", f.sessions.to_string(), k))
         .child(stat("Cost", format!("${:.2}", f.cost), k));
-    // Bars: hours bucketed to at most 48 columns.
-    let per = (f.hours.len() / 48).max(1);
-    let buckets: Vec<i64> = f.hours.chunks(per).map(|c| c.iter().sum()).collect();
+    let per = s.cache.fuel_per;
+    let buckets = &s.cache.fuel_buckets;
     let top = buckets.iter().copied().max().unwrap_or(0).max(1);
     let mut bars = row().w_full().h(140.0).gap(3.0).items_end();
     for (i, b) in buckets.iter().enumerate() {
@@ -788,7 +779,7 @@ fn appearance_view(s: &State, k: &Kit) -> El {
     use crate::theme::{self, CUSTOM, PRESETS};
     let t = &s.theme;
     let mut grid = row().w_full().gap(10.0).flex_wrap();
-    for p in PRESETS {
+    for (i, p) in PRESETS.iter().enumerate() {
         let on = t.id == p.id;
         let id = p.id;
         grid = grid.child(col().key(format!("th-{id}")).w(150.0).padding(12.0).gap(10.0).radius(k.radius.md)
@@ -796,7 +787,7 @@ fn appearance_view(s: &State, k: &Kit) -> El {
             .hover(k.c.layer_02).on_press(move |s: &mut State| {
                 if let Err(e) = s.theme.pick(id) { s.status = e; }
             })
-            .child(swatch_row(theme::swatches(p), k))
+            .child(swatch_row(s.cache.swatches[i], k))
             .child(row().gap(6.0).center_y().child(text(p.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .children(on.then(|| icon(&glyphs::CHECK, 13.0).color(k.c.icon_base)))));
     }
@@ -828,13 +819,15 @@ fn skills_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let q = ws.skill_search.text.to_lowercase();
     let mut list = col().w_full().gap(8.0);
-    let shown: Vec<&work::Skill> = ws.skills.iter().filter(|x| q.is_empty() || x.name.to_lowercase().contains(&q) || x.description.to_lowercase().contains(&q)).collect();
+    let shown: Vec<&work::Skill> = ws.skills.iter().enumerate()
+        .filter(|(i, _)| q.is_empty() || s.cache.skill_search.get(*i).is_some_and(|k| k.contains(&q)))
+        .map(|(_, x)| x).collect();
     for (i, sk) in shown.iter().enumerate() {
         list = list.child(col().key(format!("sk-{i}")).w_full().padding(12.0).gap(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
             .child(row().gap(8.0).center_y().child(text(sk.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
                 .children(sk.workflow.then(|| pill("workflow".into(), violet(), k))))
             .child(text(sk.description.clone()).font(k.ty.small).color(k.c.text_muted).wrap())
-            .child(text(sk.path.replace(&std::env::var("HOME").unwrap_or_default(), "~")).font(k.ty.small).color(k.c.text_faint).truncate()));
+            .child(text(if s.cache.home.is_empty() { sk.path.clone() } else { sk.path.replace(&s.cache.home, "~") }).font(k.ty.small).color(k.c.text_faint).truncate()));
     }
     if shown.is_empty() {
         list = list.child(caption(if ws.skills_load.is_pending() { "Loading skills…" } else { "No skills match." }, k));

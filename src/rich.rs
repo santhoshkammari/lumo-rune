@@ -14,9 +14,13 @@ use crate::State;
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"];
 const PEEK_LIMIT: usize = 256 * 1024;
 
+static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 thread_local! {
     static CACHE: RefCell<Option<ImageCache>> = const { RefCell::new(None) };
     static IMAGES: RefCell<HashMap<PathBuf, Image>> = RefCell::new(HashMap::new());
+    /// Linkified message bodies, keyed by the body itself. Bounded so long sessions cannot grow forever.
+    static LINKED: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 /// Starts the image decoder; call once from the app's setup with its waker.
@@ -68,7 +72,7 @@ pub fn is_image(path: &Path) -> bool {
 
 fn expand_home(raw: &str) -> PathBuf {
     match raw.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        Some(rest) => PathBuf::from(HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default())).join(rest),
         None => PathBuf::from(raw),
     }
 }
@@ -179,14 +183,19 @@ fn is_channel_tag(token: &str) -> bool {
 
 fn image_for(src: &str) -> Option<Image> {
     let path = local_path(src)?;
-    if !path.is_file() {
-        return None;
-    }
+    // Cache first: a cache hit must not cost a filesystem stat on every frame.
     if let Some(img) = IMAGES.with(|m| m.borrow().get(&path).cloned()) {
         return Some(img);
     }
+    if !path.is_file() {
+        return None;
+    }
     let img = CACHE.with(|c| c.borrow().as_ref().map(|c| c.file(&path, 480.0, 2.0)))?;
-    IMAGES.with(|m| m.borrow_mut().insert(path, img.clone()));
+    IMAGES.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 128 { m.clear(); }
+        m.insert(path, img.clone());
+    });
     Some(img)
 }
 
@@ -203,8 +212,22 @@ fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
 }
 
 /// A message body: Markdown with linked paths, inline images, selectable text.
+/// Linkification is pure in `body`; cache it so a body is linked once, not 60 times a second.
+fn linked(body: &str) -> String {
+    if let Some(hit) = LINKED.with(|c| c.borrow().get(body).cloned()) {
+        return hit;
+    }
+    let out = linkify(body);
+    LINKED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 512 { c.clear(); }
+        c.insert(body.to_string(), out.clone());
+    });
+    out
+}
+
 pub fn markdown(body: &str, k: &Kit) -> El {
-    Markdown::new(linkify(body))
+    Markdown::new(linked(body))
         .hard_breaks(true)
         .selectable(true)
         .images(image_for)

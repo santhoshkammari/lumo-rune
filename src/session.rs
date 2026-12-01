@@ -45,8 +45,18 @@ thread_local! {
 
 /// Writes the view when it differs from what was last written.
 pub fn store(file: &Path, s: &Saved) {
-    let mut v = read(file);
     let repo = s.repo.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let key = format!("{repo}|{}|{}|{}|{:?}|{:?}", s.left, s.right, s.filter, s.tabs, s.cur);
+    let fresh = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let same = *last == key;
+        *last = key;
+        !same
+    });
+    if !fresh {
+        return;
+    }
+    let mut v = read(file);
     v["repo"] = json!(repo);
     v["left"] = json!(s.left);
     v["right"] = json!(s.right);
@@ -57,19 +67,12 @@ pub fn store(file: &Path, s: &Saved) {
         }
         v["tabs"][&repo] = json!({ "open": s.tabs, "cur": s.cur });
     }
-    let text = v.to_string();
-    let fresh = LAST.with(|l| {
-        let mut l = l.borrow_mut();
-        let same = *l == format!("{repo}|{}|{}|{}|{:?}|{:?}", s.left, s.right, s.filter, s.tabs, s.cur);
-        *l = format!("{repo}|{}|{}|{}|{:?}|{:?}", s.left, s.right, s.filter, s.tabs, s.cur);
-        !same
-    });
-    if fresh {
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(file, text);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let tmp = file.with_file_name(format!(".state-{}.tmp", std::process::id()));
+    let _ = std::fs::write(&tmp, v.to_string());
+    let _ = std::fs::rename(&tmp, file);
 }
 
 #[cfg(test)]
