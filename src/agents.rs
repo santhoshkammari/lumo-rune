@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use opencode_kit::client::{PathAttachment, Prompt, Server, UploadError, message_id};
 use opencode_kit::model::{
-    Attachment, AttachmentInput, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
+    Attachment, AttachmentInput, Delivery, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
+
 };
 use opencode_kit::prompt::{attachment_inputs, path_lines};
 use rune::{FileDialogFilesResult, FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
@@ -24,6 +25,8 @@ use crate::uploads;
 use crate::composer_mode::{self, Effect, Event, Mode};
 use crate::chat_keys::{ChatKey, chat_key};
 use crate::space::Space;
+use crate::routing::{self, Mode as RouteMode, PendingSend, StopAction, Target};
+
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -178,6 +181,12 @@ pub struct Oc {
     talk_at: Instant,
     made: Latest<Result<SessionInfo, String>>,
     sent: Latest<Result<(), String>>,
+    /// Prompt writes carry an outbox ticket so admission and failure can be matched to a draft.
+    send_sent: Latest<Result<u64, String>>,
+    /// Interrupts use their own slot: a failed stop must never eat a sent draft's result.
+    stop_sent: Latest<Result<u64, String>>,
+    /// Submit/stop routing state: queue, stop gate, durable sends and delivery preference.
+    pub routing: routing::RoutingState,
     pub edit: TextEdit,
     pub search: TextEdit,
     pub knobs: Knobs,
@@ -231,6 +240,9 @@ impl Default for Oc {
             talk_at: long_ago,
             made: Latest::default(),
             sent: Latest::default(),
+            send_sent: Latest::default(),
+            stop_sent: Latest::default(),
+            routing: routing::RoutingState::new(),
             edit: TextEdit::new(""),
             search: TextEdit::new(""),
             knobs: Knobs::default(),
@@ -521,6 +533,8 @@ impl Oc {
         self.talk_load.set_waker(w.clone());
         self.made.set_waker(w.clone());
         self.sent.set_waker(w.clone());
+        self.send_sent.set_waker(w.clone());
+        self.stop_sent.set_waker(w.clone());
         self.catalog_load.set_waker(w.clone());
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
@@ -809,7 +823,10 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.active = Some(id.to_string());
         *self.talk.borrow_mut() = None;
         self.talk_fp = TalkFp::default();
-        self.edit = TextEdit::new("");
+        // A route change cancels a queued-prompt edit and restores its stash as the draft.
+        let mut stash = String::new();
+        self.routing.leave_route(&mut stash);
+        self.edit = TextEdit::new(stash);
         self.edit.focused = true;
         self.reload_talk();
     }
@@ -820,9 +837,37 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.made.request((server, dir), |(server, dir)| server.create_session(&dir).map_err(err));
     }
 
-    pub fn stop(&mut self) {
-        if let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) {
-            self.sent.request((server, id), |(server, id)| server.interrupt(&id).map_err(err));
+    /// Stops only a focused, busy (or settling) session, with no dock and no held repeats.
+    /// Returns true only when an interrupt was actually issued.
+    pub fn request_stop(&mut self, focused: bool, dock_open: bool, repeat: bool) -> bool {
+        if self.routing.queue.undoing() {
+            return false;
+        }
+        let action = self.routing.stop.press(focused, dock_open, self.busy(), repeat, Instant::now());
+        let ticket = match action {
+            StopAction::None => return false,
+            StopAction::Interrupt(ticket) | StopAction::Retry(ticket) => ticket,
+        };
+        let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) else {
+            return false;
+        };
+        self.stop_sent.request((server, id, ticket), |(server, id, ticket)| {
+            server.interrupt(&id).map(|_| ticket).map_err(err)
+        });
+        true
+    }
+
+    /// Restores the last failed draft without a duplicate echo, leaving queued prompts intact.
+    pub fn retry_failed(&mut self) {
+        let Some(failed) = self.routing.outbox.fail_latest() else { return };
+        self.routing.outbox.ack(failed.ticket);
+        let mut edit = TextEdit::new(&failed.text);
+        edit.focused = self.edit.focused;
+        self.edit = edit;
+        self.chat.files = failed.files;
+        self.chat.suggestions = None;
+        if let Some(t) = self.talk.borrow_mut().as_mut() {
+            t.messages.retain(|m| !matches!(m, Message::User { id, .. } if id == &failed.local_id));
         }
     }
 
@@ -1102,9 +1147,43 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if let Some(result) = oc.send_sent.take() {
+        match result {
+            Ok(ticket) => {
+                oc.routing.outbox.ack(ticket);
+                oc.note.clear();
+            }
+            Err(e) => {
+                // The write failed: restore the draft from its stash, drop the phantom echo and
+                // keep every queued prompt. The failed row stays in the outbox for retry.
+                oc.retry_failed();
+                oc.note = e;
+            }
+        }
+        changed = true;
+    }
     if let Some(Err(e)) = oc.sent.take() {
         oc.note = e;
         changed = true;
+    }
+    if let Some(result) = oc.stop_sent.take() {
+        match result {
+            Ok(ticket) => { oc.routing.stop.confirm(ticket); }
+            Err(e) => {
+                if let Some(ticket) = oc.routing.stop.in_flight() {
+                    oc.routing.stop.fail(ticket);
+                }
+                oc.note = e;
+            }
+        }
+        changed = true;
+    }
+    // A session that is no longer busy confirms its stop; a stale gate becomes retryable.
+    if oc.routing.stop.observe(Instant::now(), oc.busy()) {
+        changed = true;
+    }
+    if !oc.busy() {
+        oc.routing.queue.set_steers_waiting(false);
     }
     if s.ws.space == crate::space::Space::Agents {
         let oc = &mut s.oc;
@@ -1287,8 +1366,21 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.oc.cycle_agent(e.mods.shift);
         return true;
     }
-    if (e.key == Key::Escape || (e.mods.ctrl && e.is_command('g'))) && s.oc.busy() {
-        s.oc.stop();
+    if e.key == Key::Escape
+        && s.oc.routing.queue.is_editing()
+        && let Some(text) = s.oc.routing.queue.cancel_edit()
+    {
+        s.oc.edit = TextEdit::new(text);
+        s.oc.edit.focused = true;
+        tx.instant();
+        return true;
+    }
+    if (e.key == Key::Escape || (e.mods.ctrl && e.is_command('g')))
+        && s.oc.edit.focused
+        && session_view::dock::shown(s).is_none()
+        && s.oc.request_stop(true, false, tx.key_repeat())
+    {
+        tx.instant();
         return true;
     }
     false
@@ -1362,6 +1454,14 @@ impl ComposerHost for State {
     }
     fn composer_busy(&self) -> bool {
         self.oc.busy()
+    }
+    fn composer_send_in_place(&mut self, tx: &mut Tx) {
+        self.oc.routing.mode = RouteMode::SteerFirst;
+        self.composer_send(tx);
+    }
+    /// A queued prompt open for edit confirms on Return, never stops the session.
+    fn composer_editing(&self) -> bool {
+        self.oc.routing.queue.is_editing()
     }
     fn composer_placeholder(&self) -> String {
         if self.oc.shell_mode() {
@@ -1443,9 +1543,19 @@ impl ComposerHost for State {
         session_view::dock::face_transition(self.knobs())
     }
     fn composer_send(&mut self, tx: &mut Tx) {
+        if self.oc.routing.queue.undoing() {
+            return;
+        }
         let text = self.oc.edit.text.trim().to_owned();
         let (Some(server), Some(id)) = (self.oc.server.clone(), self.oc.active.clone()) else { return };
-        if text.is_empty() && self.oc.chat.paths.is_empty() {
+        // A queued prompt open for edit goes back to the queue, even blank; it never stops.
+        if self.oc.routing.queue.is_editing() {
+            self.oc.routing.queue.confirm_edit(&text);
+            let focused = self.oc.edit.focused;
+            self.oc.edit = TextEdit::new("");
+            self.oc.edit.focused = focused;
+            self.oc.routing.mode = RouteMode::Follow;
+            tx.instant();
             return;
         }
         if !self.oc.uploads.is_empty() {
@@ -1470,6 +1580,10 @@ impl ComposerHost for State {
             land(self, &id, &mid, "prompt", tx);
             return;
         }
+        let attachments = self.oc.chat.files.clone();
+        if text.is_empty() && attachments.is_empty() && self.oc.chat.paths.is_empty() {
+            return;
+        }
         if text == "/clear" {
             // A fresh session in the same folder takes this one's place; the old one stays listed.
             let dir = self.oc.current().map(|c| c.directory.clone()).unwrap_or_default();
@@ -1477,6 +1591,15 @@ impl ComposerHost for State {
             self.oc.new_session(dir);
             return;
         }
+        let busy = self.oc.busy();
+        let mode = self.oc.routing.mode;
+        let target = routing::delivery_target(
+            busy,
+            self.oc.routing.queue.steers_waiting(),
+            mode,
+            self.oc.routing.follow_up,
+        );
+        self.oc.routing.mode = RouteMode::Follow;
         let (command, body) = match chat::Chat::slash(&text) {
             Some((name, args)) if name != "clear" => (Some(name), args),
             _ => (None, text.clone()),
@@ -1489,41 +1612,78 @@ impl ComposerHost for State {
         if !paths.is_empty() {
             wire.text = path_lines(&wire.text, &paths);
         }
+        let delivery = match target {
+            Target::Direct => None,
+            Target::Queue => {
+                // Stable order is kept locally so an edit can take a row out and put it back.
+                // An in-flight write fences local rewrites; the server still gets delivery=queue.
+                if !self.oc.routing.outbox.is_queue_busy() {
+                    if mode == RouteMode::QueueFirst {
+                        self.oc.routing.queue.enqueue_first(wire.display.clone());
+                    } else {
+                        self.oc.routing.queue.enqueue(wire.display.clone());
+                    }
+                }
+                Some(Delivery::Queue)
+            }
+            Target::Steer => {
+                self.oc.routing.queue.set_steers_waiting(true);
+                Some(Delivery::Steer)
+            }
+        };
+        let mid = message_id();
+
         let prompt = Prompt {
-            id: Some(message_id()),
+            id: Some(mid.clone()),
             text: wire.text.clone(),
             files: wire.files,
             attachments: self.oc.chat.take_paths(),
             agents: wire.agents,
             skills: wire.skills,
             display_text: Some(if command.is_some() { text.clone() } else { wire.display.clone() }),
+            delivery,
             command,
             ..Default::default()
         };
-        let mid = message_id();
         let echo = match &prompt.command {
             Some(cmd) => format!("/{cmd} {}", wire.display),
             None => wire.display,
         };
-        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text: echo });
-        }
-
-        self.oc.chat.remember(&text);
-
         let focused = self.oc.edit.focused;
+        self.oc.chat.remember(&text);
         self.oc.edit = TextEdit::new("");
         self.oc.edit.focused = focused;
         self.oc.chat.suggestions = None;
-        self.oc.sent.request((server, id.clone(), prompt), |(server, id, prompt)| {
-            server.send(&id, &prompt).map(|_| ()).map_err(err)
+        let ticket = self.oc.routing.outbox.track(PendingSend {
+            ticket: 0,
+            session: id.clone(),
+            local_id: mid.clone(),
+            text: text.clone(),
+            display: echo.clone(),
+            files: attachments,
+            target,
         });
+        self.oc.send_sent.request((server, id.clone(), prompt), move |(server, id, prompt)| {
+            server.send(&id, &prompt).map(|_| ticket).map_err(err)
+        });
+        // A prompt sent while a stop settles runs next, so its Working shows.
+        if let Some(stop) = self.oc.routing.stop.in_flight() {
+            self.oc.routing.stop.confirm(stop);
+        }
+        if target != Target::Queue {
+            // Echo ordering: land, then the local user row, then the composer is already clear.
+            land(self, &id, &mid, "prompt", tx);
+            if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
+                t.messages.push(Message::User { id: mid, text: echo });
+            }
+        }
         self.oc.talk_at = Instant::now() - Duration::from_secs(4);
-        land(self, &id, &mid, "prompt", tx);
     }
     fn composer_stop(&mut self, tx: &mut Tx) {
-        self.oc.stop();
-        tx.instant();
+        let dock_open = session_view::dock::shown(self).is_some();
+        if self.oc.request_stop(true, dock_open, tx.key_repeat()) {
+            tx.instant();
+        }
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if session_view::dock::shown(self).is_some() && session_view::dock::question::key(self, ev, tx) {
@@ -1536,8 +1696,43 @@ impl ComposerHost for State {
             tx.instant();
             return true;
         }
-        if self.oc.busy() && is_stop_shortcut(ev) {
-            self.composer_stop(tx);
+        if ev.key == Key::Escape && self.oc.routing.queue.is_editing() {
+            if let Some(text) = self.oc.routing.queue.cancel_edit() {
+                let focused = self.oc.edit.focused;
+                self.oc.edit = TextEdit::new(text);
+                self.oc.edit.focused = focused;
+                tx.instant();
+                return true;
+            }
+        }
+        if ev.key == Key::Enter && (ev.mods.alt || ev.mods.cmd || ev.mods.ctrl) && !ev.mods.shift {
+            if !tx.key_repeat() {
+                let steers_first = ev.mods.cmd || ev.mods.ctrl;
+                self.oc.routing.mode = if ev.mods.alt && !steers_first { RouteMode::QueueFirst } else { RouteMode::SteerFirst };
+                let text = self.oc.edit.text.trim().to_string();
+                if steers_first && !text.is_empty() && self.oc.routing.queue.is_editing() {
+                    if let Some(q) = self.oc.routing.queue.confirm_edit_steer(&text) {
+                        self.oc.edit = TextEdit::new(q.text);
+                        self.composer_send(tx);
+                        return true;
+                    }
+                }
+                if steers_first && text.is_empty() && self.oc.chat.files.is_empty() {
+                    if let Some(q) = self.oc.routing.queue.take_first() {
+                        self.oc.edit = TextEdit::new(q.text);
+                        self.composer_send(tx);
+                        return true;
+                    }
+                }
+                self.composer_send(tx);
+            }
+            return true;
+        }
+        if is_stop_shortcut(ev)
+            && self.oc.request_stop(true, session_view::dock::shown(self).is_some(), tx.key_repeat())
+        {
+            tx.instant();
+
             return true;
         }
         if on_chat_key(self, ev, tx) {
