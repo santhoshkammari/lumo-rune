@@ -10,7 +10,7 @@
 // sees it — and hands it back to ws-vision's plugin when that board answers
 // for the session.
 //
-// It also serves lumo_ls, lumo_dispatch, lumo_post_channel, lumo_read_channel,
+// It also serves lumo_ls, lumo_ask, lumo_post_channel, lumo_read_channel,
 // lumo_update_agent and lumo_export_channel to every session. Those run
 // `lumo-rune tool <name>` (src/tools.rs), so board.db logic lives in one place.
 
@@ -32,24 +32,19 @@ const GROUP_MENTIONS = new Set(["agents", "here", "all"]);
 const MENTION = /(?:(?<![\w@])@|(?<![\w@/:])\/(?!\/))([a-z][a-z0-9_-]{0,31})(?![a-z0-9_\/-])/g;
 const CACHE_MS = 30000;
 const DEFAULT_LUMO_BIN = `${process.env.HOME}/.cargo/bin/lumo-rune`;
-const TOOL_TIMEOUT_MS = 15 * 60 * 1000;
 
 // Runs `lumo-rune tool <name>` with the input as JSON on stdin; the Rust side does the work.
+// No deadline: a turn may take as long as the agent needs.
 async function lumoTool(bin, name, input) {
   const { spawn } = await import("node:child_process");
   return await new Promise((resolve) => {
     const child = spawn(bin, ["tool", name], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     let err = "";
-    const timer = setTimeout(() => child.kill(), TOOL_TIMEOUT_MS);
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err += d));
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({ content: `⚠️ could not run ${bin}: ${e.message}` });
-    });
+    child.on("error", (e) => resolve({ content: `⚠️ could not run ${bin}: ${e.message}` }));
     child.on("close", (code) => {
-      clearTimeout(timer);
       resolve({ content: code === 0 ? out.trim() : `⚠️ ${err.trim() || `lumo-rune tool ${name} failed`}` });
     });
     child.stdin.end(JSON.stringify(input));
@@ -71,14 +66,16 @@ const CLI_TOOLS = [
     required: [],
   },
   {
-    name: "dispatch",
+    name: "ask",
+    cli: "dispatch",
     description:
-      "Send a message to an agent, a channel or an OpenCode session. channel + agent: posts in the " +
-      "channel tagging the agent and wakes it there. agent only: goes to the agent's DM. channel only: " +
-      "posts and wakes whoever the message @tags. session_id: straight into that session (for side " +
-      "discussions). Give at least one of channel, agent, session_id. background (default true) returns " +
-      "once the message is posted; false waits for the replies. The dispatched agent reports its " +
-      "final answer back to this session unless report_to names another ses_ id or is 'none'.",
+      "Ask an agent, a channel or an OpenCode session to do something or to read a message. " +
+      "channel + agent: posts in the channel tagging the agent and wakes it there. agent only: goes to " +
+      "the agent's DM. channel only: posts and wakes whoever the message @tags. session_id: straight " +
+      "into that session (for side discussions). Give at least one of channel, agent, session_id. " +
+      "background (default true) returns once the message is posted; false waits for the replies. " +
+      "The agent you ask reports its final answer back to this session unless report_to names " +
+      "another ses_ id or is 'none'.",
     properties: {
       message: { type: "string", description: "What to say" },
       channel: { type: "string", description: "Channel name or id (optional)" },
@@ -169,6 +166,10 @@ const CLI_TOOLS = [
   },
 ];
 
+// Older sessions still call lumo_dispatch; it stays as the same tool under its old name.
+const ask = CLI_TOOLS.find((t) => t.name === "ask");
+CLI_TOOLS.push({ ...ask, name: "dispatch", description: "Alias of ask, kept for older sessions. Prefer ask." });
+
 async function openDb(path) {
   // Node build of opencode: node:sqlite. Bun build (the local CLI): bun:sqlite.
   try {
@@ -211,7 +212,7 @@ function reportTrailer(reportTo, sessionID) {
   if (reportTo === "none") return "";
   const target = typeof reportTo === "string" && reportTo.trim() ? reportTo.trim() : sessionID;
   return "\n\nWhen you are done, report your final answer to session " + target + " with " +
-    "lumo_dispatch({ session_id: " + JSON.stringify(target) + ", message: \"...\" }). " +
+    "lumo_ask({ session_id: " + JSON.stringify(target) + ", message: \"...\" }). " +
     "Do this even if you also posted in a channel.";
 }
 
@@ -327,11 +328,11 @@ export default {
             const from = (await askerHandleFor(context.sessionID)) || "opencode";
             if (tool.name === "post_channel")
               return lumoTool(lumoBin, "dispatch", { ...input, from, background: true });
-            if (tool.name === "dispatch") {
+            if (tool.name === "ask" || tool.name === "dispatch") {
               const message = String(input.message || "") + reportTrailer(input.report_to, context.sessionID);
-              return lumoTool(lumoBin, "dispatch", { ...input, message, from });
+              return lumoTool(lumoBin, tool.cli || tool.name, { ...input, message, from });
             }
-            return lumoTool(lumoBin, tool.name, { ...input, from });
+            return lumoTool(lumoBin, tool.cli || tool.name, { ...input, from });
           },
         });
       }
