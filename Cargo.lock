@@ -1854,6 +1854,7 @@ name = "lumo-rune"
 version = "0.1.0"
 dependencies = [
  "opencode-kit",
+ "opencode-search",
  "rune",
  "rune-kit",
  "rune-knobs",
