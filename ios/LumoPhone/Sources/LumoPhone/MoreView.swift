@@ -1,43 +1,6 @@
 import Charts
 import SwiftUI
 
-struct MoreView: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 14) {
-                        LumoMark(size: 56)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Lumo").font(.title3.weight(.bold))
-                            HStack(spacing: 6) {
-                                Circle().fill(model.reachable ? Theme.open : Color.secondary).frame(width: 8, height: 8)
-                                Text(model.reachable ? "Connected to \(model.active?.name ?? "laptop")" : "Not reachable")
-                            }
-                            .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                Section("Workspace") {
-                    NavigationLink { MembersView() } label: { TileLabel(title: "Agents", symbol: "person.2.fill", color: Theme.purple) }
-                    NavigationLink { SkillsView() } label: { TileLabel(title: "Skills", symbol: "book.closed.fill", color: Theme.green) }
-                    NavigationLink { UsageView() } label: { TileLabel(title: "AI usage", symbol: "gauge.with.needle.fill", color: Theme.teal) }
-                    NavigationLink { FuelView() } label: { TileLabel(title: "Fuel", symbol: "flame.fill", color: Theme.pink) }
-                }
-                Section("Connections") {
-                    NavigationLink { ConnectionsView() } label: {
-                        TileLabel(title: "Connections", symbol: "laptopcomputer", value: model.active?.name ?? "")
-                    }
-                }
-            }
-            .navigationTitle("More")
-        }
-    }
-}
-
 /// Saved laptops: tap to switch, swipe to edit or delete.
 struct ConnectionsView: View {
     @Environment(\.accent) private var accent
