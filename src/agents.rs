@@ -2,9 +2,8 @@
 //! opencode-rune's own session timeline and composer (`session-view`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use opencode_kit::client::{EventHub, Incoming, PathAttachment, Prompt, Server, UploadError, message_id};
@@ -27,7 +26,7 @@ use crate::space::Space;
 use crate::routing::{self, Mode as RouteMode, PendingSend, StopAction, Target};
 use crate::suggest;
 use crate::mentions;
-
+use crate::echo;
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
@@ -103,6 +102,9 @@ pub fn load_catalog(server: Server) -> Catalog {
 }
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
+
+/// A prompt send returns its session, local id and the server's id, or the two ids and why it failed.
+type PromptSend = Result<(String, String, Option<String>), (String, String, String)>;
 
 #[derive(Clone)]
 struct PendingEntry { items: Vec<Pending>, at: Instant }
@@ -188,6 +190,8 @@ pub struct Oc {
     stop_sent: Latest<Result<u64, String>>,
     /// Submit/stop routing state: queue, stop gate, durable sends and delivery preference.
     pub routing: routing::RoutingState,
+    /// Local user rows awaiting the server's echoed copy, keyed by message id.
+    pub echoes: echo::Echoes,
     pub edit: TextEdit,
     pub search: TextEdit,
     pub knobs: Knobs,
@@ -258,6 +262,7 @@ impl Default for Oc {
             send_sent: Latest::default(),
             stop_sent: Latest::default(),
             routing: routing::RoutingState::new(),
+            echoes: echo::Echoes::new(),
             edit: TextEdit::new(""),
             search: TextEdit::new(""),
             knobs: Knobs::default(),
@@ -444,6 +449,7 @@ fn clear_deleted_session(oc: &mut Oc, action: &SessionAction) {
     }
 
     oc.active = None;
+    if let Some(t) = oc.talk.borrow_mut().as_mut() { echo::forget_session(&mut oc.echoes, t, id) }
     *oc.talk.borrow_mut() = None;
 }
 
@@ -560,8 +566,7 @@ impl Oc {
         self.made.set_waker(w.clone());
         self.sent.set_waker(w.clone());
         self.send_sent.set_waker(w.clone());
-        self.stop_sent.set_waker(w.clone());
-        self.catalog_load.set_waker(w.clone());
+        self.stop_sent.set_waker(w.clone());        self.catalog_load.set_waker(w.clone());
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
         self.history_load.set_waker(w.clone());
@@ -1043,6 +1048,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         if self.active.as_deref() == Some(id) {
             return;
         }
+        if let Some(prev) = self.active.clone() { echo::prune_session(&mut self.echoes, &prev) }
         self.active = Some(id.to_string());
         self.chat.history_search_cancel();
         *self.talk.borrow_mut() = None;
@@ -1297,8 +1303,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     oc.list.push(info);
                 }
             }
-            Err(e) => oc.note = e,
-        }
+            Err(e) => oc.note = e,        }
         changed = true;
     }
     if let Some(r) = oc.list_load.take() {
@@ -1330,7 +1335,17 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(t) if oc.active.as_deref() == Some(t.session.as_str()) => {
                 let fp = talk_fp(&t);
                 if oc.talk_fp != fp {
-                    *oc.talk.borrow_mut() = Some(t);
+                    let fresh = t.messages.clone();
+                    let mut cur = oc.talk.borrow().as_ref().cloned().unwrap_or_else(|| Transcript {
+                        session: t.session.clone(), messages: Vec::new(),
+                    });
+                    if cur.session != t.session {
+                        cur = Transcript { session: t.session.clone(), messages: Vec::new() };
+                    }
+                    let old_ids: HashSet<String> = cur.messages.iter().map(|m| m.id().to_owned()).collect();
+                    echo::settle(&mut oc.echoes, &mut cur, &fresh, &old_ids);
+                    echo::merge(&mut cur, &fresh, &old_ids);
+                    *oc.talk.borrow_mut() = Some(cur);
                     oc.talk_fp = fp;
                     changed = true;
                 }
@@ -1997,8 +2012,7 @@ impl ComposerHost for State {
 
         let prompt = Prompt {
             id: Some(mid.clone()),
-            text: wire.text.clone(),
-            files: wire.files,
+            text: wire.text.clone(),            files: wire.files,
             attachments: self.oc.chat.take_paths(),
             agents: wire.agents,
             skills: wire.skills,
@@ -2017,8 +2031,7 @@ impl ComposerHost for State {
             .map(|(r, id)| (r.start + mark_shift..r.end + mark_shift, id.as_str()))
             .collect::<Vec<_>>())
             .into();
-        opencode_kit::mention::set_user_mentions(&mid, marks);
-        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
+        opencode_kit::mention::set_user_mentions(&mid, marks);        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
             t.messages.push(Message::User { id: mid.clone(), text: echo.clone() });
         }
 
@@ -2042,8 +2055,7 @@ impl ComposerHost for State {
             text: text.clone(),
             display: echo.clone(),
             files: attachments,
-            target,
-        });
+            target,        });
         self.oc.sync_mention_search(tx);
         self.oc.send_sent.request((server, id.clone(), prompt), move |(server, id, prompt)| {
             server.send(&id, &prompt).map(|_| ticket).map_err(err)
