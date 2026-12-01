@@ -9,6 +9,7 @@ mod uploads;
 mod composer_mode;
 mod chat_keys;
 mod convo;
+mod composer_chrome;
 mod git;
 mod fuel;
 mod projects;
