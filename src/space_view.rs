@@ -486,17 +486,9 @@ fn notepad(s: &State, k: &Kit) -> El {
 
 fn dash_composer(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
-    let mut talk = col().w_full().gap(8.0).px(10.0);
-    let recent = ws.dash_talk.len().saturating_sub(6);
-    for (i, n) in ws.dash_talk.iter().enumerate().skip(recent) {
-        talk = talk.child(bubble(&n.author, &n.body, format!("dash-{i}"), k));
-    }
-    if ws.talking.iter().any(|(key, _)| key == crate::space::DASH) {
-        talk = talk.child(row().gap(8.0).center_y().child(dot(amber())).child(text("Dash is working…").font(k.ty.small).color(k.c.text_muted)));
-    }
-    let input = chat_input(&ws.task_title, "Ask Dash, or write a task and press + to add it".into())
+    let input = chat_input(&ws.task_title, "Write a task — #office #today #tag — Enter adds it".into())
         .on_edit(|s: &mut State| &mut s.ws.task_title)
-        .on_submit(|s: &mut State, _| s.ws.send_dash()).build(k).key("task-title");
+        .on_submit(|s: &mut State, _| s.ws.add_task()).build(k).key("task-title");
     let mut tools = Vec::new();
     for g in ["office", "personal"] {
         tools.push(chip(g, format!("tg-{g}"), ws.task_group == g, k, move |s| s.ws.task_group = g));
@@ -508,11 +500,8 @@ fn dash_composer(s: &State, k: &Kit) -> El {
     tools.push(el().w(6.0));
     tools.push(IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
         .label("Add as a task").on_press(|s: &mut State| s.ws.add_task()).build(k).key("task-add"));
-    let mut out = col().w_full().px(8.0).pb(8.0).pt(4.0).gap(8.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak);
-    if !ws.dash_talk.is_empty() {
-        out = out.child(talk.max_h(240.0).scroll(ScrollSpec::stick_bottom()));
-    }
-    out.child(composer_box(input, tools, k))
+    col().w_full().px(8.0).pb(8.0).pt(4.0).gap(8.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(composer_box(input, tools, k))
 }
 
 // ---------- fuel ----------
