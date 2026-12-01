@@ -382,7 +382,7 @@ fn plan_dispatch(db: &Path, d: &Dispatch) -> Result<(Plan, Option<i64>), String>
         (None, None) => unreachable!("checked above"),
     };
     let body = match &agent {
-        Some(a) if ch.kind != "dm" && !work::mentions(&d.message).contains(&a.handle) => format!("/{} {}", a.handle, d.message),
+        Some(a) if ch.kind != "dm" && !work::mentions(&d.message).contains(&a.handle) => format!("@{} {}", a.handle, d.message),
         _ => d.message.clone(),
     };
     let handles = match &agent {
@@ -738,11 +738,11 @@ mod tests {
         let (plan, _) = plan_dispatch(&db, &to(Some("#build"), Some("/pr"), "review 12")).unwrap();
         assert_eq!(plan, Plan::Turns { channel: 2, handles: vec!["pr".into()] });
         let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
-        assert_eq!(body, "/pr review 12");
+        assert_eq!(body, "@pr review 12");
         // An `@handle` still finds the agent, and a message that already tags it is not doubled.
         let (_, _) = plan_dispatch(&db, &to(Some("#build"), Some("@pr"), "again")).unwrap();
         let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
-        assert_eq!(body, "/pr again");
+        assert_eq!(body, "@pr again");
         let (_, _) = plan_dispatch(&db, &to(Some("#build"), Some("pr"), "/pr already tagged")).unwrap();
         let body: String = Connection::open(&db).unwrap().query_row("SELECT body FROM messages ORDER BY id DESC", [], |r| r.get(0)).unwrap();
         assert_eq!(body, "/pr already tagged");
