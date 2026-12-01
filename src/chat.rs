@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use opencode_kit::model::Attachment;
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
+use opencode_kit::mention::{self, MentionKind, UserMention};
+use opencode_kit::path::{absolute, basename, encode_path};
 use rune::TextEdit;
 use serde_json::Value;
 
@@ -92,23 +94,64 @@ pub struct Wire {
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    /// Badges of a local echo over text: each non-session pill once, sessions never.
+    pub marks: Vec<UserMention>,
 }
 
 /// Encodes each `@label` in `text` into the server's mention payload. Offsets are UTF-16,
 /// and overlapping picks are dropped so one token is encoded once.
-pub fn wire(text: &str, choices: &[Choice]) -> Wire {
-    let mut hits: Vec<(usize, usize, &Choice)> = Vec::new();
+fn hits<'a>(text: &str, choices: &'a [Choice]) -> Vec<(usize, usize, &'a Choice)> {
+    let mut found: Vec<(usize, usize, &Choice)> = Vec::new();
     for c in choices {
         let needle = format!("@{}", c.label);
         let mut from = 0;
         while let Some(i) = text[from..].find(&needle) {
             let start = from + i;
             let end = start + needle.len();
-            hits.push((start, end, c));
+            found.push((start, end, c));
             from = end;
         }
     }
-    hits.sort_by_key(|h| h.0);
+    found.sort_by_key(|h| h.0);
+    found
+}
+
+fn kind_of(c: &Choice) -> Option<MentionKind> {
+    if let Some(k) = mention::mention_kind_of(&c.id) { return Some(k); }
+    match c.kind {
+        Kind::Agent => Some(MentionKind::Agent),
+        Kind::Skill => Some(MentionKind::Skill),
+        Kind::File => Some(MentionKind::File),
+        Kind::Session => None,
+    }
+}
+
+/// A file line range sent as context, as Desktop request.ts encodes it.
+pub fn context_input(directory: &str, path: &str, start: u32, end: u32) -> FileInput {
+    FileInput {
+        uri: format!("file://{}?start={start}&end={end}", encode_path(&absolute(directory, path))),
+        name: basename(path).to_owned(),
+        mime: Some("text/plain".into()),
+        ..Default::default()
+    }
+}
+
+/// Badges for the local echo of text: the same non-session pills as the sent copy.
+pub fn echo(text: &str, choices: &[Choice]) -> Vec<UserMention> {
+    let lead = text.len() - text.trim_start().len();
+    let end = lead + text.trim().len();
+    hits(text, choices)
+        .into_iter()
+        .filter(|(start, stop, _)| *start >= lead && *stop <= end)
+        .filter_map(|(start, stop, c)| {
+            if c.kind == Kind::Session { return None; }
+            kind_of(c).map(|kind| UserMention { range: start - lead..stop - lead, kind })
+        })
+        .collect()
+}
+
+pub fn wire(text: &str, choices: &[Choice]) -> Wire {
+    let hits = hits(text, choices);
     let mut out = Wire { display: text.to_owned(), ..Default::default() };
     let (mut at, mut units) = (0, 0);
     for (start, end, c) in hits {
@@ -116,15 +159,20 @@ pub fn wire(text: &str, choices: &[Choice]) -> Wire {
         out.text.push_str(&text[at..start]);
         units += text[at..start].encode_utf16().count();
         let content = match c.kind {
-            Kind::Session => format!("@session:{}", c.id),
+            Kind::Session if crate::session_chips::session_id_ok(&c.id) => format!("@session:{}", c.id),
             _ => format!("@{}", c.label),
         };
+        let marked = if c.kind == Kind::Session { None } else { kind_of(c) };
         let mention = Mention {
             start: units,
             end: units + content.encode_utf16().count(),
             text: content.clone(),
         };
+        let from_byte = out.text.len();
         out.text.push_str(&content);
+        if let Some(kind) = marked {
+            out.marks.push(UserMention { range: from_byte..out.text.len(), kind });
+        }
         units = mention.end;
         at = end;
         match c.kind {
@@ -480,11 +528,11 @@ mod tests {
     fn wire_agent_and_session_mentions() {
         let choices = vec![
             Choice { id: "build".into(), label: "build".into(), kind: Kind::Agent },
-            Choice { id: "ses_1".into(), label: "My chat".into(), kind: Kind::Session },
+            Choice { id: "ses_abc123".into(), label: "My chat".into(), kind: Kind::Session },
         ];
         let w = wire("hi @build and @My chat?", &choices);
         assert_eq!(w.display, "hi @build and @My chat?");
-        assert_eq!(w.text, "hi @build and @session:ses_1?");
+        assert_eq!(w.text, "hi @build and @session:ses_abc123?");
         assert_eq!(w.agents.len(), 1);
         assert_eq!(w.agents[0].name, "build");
         let m = w.agents[0].mention.as_ref().unwrap();
@@ -499,6 +547,63 @@ mod tests {
         let m = w.agents[0].mention.as_ref().unwrap();
         assert_eq!((m.start, m.end), (3, 8));
         assert_eq!(w.text, "😀 @kiwi");
+    }
+
+    #[test]
+    fn session_pill_round_trips_inline_without_a_second_mark() {
+        let id = "ses_abc123";
+        let choices = vec![Choice { id: id.into(), label: "My chat".into(), kind: Kind::Session }];
+        let w = wire("see @My chat now", &choices);
+        assert_eq!(w.text, format!("see @session:{id} now"));
+        assert_eq!(w.display, "see @My chat now");
+        assert!(w.marks.is_empty(), "a session is inline text, never a second badge");
+        let toks = opencode_kit::mention::session_tokens(&w.text);
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].1, id);
+    }
+
+    #[test]
+    fn malformed_session_id_falls_back_to_plain_text() {
+        let choices = vec![Choice { id: "ses_a-b".into(), label: "Bad chat".into(), kind: Kind::Session }];
+        let w = wire("@Bad chat", &choices);
+        assert_eq!(w.text, "@Bad chat");
+        assert!(opencode_kit::mention::session_tokens(&w.text).is_empty());
+        assert!(w.marks.is_empty());
+    }
+
+    #[test]
+    fn wire_marks_keep_non_session_kinds_and_utf16_offsets() {
+        let choices = vec![
+            Choice { id: "kiwi".into(), label: "kiwi".into(), kind: Kind::Agent },
+            Choice { id: "ses_abc123".into(), label: "chat".into(), kind: Kind::Session },
+        ];
+        let w = wire("😀 @kiwi @chat", &choices);
+        assert_eq!(w.text, "😀 @kiwi @session:ses_abc123");
+        assert_eq!(w.marks.len(), 1);
+        assert_eq!(w.marks[0].range, 5..10);
+        assert_eq!(w.agents[0].mention.as_ref().unwrap().start, 3);
+    }
+
+    #[test]
+    fn echo_badges_match_the_sent_copy() {
+        let choices = vec![
+            Choice { id: "kiwi".into(), label: "kiwi".into(), kind: Kind::Agent },
+            Choice { id: "ses_abc123".into(), label: "chat".into(), kind: Kind::Session },
+        ];
+        let text = "@kiwi @chat";
+        let w = wire(text, &choices);
+        let echo = echo(text, &choices);
+        assert_eq!(echo.len(), w.marks.len(), "local echo must not double-mark");
+        assert_eq!(echo[0].range, w.marks[0].range);
+        assert_eq!(echo[0].kind, w.marks[0].kind);
+    }
+
+    #[test]
+    fn context_input_encodes_a_line_range() {
+        let f = context_input("/repo", "src/a.rs", 3, 9);
+        assert_eq!(f.uri, "file:///repo/src/a.rs?start=3&end=9");
+        assert_eq!(f.name, "a.rs");
+        assert_eq!(f.mime.as_deref(), Some("text/plain"));
     }
 
     #[test]

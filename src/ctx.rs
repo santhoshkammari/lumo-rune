@@ -20,6 +20,8 @@ pub enum Target {
     Task(u32),
     Message { channel: i64, body: String },
     Session(String),
+    /// A referenced session in a chat chip: only the three upstream reference actions.
+    SessionChip { id: String, title: Option<String> },
     Pr(u32),
 }
 
@@ -47,6 +49,16 @@ fn act(label: &str, icon: &'static rune::Icon, f: impl Fn(&mut State) + 'static)
     MenuItem::new(label.to_string()).icon(icon).on_select(move |s: &mut State| {
         s.ctx = None;
         f(s);
+    })
+}
+
+/// A chip's copy action: copy, then a Copied toast.
+fn copy_toast(label: &str, text: String) -> MenuItem {
+    let shown = text.clone();
+    MenuItem::new(label.to_string()).icon(&glyphs::COPY).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+        s.ctx = None;
+        tx.copy(text.clone());
+        s.toast("Copied", &shown);
     })
 }
 
@@ -112,6 +124,28 @@ fn items(s: &State, target: &Target, open_sub: Option<&'static str>) -> Vec<Menu
         }
         Target::Agent(handle) => agent_items(s, handle),
         Target::Session(id) => session_items(s, id, open_sub),
+        Target::SessionChip { id, title } => {
+            let mut items = Vec::with_capacity(3);
+            for action in crate::session_chips::actions(s.oc.active.as_deref() == Some(id), title.is_some()) {
+                match action {
+                    crate::session_chips::Action::Open => {
+                        let sid = id.clone();
+                        items.push(act("Open Session", &glyphs::FOLDER_OPEN, move |s| {
+                            s.open_mentioned(&sid);
+                            s.ws.space = crate::space::Space::Agents;
+                        }));
+                    }
+                    crate::session_chips::Action::CopyId => items.push(copy_toast("Copy Session ID", id.clone())),
+                    crate::session_chips::Action::CopyTitle => {
+                        if let Some(t) = title.clone() {
+                            items.push(copy_toast("Copy Session Title", t));
+                        }
+                    }
+                }
+            }
+            items
+        }
+
         Target::Task(id) => {
             let id = *id;
             let task = s.ws.tasks.iter().find(|t| t.id == id);
@@ -321,9 +355,10 @@ pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let titles: Vec<&str> = s.oc.list.iter().map(|session| session.title.as_str()).collect();
-    let rev = format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}", c.target, c.sub,
+    let rev = format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}", c.target, c.sub,
         s.oc.catalog.models.len(), s.oc.catalog.agents.len(), s.ws.tasks.len(),
-        s.ws.board.members.len(), titles.join("|"), s.oc.unread.len(), s.session_rename.is_some());
+        s.ws.board.members.len(), titles.join("|"), s.oc.unread.len(), s.session_rename.is_some(),
+        s.oc.active.clone().unwrap_or_default());
     let cached = BUILT.with(|b| {
         let b = b.borrow();
         match b.as_ref() {

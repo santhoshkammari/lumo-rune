@@ -1328,6 +1328,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let profile = crate::prof_start();
     let k = &s.kit;
     let mut overlays = Vec::new();
+    crate::rich::set_sessions(&s.oc.list, s.oc.active.as_deref(), (s.oc.clock * 1000.0) as i64);
+    if let Some((title, detail, _)) = &s.toast {
+        overlays.push(rune_kit::ToastRegion::new()
+            .toast(rune_kit::Toast::new("chip-copied", title.clone()).description(detail.clone()).build(k))
+            .build(k));
+    }
     crate::ctx::mount(s, &k, &mut overlays);
     crate::palette::mount(s, &k, &mut overlays);
 

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use opencode_kit::client::{Prompt, Server, message_id};
 use opencode_kit::model::{
-    Attachment, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_sessions,
+    Attachment, Message, ModelRef, Part, Pending, SessionInfo, Transcript, parse_messages, parse_session, parse_sessions,
 };
 use opencode_kit::prompt::attachment_inputs;
 use rune::{FileDialogOptions, Key, KeyEvent, Latest, TextEdit, Tx, Waker};
@@ -190,6 +190,8 @@ pub struct Oc {
     session_files_at: Instant,
     pub unread: std::collections::HashSet<String>,
     pub session_job: Latest<Result<(SessionAction, String), String>>,
+    /// One-shot lookup of a session a chat chip names, when the list has not loaded it.
+    lookup: Latest<Result<(String, SessionInfo), String>>,
 }
 
 impl Default for Oc {
@@ -235,6 +237,7 @@ impl Default for Oc {
             session_files_at: long_ago,
             unread: std::collections::HashSet::new(),
             session_job: Latest::default(),
+            lookup: Latest::default(),
         }
     }
 }
@@ -413,7 +416,8 @@ impl Oc {
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
         self.children_load.set_waker(w.clone());
-        self.attach_load.set_waker(w);
+        self.attach_load.set_waker(w.clone());
+        self.lookup.set_waker(w);
     }
 
     /// Loads the agent and model pickers' catalog if nothing has yet (e.g. from Settings → Agents).
@@ -573,6 +577,16 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         self.reload_talk();
     }
 
+    /// Quietly fetches one session the list has not loaded, for a referenced chip.
+    pub fn lookup(&mut self, id: &str) {
+        let Some(server) = self.server.clone() else { return };
+        let id = id.to_owned();
+        self.lookup.request((server, id), |(server, id)| {
+            let v = server.get(&format!("/api/session/{id}")).map_err(err)?;
+            Ok((id, parse_session(&v)))
+        });
+    }
+
     pub fn new_session(&mut self, dir: String) {
         let Some(server) = self.server.clone() else { return };
         self.note = "Starting a session…".into();
@@ -691,6 +705,19 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let oc = &mut s.oc;
     oc.clock = now;
     let mut changed = false;
+    if let Some(r) = oc.lookup.take() {
+        match r {
+            Ok((id, info)) => {
+                if let Some(old) = oc.list.iter_mut().find(|s| s.id == id) {
+                    *old = info;
+                } else {
+                    oc.list.push(info);
+                }
+            }
+            Err(e) => oc.note = e,
+        }
+        changed = true;
+    }
     if let Some(r) = oc.list_load.take() {
         match r {
             Ok((server, list, needs)) => {
@@ -1026,6 +1053,7 @@ impl ComposerHost for State {
             _ => (None, text.clone()),
         };
         let mut wire = chat::wire(&body, &self.oc.chat.choices);
+        let echo_marks = chat::echo(&wire.display, &self.oc.chat.choices);
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let prompt = Prompt {
             id: Some(message_id()),
@@ -1045,6 +1073,7 @@ impl ComposerHost for State {
         if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
             t.messages.push(Message::User { id: mid.clone(), text: echo });
         }
+        opencode_kit::mention::set_user_mentions(&mid, echo_marks);
 
         self.oc.chat.remember(&text);
 
