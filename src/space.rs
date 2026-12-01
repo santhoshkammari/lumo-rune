@@ -419,8 +419,8 @@ impl Ws {
         self.board.channels.iter().find(|c| Some(c.id) == self.channel)
     }
 
-    /// The `/word`, `@word` or `#word` being typed at the caret: its byte start, the sigil, and the word.
-    /// `/` is the agent-mention trigger in message boxes; `@` is kept for compatibility.
+    /// The `@word`, `#word` or `/word` being typed at the caret: its byte start, the sigil, and the word.
+    /// `@` is the agent-mention trigger in message boxes; `/` is kept for old messages and `/clear`.
     pub fn tag_query(&self) -> Option<(usize, char, String)> {
         let caret = self.draft.range().1.min(self.draft.text.len());
         let before = &self.draft.text[..caret];
@@ -431,7 +431,7 @@ impl Ws {
         (starts_word && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then(|| (at, sigil, word.to_lowercase()))
     }
 
-    /// What the `/word` or `@word` (members, agents first) or `#word` (channels) at the caret could be.
+    /// What the `@word` (members, agents first) or `#word` (channels) at the caret could be.
     pub fn tag_matches(&self) -> Vec<Suggestion> {
         let Some((_, sigil, q)) = self.tag_query() else { return vec![] };
         let mut out: Vec<Suggestion> = if sigil == '#' {
@@ -444,7 +444,7 @@ impl Ws {
                 .filter(|m| m.handle != work::HUMAN && (m.handle.to_lowercase().contains(&q) || m.display.to_lowercase().contains(&q)))
                 .collect();
             m.sort_by_key(|m| (m.kind != "agent", !m.handle.to_lowercase().starts_with(&q)));
-            m.into_iter().map(|m| Suggestion { insert: format!("/{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()) }).collect()
+            m.into_iter().map(|m| Suggestion { insert: format!("@{}", m.handle), sub: m.display.clone(), avatar: Some(m.handle.clone()) }).collect()
         };
         out.truncate(6);
         out
@@ -953,20 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn tag_matches_insert_a_slash_handle() {
-        let mut ws = Ws { draft: TextEdit::new("/ki"), ..Ws::default() };
+    fn tag_matches_insert_an_at_handle() {
+        let mut ws = Ws { draft: TextEdit::new("@ki"), ..Ws::default() };
         ws.board.members = vec![Member { handle: "kiwi".into(), kind: "agent".into(), display: "Kiwi".into(), ..Member::default() }];
         let first = ws.tag_matches().into_iter().next();
-        assert_eq!(first.map(|s| s.insert), Some("/kiwi".to_string()));
-        ws.accept_tag("/kiwi");
-        assert_eq!(ws.draft.text, "/kiwi ");
+        assert_eq!(first.map(|s| s.insert), Some("@kiwi".to_string()));
+        ws.accept_tag("@kiwi");
+        assert_eq!(ws.draft.text, "@kiwi ");
     }
 
     #[test]
-    fn the_slash_button_pads_after_a_word() {
+    fn the_at_button_pads_after_a_word() {
         let mut ws = Ws { draft: TextEdit::new("hello"), ..Ws::default() };
         ws.draft.set_caret(5);
-        ws.insert_draft("/");
-        assert_eq!(ws.draft.text, "hello /");
+        ws.insert_draft("@");
+        assert_eq!(ws.draft.text, "hello @");
     }
 }

@@ -1200,14 +1200,14 @@ fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut 
 
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
-    let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; /agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: /fix work on this" };
+    let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; @agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: @fix work on this" };
     let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
         .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
-    let at = chat_tool("/", "Tag an agent", "talk-tag".into(), k, |s: &mut State| {
+    let at = chat_tool("@", "Tag an agent", "talk-tag".into(), k, |s: &mut State| {
         let n = s.talk_draft.text.len();
         s.talk_draft.set_caret(n);
-        s.talk_draft.insert("/");
+        s.talk_draft.insert("@");
         s.talk_draft.focused = true;
     });
     col().w_full().padding(8.0).child(composer_box(input, vec![at], k))
@@ -1217,7 +1217,7 @@ fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
 fn talk_panel(s: &State, me: Pane, k: &Kit) -> El {
     let mut thread = col().w_full().padding(12.0).gap(10.0);
     if s.talk.is_empty() {
-        thread = thread.child(caption("No comments yet. Tag an agent with /name to put it to work here.", k).wrap());
+        thread = thread.child(caption("No comments yet. Tag an agent with @name to put it to work here.", k).wrap());
     }
     for (i, n) in s.talk.iter().enumerate() {
         thread = thread.child(bubble(&n.author, &n.body, format!("talk-{i}"), k));

@@ -238,8 +238,8 @@ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
     Ok(Board { members, channels, messages, error: None })
 }
 
-/// `/handle` or `@handle` names in `body`, in order, without repeats.
-/// Message boxes insert `/handle`; `@handle` remains accepted for compatibility.
+/// `@handle` names in `body`, in order, without repeats.
+/// Message boxes insert `@handle`; `/handle` stays accepted for older messages.
 pub fn mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let b = body.as_bytes();
