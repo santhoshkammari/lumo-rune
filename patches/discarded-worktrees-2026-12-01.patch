@@ -1,0 +1,1415 @@
+### /home/ntlpt24/.local/share/opencode/worktree/ad79a0/bugfixing
+diff --git a/src/main.rs b/src/main.rs
+index 7cb9f7f..34b431e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5,7 +5,9 @@
+ mod agents;
+ mod ai;
+ mod convo;
++mod dispatch;
+ mod git;
++mod lumo_config;
+ mod projects;
+ mod prs;
+ mod remote;
+diff --git a/src/serve/board.rs b/src/serve/board.rs
+index 658b878..f3c7660 100644
+--- a/src/serve/board.rs
++++ b/src/serve/board.rs
+@@ -3,6 +3,7 @@
+ use serde_json::{Value, json};
+ 
+ use super::{Request, Response};
++use crate::dispatch;
+ use crate::work;
+ 
+ pub fn channels() -> Response {
+@@ -54,12 +55,9 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
+     };
+     let id = work::post(channel, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
+     if !work::board_service_up() {
++        let deps = work::TurnDeps::production();
+         for handle in work::targets(&board, &ch, &body) {
+-            std::thread::spawn(move || {
+-                if let Err(e) = work::run_agent(&handle, channel, &work::TurnDeps::production()) {
+-                    let _ = work::post(channel, &handle, &format!("⚠️ my turn failed: {e}"));
+-                }
+-            });
++            let _ = dispatch::dispatch_agent(channel, &handle, "", true, &deps);
+         }
+     }
+     Ok(Response::ok(json!({ "id": id })))
+@@ -92,7 +90,7 @@ pub fn save_agent(req: &Request) -> Result<Response, Response> {
+     let display = Some(field("display")).filter(|d| !d.is_empty()).unwrap_or_else(|| handle.clone());
+     let m = work::Member {
+         handle, kind: "agent".into(), display, persona: field("persona"), model: field("model"),
+-        directory: field("directory"), agent: field("agent"), effort: field("effort"),
++        directory: field("directory"), agent: field("agent"), effort: field("effort"), ..work::Member::default()
+     };
+     Ok(Response::from_result(work::save_agent(&m).map(|()| json!({}))))
+ }
+diff --git a/src/space.rs b/src/space.rs
+index 82897e3..f602bd5 100644
+--- a/src/space.rs
++++ b/src/space.rs
+@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
+ use rune::{Latest, TextEdit, Waker};
+ 
+ use crate::convo;
++use crate::dispatch;
+ use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
+ 
+ pub const CHAT: &str = "chat";
+@@ -80,6 +81,7 @@ pub struct Ws {
+     pub task_group: &'static str,
+     pub task_kind: &'static str,
+     pub group_filter: Option<&'static str>,
++    pub kind_filter: Option<&'static str>,
+     pub open_task: Option<u32>,
+     pub fuel: Fuel,
+     pub fuel_hours: i64,
+@@ -146,6 +148,7 @@ impl Default for Ws {
+             task_group: "office",
+             task_kind: "anytime",
+             group_filter: None,
++            kind_filter: None,
+             open_task: None,
+             fuel: Fuel::default(),
+             fuel_hours: 24,
+@@ -397,19 +400,26 @@ impl Ws {
+         self.reload_board();
+     }
+ 
++    /// Wakes one agent for one channel: posts nothing itself (the human message is already
++    /// in the channel) and lets the shared dispatch run the turn in the background.
+     fn start_agent(&mut self, handle: String, channel: i64) {
++        // Layer 1 (the desktop's own UI bookkeeping): skip while this pair is tracked as
++        // running. Layer 2 (process-local, in `dispatch_agent`) is the authoritative dedup.
+         if self.running.contains(&(handle.clone(), channel)) {
+             return;
+         }
+         self.running.push((handle.clone(), channel));
+         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
+-        std::thread::spawn(move || {
+-            let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
+-            let _ = tx.send((handle, channel, r));
+-            if let Some(w) = waker {
++        // The shared dispatch posts its own failure notice; this callback only tells the
++        // desktop the turn finished, via the done channel so `poll` can clear `running`.
++        dispatch::on_complete(&handle, channel, move |h, ch| {
++            let _ = tx.send((h.to_string(), ch, Ok(String::new())));
++            if let Some(w) = &waker {
+                 w();
+             }
+         });
++        let deps = work::TurnDeps::production();
++        let _ = dispatch::dispatch_agent(channel, &handle, "", true, &deps);
+     }
+ 
+     /// Runs one agent turn for a conversation on a background thread.
+@@ -422,7 +432,7 @@ impl Ws {
+         std::thread::spawn(move || {
+             let r = turn();
+             let _ = tx.send((key, handle, r));
+-            if let Some(w) = waker {
++            if let Some(w) = &waker {
+                 w();
+             }
+         });
+@@ -483,6 +493,7 @@ impl Ws {
+             directory: self.a_dir.text.trim().to_string(),
+             agent: self.a_agent.clone(),
+             effort: self.a_effort.clone(),
++            ..Member::default()
+         };
+         match work::save_agent(&m) {
+             Ok(()) => {
+diff --git a/src/space_view.rs b/src/space_view.rs
+index 5466a85..c769331 100644
+--- a/src/space_view.rs
++++ b/src/space_view.rs
+@@ -301,6 +301,16 @@ fn channel_view(s: &State, k: &Kit) -> El {
+ 
+ // ---------- dash ----------
+ 
++/// Filter the task list by group, kind and the search needle.
++fn filter_tasks<'a>(list: &'a [work::Task], group: Option<&str>, kind: Option<&str>, needle: &str) -> Vec<&'a work::Task> {
++    let needle = needle.to_lowercase();
++    list.iter()
++        .filter(|t| group.is_none_or(|g| t.group == g))
++        .filter(|t| kind.is_none_or(|k| t.kind == k))
++        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
++        .collect()
++}
++
+ fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+     Button::new(label.to_string())
+         .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+@@ -313,11 +323,9 @@ fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State)
+ fn dash_view(s: &State, k: &Kit) -> El {
+     let ws = &s.ws;
+     let needle = ws.task_search.text.to_lowercase();
+-    let shown: Vec<&work::Task> = ws.tasks.iter()
+-        .filter(|t| ws.group_filter.is_none_or(|g| t.group == g))
+-        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
+-        .collect();
++    let shown = filter_tasks(&ws.tasks, ws.group_filter, ws.kind_filter, &needle);
+     let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
++    let kind_count = |k: &str| ws.tasks.iter().filter(|t| t.kind == k).count();
+     let filters = row().w_full().gap(4.0).center_y()
+         .child(chip(if ws.archive { "Archive" } else { "Tasks" }, "d-view".into(), true, k, |s| {
+             s.ws.archive = !s.ws.archive;
+@@ -331,6 +339,15 @@ fn dash_view(s: &State, k: &Kit) -> El {
+         .child(el().grow(1.0))
+         .child(TextInput::new(&ws.task_search).placeholder("Search tasks").leading_icon(&glyphs::SEARCH).clear_button()
+             .on_edit(|s: &mut State| &mut s.ws.task_search).build(k).key("task-search").w(260.0));
++    let mut kinds = row().w_full().gap(4.0).center_y();
++    for t in ["quick", "today", "anytime"] {
++        let cap = t.chars().next().unwrap().to_uppercase().collect::<String>() + &t[1..];
++        kinds = kinds.child(chip(&format!("{} {}", cap, kind_count(t)), format!("d-kind-{t}"), ws.kind_filter == Some(t), k, move |s| {
++            s.ws.kind_filter = if s.ws.kind_filter == Some(t) { None } else { Some(t) };
++        }));
++    }
++    kinds = kinds.child(el().w(8.0))
++        .child(chip("All kinds", "d-kind-all".into(), ws.kind_filter.is_none(), k, |s| s.ws.kind_filter = None));
+     let mut add = row().w_full().gap(6.0).center_y()
+         .child(TextInput::new(&ws.task_title).placeholder("New task: the outcome, in one line").leading_icon(&glyphs::PLUS)
+             .on_edit(|s: &mut State| &mut s.ws.task_title).on_submit(|s: &mut State, _| s.ws.add_task()).build(k).key("task-title").grow(1.0).min_w(0.0));
+@@ -377,7 +394,7 @@ fn dash_view(s: &State, k: &Kit) -> El {
+     let sub = format!("{} {} · dash.csv", ws.tasks.len(), if ws.archive { "archived" } else { "open" });
+     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+         .child(header("Dash".into(), sub, k))
+-        .child(col().w_full().px(18.0).pt(12.0).gap(10.0).child(add).child(filters))
++        .child(col().w_full().px(18.0).pt(12.0).gap(10.0).child(add).child(filters).child(kinds))
+         .child(list.px(8.0).py(8.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+ }
+ 
+@@ -632,3 +649,29 @@ fn chat_view(s: &State, k: &Kit) -> El {
+         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
+         .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], k))))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::filter_tasks;
++    use crate::work::Task;
++
++    fn task(id: u32, group: &str, kind: &str, title: &str, tags: &str) -> Task {
++        Task { id, group: group.into(), title: title.into(), body: String::new(), kind: kind.into(), tags: tags.into(), updated: String::new() }
++    }
++
++    #[test]
++    fn filter_tasks_applies_group_kind_and_needle() {
++        let tasks = vec![
++            task(1, "office", "quick", "ship the fix", "urgent"),
++            task(2, "personal", "today", "book dentist", ""),
++            task(3, "office", "anytime", "read the paper", "urgent"),
++        ];
++        assert_eq!(filter_tasks(&tasks, None, None, "").len(), 3);
++        assert_eq!(filter_tasks(&tasks, Some("office"), None, "").len(), 2);
++        assert_eq!(filter_tasks(&tasks, None, Some("quick"), "").len(), 1);
++        assert_eq!(filter_tasks(&tasks, Some("office"), Some("quick"), "").len(), 1);
++        assert_eq!(filter_tasks(&tasks, None, None, "urgent").len(), 2);
++        assert_eq!(filter_tasks(&tasks, None, Some("today"), "dentist").len(), 1);
++        assert_eq!(filter_tasks(&tasks, Some("personal"), Some("quick"), "").len(), 0);
++    }
++}
+diff --git a/src/work.rs b/src/work.rs
+index 1e137ae..293e0ff 100644
+--- a/src/work.rs
++++ b/src/work.rs
+@@ -68,6 +68,10 @@ pub struct Member {
+     pub agent: String,
+     /// Reasoning effort (the model variant); "" = the model's default.
+     pub effort: String,
++    /// Permission level the agent runs at: "read", "write" or "owner".
++    pub permission_level: String,
++    /// Tools toggleable on top of the default set; empty = all of them.
++    pub tools: Vec<String>,
+ }
+ 
+ impl Member {
+@@ -77,11 +81,19 @@ impl Member {
+     }
+ }
+ 
+-const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
++const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,''), COALESCE(permission_level,'write'), COALESCE(tools,'')";
+ 
+ fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
++    let raw_tools: String = r.get(9)?;
+     Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
+-                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
++                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)?, permission_level: r.get(8)?, tools: parse_tools(&raw_tools) })
++}
++
++/// Tools as stored (JSON array), tolerating legacy comma-separated text.
++fn parse_tools(raw: &str) -> Vec<String> {
++    serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
++        raw.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
++    })
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -113,11 +125,19 @@ pub struct Board {
+ fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+     let c = Connection::open(db)?;
+     c.busy_timeout(std::time::Duration::from_secs(5))?;
+-    // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
+-    if c.prepare("SELECT agent, effort FROM members LIMIT 0").is_err() {
++    // Columns that arrived after the board schema; add them in place.
++    if c.prepare("SELECT agent FROM members LIMIT 0").is_err() {
+         let _ = c.execute("ALTER TABLE members ADD COLUMN agent TEXT DEFAULT ''", []);
++    }
++    if c.prepare("SELECT effort FROM members LIMIT 0").is_err() {
+         let _ = c.execute("ALTER TABLE members ADD COLUMN effort TEXT DEFAULT ''", []);
+     }
++    if c.prepare("SELECT permission_level FROM members LIMIT 0").is_err() {
++        let _ = c.execute("ALTER TABLE members ADD COLUMN permission_level TEXT DEFAULT 'write'", []);
++    }
++    if c.prepare("SELECT tools FROM members LIMIT 0").is_err() {
++        let _ = c.execute("ALTER TABLE members ADD COLUMN tools TEXT DEFAULT ''", []);
++    }
+     Ok(c)
+ }
+ 
+@@ -127,14 +147,23 @@ fn open() -> rusqlite::Result<Connection> {
+ 
+ /// The whole board as the sidebar needs it, plus the top-level messages of `channel`.
+ pub fn load_board(channel: Option<i64>) -> Board {
+-    match read_board(channel) {
++    load_board_at(&board_db(), channel)
++}
++
++/// Same as `load_board`, but read from `db` instead of the default board.
++pub fn load_board_at(db: &Path, channel: Option<i64>) -> Board {
++    match read_board_at(db, channel) {
+         Ok(b) => b,
+         Err(e) => Board { error: Some(format!("board: {e}")), ..Board::default() },
+     }
+ }
+ 
+ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
+-    let c = open()?;
++    read_board_at(&board_db(), channel)
++}
++
++fn read_board_at(db: &Path, channel: Option<i64>) -> rusqlite::Result<Board> {
++    let c = open_at(db)?;
+     let mut st = c.prepare(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE hidden = 0 ORDER BY kind DESC, handle"))?;
+     let members = st.query_map([], member_row)?
+         .collect::<rusqlite::Result<Vec<_>>>()?;
+@@ -202,12 +231,17 @@ pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64,
+ }
+ 
+ pub fn save_agent(m: &Member) -> Result<(), String> {
+-    let c = open().map_err(|e| e.to_string())?;
++    save_agent_at(&board_db(), m)
++}
++
++pub fn save_agent_at(db: &Path, m: &Member) -> Result<(), String> {
++    let c = open_at(db).map_err(|e| e.to_string())?;
++    let tools = serde_json::to_string(&m.tools).unwrap_or_else(|_| "[]".into());
+     c.execute(
+-        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
++        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, permission_level, tools, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory,
+-           agent = excluded.agent, effort = excluded.effort, hidden = 0",
+-        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, HUMAN, now()]).map_err(|e| e.to_string())?;
++           agent = excluded.agent, effort = excluded.effort, permission_level = excluded.permission_level, tools = excluded.tools, hidden = 0",
++        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, m.permission_level, tools, HUMAN, now()]).map_err(|e| e.to_string())?;
+     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
+     if let Some(g) = general {
+         let _ = c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![g, m.handle]);
+@@ -596,6 +630,45 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
+ 
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    /// A save_agent round trip keeps the new columns: permission level and tools.
++    #[test]
++    fn save_agent_round_trips_permission_and_tools() {
++        let dir = std::env::temp_dir().join(format!("lumo-save-agent-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let db = dir.join("scratch.db");
++        let conn = rusqlite::Connection::open(&db).unwrap();
++        conn.execute_batch(
++            "CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, topic TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'channel', created_by TEXT DEFAULT '', created_at REAL, archived_at REAL);
++             CREATE TABLE channel_members (channel_id INTEGER, handle TEXT, PRIMARY KEY (channel_id, handle));
++             CREATE TABLE agent_sessions (handle TEXT, channel_id INTEGER, session_id TEXT NOT NULL, PRIMARY KEY (handle, channel_id));
++             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
++             CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL, UNIQUE (author, request_id));
++             CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', session_id TEXT DEFAULT '', created_by TEXT DEFAULT '', hidden INTEGER DEFAULT 0, color TEXT DEFAULT '', created_at REAL, role TEXT DEFAULT 'worker');",
++        ).unwrap();
++        conn.execute("INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (1, 'general', 'channel', 'santhosh', 1.0)", []).unwrap();
++        conn.close().unwrap();
++
++        let mut m = Member { handle: "tester".into(), kind: "agent".into(), display: "Tester".into(), persona: "p".into(), model: "".into(), directory: "".into(), agent: "build".into(), effort: "high".into(), permission_level: "owner".into(), tools: vec!["lumo_create_agent".into(), "lumo_update_agent".into()] };
++        save_agent_at(&db, &m).unwrap();
++
++        let loaded: Member = open_at(&db).unwrap().query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = 'tester'"), [], member_row).unwrap();
++        assert_eq!(loaded.permission_level, "owner");
++        assert_eq!(loaded.tools, vec!["lumo_create_agent".to_string(), "lumo_update_agent".to_string()]);
++        let dm: String = open_at(&db).unwrap().query_row("SELECT name FROM channels WHERE name = 'dm-tester'", [], |r| r.get(0)).unwrap();
++        assert_eq!(dm, "dm-tester");
++
++        // The update path overwrites the new columns and unhides the agent.
++        m.permission_level = "read".into();
++        m.tools = vec!["lumo_update_agent".into()];
++        save_agent_at(&db, &m).unwrap();
++        let loaded: Member = open_at(&db).unwrap().query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = 'tester'"), [], member_row).unwrap();
++        assert_eq!(loaded.permission_level, "read");
++        assert_eq!(loaded.tools, vec!["lumo_update_agent".to_string()]);
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+ 
+ // ---------- channels: create, archive, delete ----------
+### /home/ntlpt24/.local/share/opencode/worktree/ad79a0/lumo-browser
+diff --git a/Cargo.lock b/Cargo.lock
+index ef2a01d..6c09b44 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -397,6 +397,14 @@ dependencies = [
+  "zbus",
+ ]
+ 
++[[package]]
++name = "authenticode"
++version = "0.0.1"
++source = "git+https://github.com/anomalyco/opencode-rune?rev=f90f1ebbe127873a6f2e6bb3697078a126f19465#f90f1ebbe127873a6f2e6bb3697078a126f19465"
++dependencies = [
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "autocfg"
+ version = "1.5.1"
+@@ -495,6 +503,52 @@ dependencies = [
+  "piper",
+ ]
+ 
++[[package]]
++name = "browser-extensions"
++version = "0.0.1"
++source = "git+https://github.com/anomalyco/opencode-rune?rev=f90f1ebbe127873a6f2e6bb3697078a126f19465#f90f1ebbe127873a6f2e6bb3697078a126f19465"
++dependencies = [
++ "base64 0.22.1",
++ "browser-policy",
++ "crc32fast",
++ "flate2",
++ "icu_normalizer",
++ "libc",
++ "net-trust",
++ "ring",
++ "serde",
++ "serde_json",
++ "sha2",
++ "ureq",
++]
++
++[[package]]
++name = "browser-pane"
++version = "0.0.1"
++source = "git+https://github.com/anomalyco/opencode-rune?rev=f90f1ebbe127873a6f2e6bb3697078a126f19465#f90f1ebbe127873a6f2e6bb3697078a126f19465"
++dependencies = [
++ "authenticode",
++ "base64 0.22.1",
++ "browser-extensions",
++ "browser-policy",
++ "libc",
++ "memchr",
++ "net-trust",
++ "opencode-i18n",
++ "ring",
++ "rune",
++ "rusqlite",
++ "rusty-leveldb",
++ "security-framework",
++ "serde",
++ "serde_json",
++ "sha2",
++ "uds_windows",
++ "ureq",
++ "windows",
++ "zstd",
++]
++
+ [[package]]
+ name = "browser-policy"
+ version = "0.0.1"
+@@ -737,6 +791,15 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "crc32c"
++version = "0.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
++dependencies = [
++ "rustc_version",
++]
++
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.6"
+@@ -900,6 +963,17 @@ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+ 
++[[package]]
++name = "errno"
++version = "0.2.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f639046355ee4f37944e44f60642c6f3a7efa3cf6b78c78a0d989a8ce6c396a1"
++dependencies = [
++ "errno-dragonfly",
++ "libc",
++ "winapi",
++]
++
+ [[package]]
+ name = "errno"
+ version = "0.3.15"
+@@ -910,6 +984,16 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "errno-dragonfly"
++version = "0.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa68f1b12764fab894d2755d2518754e71b4fd80ecfb822714a1206c2aab39bf"
++dependencies = [
++ "cc",
++ "libc",
++]
++
+ [[package]]
+ name = "error-code"
+ version = "3.4.0"
+@@ -1089,6 +1173,16 @@ version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+ 
++[[package]]
++name = "fs2"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
++dependencies = [
++ "libc",
++ "winapi",
++]
++
+ [[package]]
+ name = "futures-core"
+ version = "0.3.34"
+@@ -1292,15 +1386,6 @@ dependencies = [
+  "serde_json",
+ ]
+ 
+-[[package]]
+-name = "hashbrown"
+-version = "0.14.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+-dependencies = [
+- "ahash",
+-]
+-
+ [[package]]
+ name = "hashbrown"
+ version = "0.15.5"
+@@ -1332,11 +1417,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "hashlink"
+-version = "0.9.1"
++version = "0.12.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
++checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+ dependencies = [
+- "hashbrown 0.14.5",
++ "hashbrown 0.17.2",
+ ]
+ 
+ [[package]]
+@@ -1624,6 +1709,12 @@ dependencies = [
+  "hashbrown 0.17.2",
+ ]
+ 
++[[package]]
++name = "integer-encoding"
++version = "3.0.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
++
+ [[package]]
+ name = "itoa"
+ version = "1.0.19"
+@@ -1795,9 +1886,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.30.1"
++version = "0.39.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
++checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+ dependencies = [
+  "cc",
+  "pkg-config",
+@@ -1853,6 +1944,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+ name = "lumo-rune"
+ version = "0.1.0"
+ dependencies = [
++ "browser-pane",
+  "opencode-kit",
+  "rune",
+  "rune-kit",
+@@ -1860,6 +1952,7 @@ dependencies = [
+  "rusqlite",
+  "serde_json",
+  "session-view",
++ "zbus",
+ ]
+ 
+ [[package]]
+@@ -2938,14 +3031,35 @@ version = "6.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+ 
++[[package]]
++name = "rand"
++version = "0.8.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
++dependencies = [
++ "libc",
++ "rand_chacha 0.3.1",
++ "rand_core 0.6.4",
++]
++
+ [[package]]
+ name = "rand"
+ version = "0.9.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+ dependencies = [
+- "rand_chacha",
+- "rand_core",
++ "rand_chacha 0.9.0",
++ "rand_core 0.9.5",
++]
++
++[[package]]
++name = "rand_chacha"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
++dependencies = [
++ "ppv-lite86",
++ "rand_core 0.6.4",
+ ]
+ 
+ [[package]]
+@@ -2955,7 +3069,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+ dependencies = [
+  "ppv-lite86",
+- "rand_core",
++ "rand_core 0.9.5",
++]
++
++[[package]]
++name = "rand_core"
++version = "0.6.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
++dependencies = [
++ "getrandom 0.2.17",
+ ]
+ 
+ [[package]]
+@@ -3093,6 +3216,15 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "rsqlite-vfs"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
++dependencies = [
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "rune"
+ version = "0.0.1"
+@@ -3441,9 +3573,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rusqlite"
+-version = "0.32.1"
++version = "0.41.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
++checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+ dependencies = [
+  "bitflags 2.13.2",
+  "fallible-iterator",
+@@ -3451,6 +3583,7 @@ dependencies = [
+  "hashlink",
+  "libsqlite3-sys",
+  "smallvec",
++ "sqlite-wasm-rs",
+ ]
+ 
+ [[package]]
+@@ -3487,7 +3620,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
+ dependencies = [
+  "bitflags 2.13.2",
+- "errno",
++ "errno 0.3.15",
+  "libc",
+  "linux-raw-sys 0.4.15",
+  "windows-sys 0.59.0",
+@@ -3500,7 +3633,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+ dependencies = [
+  "bitflags 2.13.2",
+- "errno",
++ "errno 0.3.15",
+  "libc",
+  "linux-raw-sys 0.12.1",
+  "windows-sys 0.61.2",
+@@ -3542,6 +3675,33 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "rustls-platform-verifier"
++version = "0.7.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
++dependencies = [
++ "core-foundation 0.10.1",
++ "core-foundation-sys",
++ "jni 0.22.4",
++ "log",
++ "once_cell",
++ "rustls",
++ "rustls-native-certs",
++ "rustls-platform-verifier-android",
++ "rustls-webpki",
++ "security-framework",
++ "security-framework-sys",
++ "webpki-root-certs",
++ "windows-sys 0.61.2",
++]
++
++[[package]]
++name = "rustls-platform-verifier-android"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
++
+ [[package]]
+ name = "rustls-webpki"
+ version = "0.103.17"
+@@ -3559,6 +3719,21 @@ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+ 
++[[package]]
++name = "rusty-leveldb"
++version = "4.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e5cedca2c163b3a98ee5bec9025dfaa7d5b64edc1ff0b8f034bf1977fa58f4c9"
++dependencies = [
++ "bytes",
++ "crc32c",
++ "errno 0.2.8",
++ "fs2",
++ "integer-encoding",
++ "rand 0.8.8",
++ "snap",
++]
++
+ [[package]]
+ name = "ryu"
+ version = "1.0.23"
+@@ -3754,7 +3929,7 @@ version = "1.4.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+ dependencies = [
+- "errno",
++ "errno 0.3.15",
+  "libc",
+ ]
+ 
+@@ -3860,6 +4035,12 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "snap"
++version = "1.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
++
+ [[package]]
+ name = "socket2"
+ version = "0.6.5"
+@@ -3895,6 +4076,16 @@ dependencies = [
+  "bitflags 2.13.2",
+ ]
+ 
++[[package]]
++name = "sqlite-wasm-rs"
++version = "0.6.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
++dependencies = [
++ "cc",
++ "rsqlite-vfs",
++]
++
+ [[package]]
+ name = "stable_deref_trait"
+ version = "1.2.1"
+@@ -4296,7 +4487,7 @@ dependencies = [
+  "http",
+  "httparse",
+  "log",
+- "rand",
++ "rand 0.9.5",
+  "rustls",
+  "rustls-pki-types",
+  "sha1",
+@@ -4363,6 +4554,7 @@ dependencies = [
+  "percent-encoding",
+  "rustls",
+  "rustls-pki-types",
++ "rustls-platform-verifier",
+  "ureq-proto",
+  "utf8-zero",
+  "webpki-roots 1.0.12",
+@@ -4934,6 +5126,22 @@ dependencies = [
+  "web-sys",
+ ]
+ 
++[[package]]
++name = "winapi"
++version = "0.3.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
++dependencies = [
++ "winapi-i686-pc-windows-gnu",
++ "winapi-x86_64-pc-windows-gnu",
++]
++
++[[package]]
++name = "winapi-i686-pc-windows-gnu"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
++
+ [[package]]
+ name = "winapi-util"
+ version = "0.1.11"
+@@ -4943,6 +5151,12 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "winapi-x86_64-pc-windows-gnu"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
++
+ [[package]]
+ name = "windows"
+ version = "0.62.2"
+@@ -5637,6 +5851,34 @@ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+ 
++[[package]]
++name = "zstd"
++version = "0.13.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
++dependencies = [
++ "zstd-safe",
++]
++
++[[package]]
++name = "zstd-safe"
++version = "7.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
++dependencies = [
++ "zstd-sys",
++]
++
++[[package]]
++name = "zstd-sys"
++version = "2.2.0+zstd.1.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
++dependencies = [
++ "cc",
++ "pkg-config",
++]
++
+ [[package]]
+ name = "zune-core"
+ version = "0.5.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 7229fd0..e04a9c0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,7 +11,12 @@ serde_json = "1.0.154"
+ opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f1ebbe127873a6f2e6bb3697078a126f19465" }
+ session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f1ebbe127873a6f2e6bb3697078a126f19465" }
+ rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+-rusqlite = { version = "0.32", features = ["bundled"] }
++browser-pane = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f1ebbe127873a6f2e6bb3697078a126f19465", features = ["engine"] }
++rusqlite = { version = "0.41", features = ["bundled"] }
++
++# Reading a Chromium browser's keyring password straight from the session bus.
++[target.'cfg(target_os = "linux")'.dependencies]
++zbus = "5"
+ 
+ # Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
+ [patch.crates-io]
+diff --git a/scripts/install.sh b/scripts/install.sh
+index 9d744e0..5ef797a 100755
+--- a/scripts/install.sh
++++ b/scripts/install.sh
+@@ -1,9 +1,18 @@
+ #!/usr/bin/env bash
+ # Rebuild and install Lumo, then leave the desktop launcher pointing at the fresh binary.
++# The browser engine is bundled from a file: URL, so no browser or network is needed at runtime.
+ # Run this after every change: ./scripts/install.sh
+ set -euo pipefail
+ 
+ cd "$(dirname "$0")/.."
++./scripts/engine.sh
++
++engine_dir="$HOME/.local/share/lumo/browser/engine"
++archive=$(ls "$engine_dir"/*.tar.zst | head -1)
++sha=$(sha256sum "$archive" | cut -d' ' -f1)
++export OPENCODE_BROWSER_ENGINE_SOURCE="file://$engine_dir/index.json"
++export OPENCODE_BROWSER_ENGINE_TRUST="sha256:$sha"
++
+ cargo install --path . --force --target-dir "$PWD/target"
+ 
+ binary="$HOME/.cargo/bin/lumo-rune"
+diff --git a/src/main.rs b/src/main.rs
+index 9c934ef..e27ea6e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -6,6 +6,7 @@ mod access;
+ mod agents;
+ mod chat;
+ mod ai;
++mod browser;
+ mod convo;
+ mod git;
+ mod projects;
+@@ -127,6 +128,8 @@ pub struct State {
+     talk_key: String,
+     talk_draft: TextEdit,
+     peeked: Option<rich::Peek>,
++    /// The right-sidebar web browser and the tools that drive it.
++    pub browser: browser::Browser,
+     /// The open right-click menu.
+     ctx: Option<ctx::Ctx>,
+     /// The Ctrl+K search, while open.
+@@ -285,6 +288,7 @@ impl State {
+             talk_key: String::new(),
+             talk_draft: TextEdit::new(""),
+             peeked: None,
++            browser: browser::Browser::default(),
+             ctx: None,
+             palette: None,
+             theme: theme::Theme::default(),
+@@ -356,6 +360,7 @@ impl State {
+         let (left, right) = (self.left.clone(), self.right.clone());
+         let filter = self.pr_filter;
+         let (syncing, job, detail) = (std::mem::take(&mut self.syncing), std::mem::take(&mut self.job), std::mem::take(&mut self.detail));
++        let browser = std::mem::replace(&mut self.browser, browser::Browser::default());
+         let theme = self.theme.clone();
+         self.review_job.cancel();
+         self.reviews.clear();
+@@ -365,7 +370,7 @@ impl State {
+         job.cancel();
+         detail.cancel();
+         let ws = std::mem::take(&mut self.ws);
+-        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, active: path.clone(), repo: path, ..State::blank(config) };
++        *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, browser, active: path.clone(), repo: path, ..State::blank(config) };
+         self.sync();
+         self.refresh();
+         self.restore_tabs();
+@@ -583,6 +588,16 @@ impl State {
+         self.open_tab(to);
+     }
+ 
++    /// Moves a tab along the strip, as a drag does.
++    fn move_tab(&mut self, from: usize, to: usize) {
++        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
++            return;
++        }
++        let pane = self.tabs.remove(from);
++        self.tabs.insert(to, pane);
++        self.persist();
++    }
++
+     fn close_tab(&mut self, pane: Pane) {
+         let Some(at) = self.tabs.iter().position(|t| *t == pane) else { return };
+         self.tabs.remove(at);
+@@ -871,6 +886,7 @@ fn setup(s: &mut State, waker: Waker) {
+     s.refresh();
+     s.ov.setup(waker.clone(), false);
+     rich::setup(waker.clone());
++    s.browser.setup(waker.clone(), s.theme.dark());
+     s.ws.set_waker(waker);
+     s.sync();
+ }
+@@ -878,6 +894,12 @@ fn setup(s: &mut State, waker: Waker) {
+ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+     let profile = prof_start();
+     let mut changed = s.ws.poll();
++    s.browser.sync_theme(s.theme.dark());
++    changed |= s.browser.poll();
++    if s.browser.take_attention() && !s.right.is_open() {
++        s.right.toggle();
++        changed = true;
++    }
+     changed |= agents::poll(s, now, tx);
+     changed |= palette::poll(s);
+     for key in std::mem::take(&mut s.ws.talk_done) {
+@@ -990,6 +1012,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+ 
+ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+     if e.mods.ctrl && e.is_command('k') {
++        s.browser.focused = false;
+         if s.palette.is_some() { s.palette = None } else { palette::open(s, tx) }
+         return true;
+     }
+@@ -999,6 +1022,14 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
+         return true;
+     }
++    if e.mods.ctrl && e.mods.alt && e.is_command('b') {
++        s.browser.toggle();
++        if s.browser.open && !s.right.is_open() {
++            s.right.toggle();
++        }
++        s.persist();
++        return true;
++    }
+     if e.mods.ctrl && !e.mods.alt && e.is_command('b') {
+         if e.mods.shift { s.right.toggle() } else { s.left.toggle() }
+         s.persist();
+@@ -1014,6 +1045,10 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+         s.new_launcher();
+         return true;
+     }
++    // Nothing above claimed the key: while the page has the keyboard, the page gets it.
++    if s.browser.open && s.browser.focused && s.browser.on_key(e) {
++        return true;
++    }
+     false
+ }
+ 
+@@ -1044,7 +1079,19 @@ fn main() {
+             finish(tools::run_cli(args.get(2).map(String::as_str).unwrap_or(""), &input));
+         }
+         Some("turn") => finish(tools::run_turn_cli(&args[2..])),
+-        _ => {}
++        Some("browser") => {
++            let mut input = String::new();
++            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
++            let input: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
++            finish(browser::cli::run(args.get(2).map(String::as_str).unwrap_or(""), &input));
++        }
++        // A word here is a command this build does not have, never a folder: starting the window
++        // instead would open a second Lumo on top of a tool call that expected an answer.
++        Some(other) => {
++            eprintln!("lumo-rune: unknown command {other:?}; commands: serve, tool, turn, browser");
++            std::process::exit(2);
++        }
++        None => {}
+     }
+     rune::run(AppSpec::<State> {
+         on_key: Some(on_key),
+diff --git a/src/palette.rs b/src/palette.rs
+index 00dec55..0933c0b 100644
+--- a/src/palette.rs
++++ b/src/palette.rs
+@@ -22,6 +22,7 @@ pub enum Go {
+     Agent(String),
+     Pane(Pane),
+     Task(u32),
++    Browser,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -76,7 +77,8 @@ fn candidates(s: &State) -> Vec<Hit> {
+         ("Agents", "Agent sessions", Space::Agents), ("Code", "Changes, stage and commit", Space::Code), ("Settings", "Agents, skills, usage, fuel", Space::Settings)] {
+         v.push(hit("Go to", name.into(), sub.into(), Go::Space(space)));
+     }
+-    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel), ("Appearance", Tab::Appearance)] {
++    v.push(hit("Open", "Browser".into(), "Web pages in the right sidebar".into(), Go::Browser));
++    for (name, tab) in [("Agents", Tab::Agents), ("Skills", Tab::Skills), ("AI usage", Tab::Usage), ("Fuel", Tab::Fuel), ("Browser", Tab::Browser), ("Appearance", Tab::Appearance)] {
+         v.push(hit("Settings", format!("Settings: {name}"), String::new(), Go::Tab(tab)));
+     }
+     for p in &s.repos {
+@@ -170,6 +172,9 @@ pub fn run(s: &mut State, go: Go) {
+             }
+         }
+         Go::Tab(tab) => {
++            if tab == Tab::Browser {
++                s.browser.load_settings();
++            }
+             s.ws.open_tab(tab);
+         }
+         Go::Folder(p) => {
+@@ -194,6 +199,14 @@ pub fn run(s: &mut State, go: Go) {
+             s.ws.space = Space::Dash;
+             s.ws.open_task = Some(id);
+         }
++        Go::Browser => {
++            if !s.browser.open {
++                s.browser.toggle();
++            }
++            if !s.right.is_open() {
++                s.right.toggle();
++            }
++        }
+     }
+ }
+ 
+@@ -225,6 +238,7 @@ fn icon_for(go: &Go) -> &'static Icon {
+         Go::Agent(_) => &glyphs::SPARKLE,
+         Go::Pane(_) => &crate::view::PULL,
+         Go::Task(_) => &glyphs::CHECK,
++        Go::Browser => &crate::browser::GLOBE,
+     }
+ }
+ 
+diff --git a/src/space.rs b/src/space.rs
+index 77d5f9b..d2fe420 100644
+--- a/src/space.rs
++++ b/src/space.rs
+@@ -77,6 +77,7 @@ pub enum Tab {
+     Skills,
+     Usage,
+     Fuel,
++    Browser,
+     Appearance,
+ }
+ 
+diff --git a/src/space_view.rs b/src/space_view.rs
+index 208c16d..c73bc90 100644
+--- a/src/space_view.rs
++++ b/src/space_view.rs
+@@ -2,6 +2,7 @@
+ //! and the fuel strip pinned to the bottom of the right sidebar.
+ 
+ use super::*;
++use crate::browser::settings;
+ use crate::space::{Space, Tab};
+ use crate::work::{self, HUMAN};
+ 
+@@ -751,14 +752,20 @@ fn access_picker(s: &State, k: &Kit) -> El {
+ fn settings_view(s: &State, k: &Kit) -> El {
+     let ws = &s.ws;
+     let mut tabs = row().gap(4.0);
+-    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel"), (Tab::Appearance, "Appearance")] {
+-        tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| s.ws.open_tab(t)));
++    for (t, label) in [(Tab::Agents, "Agents"), (Tab::Skills, "Skills"), (Tab::Usage, "AI usage"), (Tab::Fuel, "Fuel"), (Tab::Browser, "Browser"), (Tab::Appearance, "Appearance")] {
++        tabs = tabs.child(chip(label, format!("tab-{label}"), ws.tab == t, k, move |s| {
++            if t == Tab::Browser {
++                s.browser.load_settings();
++            }
++            s.ws.open_tab(t);
++        }));
+     }
+     let body = match ws.tab {
+         Tab::Agents => agents_view(s, k),
+         Tab::Skills => skills_view(s, k),
+         Tab::Usage => usage_view(s, k),
+         Tab::Fuel => fuel_view(s, k),
++        Tab::Browser => browser_view(s, k),
+         Tab::Appearance => appearance_view(s, k),
+     };
+     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+@@ -815,6 +822,164 @@ fn appearance_view(s: &State, k: &Kit) -> El {
+             .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+ }
+ 
++/// The engine's name for a browser's cookie format.
++fn engine_name(engine: browser_pane::BrowserEngineKind) -> &'static str {
++    match engine {
++        browser_pane::BrowserEngineKind::Chromium => "Chromium cookies",
++        browser_pane::BrowserEngineKind::Firefox => "Firefox cookies",
++        browser_pane::BrowserEngineKind::Safari => "Safari cookies",
++    }
++}
++
++/// Settings > Browser: import the sign-ins of every browser installed here, see what the last
++/// import brought, and choose how the pane behaves.
++fn browser_view(s: &State, k: &Kit) -> El {
++    let b = &s.browser;
++    let c = &b.cookies;
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or(0);
++
++    let mut sources = col().w_full().gap(6.0);
++    for (index, source) in c.sources.iter().enumerate() {
++        let mut profiles = row().gap(6.0).flex_wrap();
++        for profile in &source.profiles {
++            let id = source.id.clone();
++            let profile_id = profile.id.clone();
++            profiles = profiles.child(Button::new(format!("Import {}", profile.name))
++                .variant(ButtonVariant::GhostMuted)
++                .control_size(ControlSize::Small)
++                .disabled(c.busy())
++                .on_press(move |s: &mut State| s.browser.start_import(Some((id.clone(), profile_id.clone()))))
++                .build(k)
++                .key(format!("bimp-{index}-{}", profile.id)));
++        }
++        sources = sources.child(row().w_full().padding(8.0).gap(8.0).center_y().radius(k.radius.sm)
++            .child(text(source.name.clone()).font(k.ty.ui_medium).color(k.c.text_base))
++            .child(caption(engine_name(source.engine), k))
++            .child(el().grow(1.0))
++            .child(profiles));
++    }
++    if c.sources.is_empty() {
++        sources = sources.child(caption("No installed browser with cookies was found.", k));
++    }
++    if let Some(outcome) = &c.outcome {
++        for entry in &outcome.entries {
++            let line = match &entry.error {
++                Some(why) => format!("{}: {why}", entry.label),
++                None => format!("{}: {} imported, {} skipped, {} failed", entry.label, entry.imported, outcome.skipped, entry.failed),
++            };
++            let ink = if entry.error.is_some() { red() } else { k.c.text_muted };
++            sources = sources.child(text(line).font(k.ty.small).color(ink));
++        }
++    }
++
++    let line = c
++        .progress()
++        .or_else(|| (!c.note.is_empty()).then(|| c.note.clone()))
++        .or_else(|| {
++            b.settings.last_import.as_ref().map(|last| {
++                let names = last.sources.join(", ");
++                format!("Last import {}, {} cookies from {names}", relative(last.at, now), last.imported)
++            })
++        });
++    let count = match c.count {
++        Some(n) => format!("{n} cookies in Lumo's profile"),
++        None => "Counting cookies…".into(),
++    };
++
++    let import_all = Button::new("Import all".to_string())
++        .variant(ButtonVariant::Contrast)
++        .control_size(ControlSize::Small)
++        .disabled(c.busy() || c.sources.is_empty())
++        .on_press(|s: &mut State| s.browser.start_import(None))
++        .build(k)
++        .key("brw-import-all");
++    let rescan = Button::new("Refresh list".to_string())
++        .variant(ButtonVariant::Ghost)
++        .control_size(ControlSize::Small)
++        .on_press(|s: &mut State| {
++            s.browser.cookies.scan();
++            s.browser.cookies.refresh_count(s.browser.host.engine_profile_dir());
++        })
++        .build(k)
++        .key("brw-rescan");
++    let sign_out = Button::new("Sign out everywhere".to_string())
++        .variant(ButtonVariant::Danger)
++        .control_size(ControlSize::Small)
++        .disabled(c.busy())
++        .on_press(|s: &mut State| s.browser.start_clear())
++        .build(k)
++        .key("brw-clear");
++
++    let signins = col().w_full().padding(14.0).gap(10.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
++        .child(row().w_full().gap(8.0).center_y()
++            .child(text("Sign-ins").font(k.ty.ui_medium).color(k.c.text_base))
++            .child(el().grow(1.0))
++            .child(caption(&count, k)))
++        .child(caption("Copy the cookies of the browsers installed here into Lumo's own profile, so the pane and its agent tools start signed in. The other browsers keep their own cookies.", k))
++        .child(row().gap(6.0).center_y().child(import_all).child(rescan).child(sign_out))
++        .children(line.map(text))
++        .child(sources);
++
++    let home = field(&b.settings.home, "New tab page", |s| &mut s.browser.settings.home).build(k).key("brw-home").w(320.0);
++    let save_home = Button::new("Save".to_string())
++        .variant(ButtonVariant::GhostMuted)
++        .control_size(ControlSize::Small)
++        .on_press(|s: &mut State| s.browser.save_settings())
++        .build(k)
++        .key("brw-home-save");
++    let mut searches = row().gap(4.0);
++    for search in settings::Search::ALL {
++        searches = searches.child(chip(search.name(), format!("brw-search-{}", search.name()), b.settings.search == search, k, move |s| {
++            s.browser.settings.search = search;
++            s.browser.save_settings();
++        }));
++    }
++    let toggles = row().gap(4.0).flex_wrap()
++        .child(chip("Keep the engine warm", "brw-warm".into(), b.settings.keep_engine, k, |s| {
++            s.browser.settings.keep_engine = !s.browser.settings.keep_engine;
++            s.browser.save_settings();
++        }))
++        .child(chip("Pages follow the app theme", "brw-theme".into(), b.settings.follow_theme, k, |s| {
++            s.browser.settings.follow_theme = !s.browser.settings.follow_theme;
++            s.browser.save_settings();
++        }));
++    let open = Button::new("Open the browser".to_string())
++        .variant(ButtonVariant::Outline)
++        .control_size(ControlSize::Small)
++        .on_press(|s: &mut State| {
++            if !s.browser.open {
++                s.browser.toggle();
++            }
++            if !s.right.is_open() {
++                s.right.toggle();
++            }
++        })
++        .build(k)
++        .key("brw-open");
++
++    let options = col().w_full().padding(14.0).gap(12.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
++        .child(row().w_full().gap(8.0).center_y()
++            .child(text("Browser").font(k.ty.ui_medium).color(k.c.text_base))
++            .child(el().grow(1.0))
++            .child(open))
++        .child(picker_label("New tab page", k))
++        .child(row().gap(6.0).center_y().child(home).child(save_home))
++        .child(picker_label("Address bar search", k))
++        .child(searches)
++        .child(picker_label("Behaviour", k))
++        .child(toggles)
++        .child(caption("Search text goes to the chosen engine; addresses open as typed. Signing out clears cookies, HTTP sign-ins, saved permissions and site storage.", k));
++
++    col().grow(1.0).w_full().min_h(0.0)
++        .child(col().w_full().padding(18.0).gap(14.0)
++            .child(signins)
++            .child(options)
++            .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
++}
++
+ fn skills_view(s: &State, k: &Kit) -> El {
+     let ws = &s.ws;
+     let q = ws.skill_search.text.to_lowercase();
+diff --git a/src/theme.rs b/src/theme.rs
+index 02233e2..6b61421 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -78,6 +78,19 @@ impl Theme {
+         }
+     }
+ 
++    /// Whether the window draws dark, so engine pages match the app's scheme.
++    pub fn dark(&self) -> bool {
++        if self.id != CUSTOM {
++            return PRESETS.iter().find(|p| p.id == self.id).is_none_or(|p| p.dark);
++        }
++        let hex = self.custom[0].text.trim().trim_start_matches('#');
++        let channel = |at: usize| {
++            u8::from_str_radix(hex.get(at..at + 2).unwrap_or("1b"), 16).unwrap_or(0) as u32
++        };
++        let luma = channel(0) * 299 + channel(2) * 587 + channel(4) * 114;
++        luma < 128_000
++    }
++
+     /// Whether the custom colours are all valid.
+     pub fn custom_ok(&self) -> bool {
+         self.custom_seed().is_some()
+diff --git a/src/view.rs b/src/view.rs
+index 5760174..56f141e 100644
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -532,6 +532,7 @@ fn tab_strip(s: &State, k: &Kit) -> El {
+                 s.close_tab(p);
+             }
+         })
++        .on_reorder(|s: &mut State, shell::TabReorder { from, to, .. }, _| s.move_tab(from, to))
+         .build(k)
+ }
+ 
+@@ -1109,17 +1110,20 @@ fn center(s: &State, k: &Kit) -> El {
+ /// (provider quota and 24h tokens, space_view::fuel_card) pinned to its bottom. The strip is
+ /// outside the per-view body on purpose so it shows in every right-sidebar view, and the left
+ /// sidebar deliberately has no fuel block.
+-fn right_side(s: &State, k: &Kit) -> El {
+-    let body = if let Some(p) = &s.peeked {
++fn right_side(s: &State, k: &Kit, scale: (f32, f32)) -> El {
++    let body = if s.browser.open {
++        crate::browser::pane(s, k, scale)
++    } else if let Some(p) = &s.peeked {
+         peek_panel(p, k)
+     } else if s.ws.space == crate::space::Space::Agents {
+         agents_view::sessions(s, k)
+     } else {
+         pr_panel(s, k)
+     };
++    let fuel = if s.browser.open { el() } else { space_view::fuel_card(s, k) };
+     col().w_full().h_full().min_h(0.0)
+         .child(body.grow(1.0).min_h(0.0))
+-        .child(space_view::fuel_card(s, k))
++        .child(fuel)
+ }
+ 
+ /// The timeline's find bar and image viewer, mounted only in the Agents space.
+@@ -1141,6 +1145,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+         .children(in_code.then(|| text(title).font(k.ty.ui_medium).color(k.c.text_base)))
+         .children((in_code && !branch.is_empty()).then(|| pill(branch, green(), &k)));
+     let syncing = s.syncing.is_pending() || s.busy.is_some();
++    let browser_button = IconButton::new(&crate::browser::GLOBE)
++        .variant(IconButtonVariant::GhostMuted)
++        .expanded(s.browser.open)
++        .label("Browser").help("Browser (Ctrl+Alt+B)")
++        .on_press(|s: &mut State| s.browser.toggle())
++        .build(&k).key("browser-toggle");
++
+     let trail = row().gap(2.0).center_y()
+         .children((in_code && !s.note.is_empty()).then(|| text(if syncing && s.busy.is_none() { "Syncing…".to_string() } else { short(&s.note, 48) }).font(k.ty.small).color(k.c.text_faint).pr(6.0)))
+         .child(IconButton::new(&REFRESH).variant(IconButtonVariant::GhostMuted).label("Refresh").help("Refresh and fetch remote")
+@@ -1153,6 +1164,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+             .on_press(|s: &mut State| s.run_job("Pull")).build(&k).key("pull"))
+         .child(IconButton::new(&UP).variant(IconButtonVariant::GhostMuted).label("Push").help("Push")
+             .on_press(|s: &mut State| s.run_job("Push")).build(&k).key("push"))
++        // The browser lives in the right sidebar, so its trigger sits with the panel buttons.
++        .child(browser_button)
+         .child(Button::new(format!("Pulls {open_prs}")).variant(if s.right.is_open() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+             .control_size(ControlSize::Small).icon(&PULL)
+             .on_press(|s: &mut State| { s.right.toggle(); s.persist(); }).build(&k).key("pulls-toggle"))
+@@ -1170,7 +1183,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+ 
+     let base = SplitView::new(center(s, &k))
+         .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
+-        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
++        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k, crate::browser::surface(cx)))
+         .toolbar(toolbar)
+         .titlebar_inset(cx.titlebar_inset())
+         .frame_inset(8.0)

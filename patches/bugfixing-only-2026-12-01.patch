@@ -1,0 +1,369 @@
+diff --git a/src/main.rs b/src/main.rs
+index 7cb9f7f..34b431e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5,7 +5,9 @@
+ mod agents;
+ mod ai;
+ mod convo;
++mod dispatch;
+ mod git;
++mod lumo_config;
+ mod projects;
+ mod prs;
+ mod remote;
+diff --git a/src/serve/board.rs b/src/serve/board.rs
+index 658b878..f3c7660 100644
+--- a/src/serve/board.rs
++++ b/src/serve/board.rs
+@@ -3,6 +3,7 @@
+ use serde_json::{Value, json};
+ 
+ use super::{Request, Response};
++use crate::dispatch;
+ use crate::work;
+ 
+ pub fn channels() -> Response {
+@@ -54,12 +55,9 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
+     };
+     let id = work::post(channel, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
+     if !work::board_service_up() {
++        let deps = work::TurnDeps::production();
+         for handle in work::targets(&board, &ch, &body) {
+-            std::thread::spawn(move || {
+-                if let Err(e) = work::run_agent(&handle, channel, &work::TurnDeps::production()) {
+-                    let _ = work::post(channel, &handle, &format!("⚠️ my turn failed: {e}"));
+-                }
+-            });
++            let _ = dispatch::dispatch_agent(channel, &handle, "", true, &deps);
+         }
+     }
+     Ok(Response::ok(json!({ "id": id })))
+@@ -92,7 +90,7 @@ pub fn save_agent(req: &Request) -> Result<Response, Response> {
+     let display = Some(field("display")).filter(|d| !d.is_empty()).unwrap_or_else(|| handle.clone());
+     let m = work::Member {
+         handle, kind: "agent".into(), display, persona: field("persona"), model: field("model"),
+-        directory: field("directory"), agent: field("agent"), effort: field("effort"),
++        directory: field("directory"), agent: field("agent"), effort: field("effort"), ..work::Member::default()
+     };
+     Ok(Response::from_result(work::save_agent(&m).map(|()| json!({}))))
+ }
+diff --git a/src/space.rs b/src/space.rs
+index 82897e3..f602bd5 100644
+--- a/src/space.rs
++++ b/src/space.rs
+@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
+ use rune::{Latest, TextEdit, Waker};
+ 
+ use crate::convo;
++use crate::dispatch;
+ use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
+ 
+ pub const CHAT: &str = "chat";
+@@ -80,6 +81,7 @@ pub struct Ws {
+     pub task_group: &'static str,
+     pub task_kind: &'static str,
+     pub group_filter: Option<&'static str>,
++    pub kind_filter: Option<&'static str>,
+     pub open_task: Option<u32>,
+     pub fuel: Fuel,
+     pub fuel_hours: i64,
+@@ -146,6 +148,7 @@ impl Default for Ws {
+             task_group: "office",
+             task_kind: "anytime",
+             group_filter: None,
++            kind_filter: None,
+             open_task: None,
+             fuel: Fuel::default(),
+             fuel_hours: 24,
+@@ -397,19 +400,26 @@ impl Ws {
+         self.reload_board();
+     }
+ 
++    /// Wakes one agent for one channel: posts nothing itself (the human message is already
++    /// in the channel) and lets the shared dispatch run the turn in the background.
+     fn start_agent(&mut self, handle: String, channel: i64) {
++        // Layer 1 (the desktop's own UI bookkeeping): skip while this pair is tracked as
++        // running. Layer 2 (process-local, in `dispatch_agent`) is the authoritative dedup.
+         if self.running.contains(&(handle.clone(), channel)) {
+             return;
+         }
+         self.running.push((handle.clone(), channel));
+         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
+-        std::thread::spawn(move || {
+-            let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
+-            let _ = tx.send((handle, channel, r));
+-            if let Some(w) = waker {
++        // The shared dispatch posts its own failure notice; this callback only tells the
++        // desktop the turn finished, via the done channel so `poll` can clear `running`.
++        dispatch::on_complete(&handle, channel, move |h, ch| {
++            let _ = tx.send((h.to_string(), ch, Ok(String::new())));
++            if let Some(w) = &waker {
+                 w();
+             }
+         });
++        let deps = work::TurnDeps::production();
++        let _ = dispatch::dispatch_agent(channel, &handle, "", true, &deps);
+     }
+ 
+     /// Runs one agent turn for a conversation on a background thread.
+@@ -422,7 +432,7 @@ impl Ws {
+         std::thread::spawn(move || {
+             let r = turn();
+             let _ = tx.send((key, handle, r));
+-            if let Some(w) = waker {
++            if let Some(w) = &waker {
+                 w();
+             }
+         });
+@@ -483,6 +493,7 @@ impl Ws {
+             directory: self.a_dir.text.trim().to_string(),
+             agent: self.a_agent.clone(),
+             effort: self.a_effort.clone(),
++            ..Member::default()
+         };
+         match work::save_agent(&m) {
+             Ok(()) => {
+diff --git a/src/space_view.rs b/src/space_view.rs
+index 5466a85..c769331 100644
+--- a/src/space_view.rs
++++ b/src/space_view.rs
+@@ -301,6 +301,16 @@ fn channel_view(s: &State, k: &Kit) -> El {
+ 
+ // ---------- dash ----------
+ 
++/// Filter the task list by group, kind and the search needle.
++fn filter_tasks<'a>(list: &'a [work::Task], group: Option<&str>, kind: Option<&str>, needle: &str) -> Vec<&'a work::Task> {
++    let needle = needle.to_lowercase();
++    list.iter()
++        .filter(|t| group.is_none_or(|g| t.group == g))
++        .filter(|t| kind.is_none_or(|k| t.kind == k))
++        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
++        .collect()
++}
++
+ fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+     Button::new(label.to_string())
+         .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+@@ -313,11 +323,9 @@ fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State)
+ fn dash_view(s: &State, k: &Kit) -> El {
+     let ws = &s.ws;
+     let needle = ws.task_search.text.to_lowercase();
+-    let shown: Vec<&work::Task> = ws.tasks.iter()
+-        .filter(|t| ws.group_filter.is_none_or(|g| t.group == g))
+-        .filter(|t| needle.is_empty() || format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase().contains(&needle))
+-        .collect();
++    let shown = filter_tasks(&ws.tasks, ws.group_filter, ws.kind_filter, &needle);
+     let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
++    let kind_count = |k: &str| ws.tasks.iter().filter(|t| t.kind == k).count();
+     let filters = row().w_full().gap(4.0).center_y()
+         .child(chip(if ws.archive { "Archive" } else { "Tasks" }, "d-view".into(), true, k, |s| {
+             s.ws.archive = !s.ws.archive;
+@@ -331,6 +339,15 @@ fn dash_view(s: &State, k: &Kit) -> El {
+         .child(el().grow(1.0))
+         .child(TextInput::new(&ws.task_search).placeholder("Search tasks").leading_icon(&glyphs::SEARCH).clear_button()
+             .on_edit(|s: &mut State| &mut s.ws.task_search).build(k).key("task-search").w(260.0));
++    let mut kinds = row().w_full().gap(4.0).center_y();
++    for t in ["quick", "today", "anytime"] {
++        let cap = t.chars().next().unwrap().to_uppercase().collect::<String>() + &t[1..];
++        kinds = kinds.child(chip(&format!("{} {}", cap, kind_count(t)), format!("d-kind-{t}"), ws.kind_filter == Some(t), k, move |s| {
++            s.ws.kind_filter = if s.ws.kind_filter == Some(t) { None } else { Some(t) };
++        }));
++    }
++    kinds = kinds.child(el().w(8.0))
++        .child(chip("All kinds", "d-kind-all".into(), ws.kind_filter.is_none(), k, |s| s.ws.kind_filter = None));
+     let mut add = row().w_full().gap(6.0).center_y()
+         .child(TextInput::new(&ws.task_title).placeholder("New task: the outcome, in one line").leading_icon(&glyphs::PLUS)
+             .on_edit(|s: &mut State| &mut s.ws.task_title).on_submit(|s: &mut State, _| s.ws.add_task()).build(k).key("task-title").grow(1.0).min_w(0.0));
+@@ -377,7 +394,7 @@ fn dash_view(s: &State, k: &Kit) -> El {
+     let sub = format!("{} {} · dash.csv", ws.tasks.len(), if ws.archive { "archived" } else { "open" });
+     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
+         .child(header("Dash".into(), sub, k))
+-        .child(col().w_full().px(18.0).pt(12.0).gap(10.0).child(add).child(filters))
++        .child(col().w_full().px(18.0).pt(12.0).gap(10.0).child(add).child(filters).child(kinds))
+         .child(list.px(8.0).py(8.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+ }
+ 
+@@ -632,3 +649,29 @@ fn chat_view(s: &State, k: &Kit) -> El {
+         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
+         .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], k))))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::filter_tasks;
++    use crate::work::Task;
++
++    fn task(id: u32, group: &str, kind: &str, title: &str, tags: &str) -> Task {
++        Task { id, group: group.into(), title: title.into(), body: String::new(), kind: kind.into(), tags: tags.into(), updated: String::new() }
++    }
++
++    #[test]
++    fn filter_tasks_applies_group_kind_and_needle() {
++        let tasks = vec![
++            task(1, "office", "quick", "ship the fix", "urgent"),
++            task(2, "personal", "today", "book dentist", ""),
++            task(3, "office", "anytime", "read the paper", "urgent"),
++        ];
++        assert_eq!(filter_tasks(&tasks, None, None, "").len(), 3);
++        assert_eq!(filter_tasks(&tasks, Some("office"), None, "").len(), 2);
++        assert_eq!(filter_tasks(&tasks, None, Some("quick"), "").len(), 1);
++        assert_eq!(filter_tasks(&tasks, Some("office"), Some("quick"), "").len(), 1);
++        assert_eq!(filter_tasks(&tasks, None, None, "urgent").len(), 2);
++        assert_eq!(filter_tasks(&tasks, None, Some("today"), "dentist").len(), 1);
++        assert_eq!(filter_tasks(&tasks, Some("personal"), Some("quick"), "").len(), 0);
++    }
++}
+diff --git a/src/work.rs b/src/work.rs
+index 1e137ae..293e0ff 100644
+--- a/src/work.rs
++++ b/src/work.rs
+@@ -68,6 +68,10 @@ pub struct Member {
+     pub agent: String,
+     /// Reasoning effort (the model variant); "" = the model's default.
+     pub effort: String,
++    /// Permission level the agent runs at: "read", "write" or "owner".
++    pub permission_level: String,
++    /// Tools toggleable on top of the default set; empty = all of them.
++    pub tools: Vec<String>,
+ }
+ 
+ impl Member {
+@@ -77,11 +81,19 @@ impl Member {
+     }
+ }
+ 
+-const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,'')";
++const MEMBER_COLUMNS: &str = "handle, kind, display, COALESCE(persona,''), COALESCE(model,''), COALESCE(directory,''), COALESCE(agent,''), COALESCE(effort,''), COALESCE(permission_level,'write'), COALESCE(tools,'')";
+ 
+ fn member_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
++    let raw_tools: String = r.get(9)?;
+     Ok(Member { handle: r.get(0)?, kind: r.get(1)?, display: r.get(2)?, persona: r.get(3)?, model: r.get(4)?,
+-                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)? })
++                directory: r.get(5)?, agent: r.get(6)?, effort: r.get(7)?, permission_level: r.get(8)?, tools: parse_tools(&raw_tools) })
++}
++
++/// Tools as stored (JSON array), tolerating legacy comma-separated text.
++fn parse_tools(raw: &str) -> Vec<String> {
++    serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
++        raw.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
++    })
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -113,11 +125,19 @@ pub struct Board {
+ fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+     let c = Connection::open(db)?;
+     c.busy_timeout(std::time::Duration::from_secs(5))?;
+-    // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
+-    if c.prepare("SELECT agent, effort FROM members LIMIT 0").is_err() {
++    // Columns that arrived after the board schema; add them in place.
++    if c.prepare("SELECT agent FROM members LIMIT 0").is_err() {
+         let _ = c.execute("ALTER TABLE members ADD COLUMN agent TEXT DEFAULT ''", []);
++    }
++    if c.prepare("SELECT effort FROM members LIMIT 0").is_err() {
+         let _ = c.execute("ALTER TABLE members ADD COLUMN effort TEXT DEFAULT ''", []);
+     }
++    if c.prepare("SELECT permission_level FROM members LIMIT 0").is_err() {
++        let _ = c.execute("ALTER TABLE members ADD COLUMN permission_level TEXT DEFAULT 'write'", []);
++    }
++    if c.prepare("SELECT tools FROM members LIMIT 0").is_err() {
++        let _ = c.execute("ALTER TABLE members ADD COLUMN tools TEXT DEFAULT ''", []);
++    }
+     Ok(c)
+ }
+ 
+@@ -127,14 +147,23 @@ fn open() -> rusqlite::Result<Connection> {
+ 
+ /// The whole board as the sidebar needs it, plus the top-level messages of `channel`.
+ pub fn load_board(channel: Option<i64>) -> Board {
+-    match read_board(channel) {
++    load_board_at(&board_db(), channel)
++}
++
++/// Same as `load_board`, but read from `db` instead of the default board.
++pub fn load_board_at(db: &Path, channel: Option<i64>) -> Board {
++    match read_board_at(db, channel) {
+         Ok(b) => b,
+         Err(e) => Board { error: Some(format!("board: {e}")), ..Board::default() },
+     }
+ }
+ 
+ fn read_board(channel: Option<i64>) -> rusqlite::Result<Board> {
+-    let c = open()?;
++    read_board_at(&board_db(), channel)
++}
++
++fn read_board_at(db: &Path, channel: Option<i64>) -> rusqlite::Result<Board> {
++    let c = open_at(db)?;
+     let mut st = c.prepare(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE hidden = 0 ORDER BY kind DESC, handle"))?;
+     let members = st.query_map([], member_row)?
+         .collect::<rusqlite::Result<Vec<_>>>()?;
+@@ -202,12 +231,17 @@ pub fn post_at(db: &Path, channel: i64, author: &str, body: &str) -> Result<i64,
+ }
+ 
+ pub fn save_agent(m: &Member) -> Result<(), String> {
+-    let c = open().map_err(|e| e.to_string())?;
++    save_agent_at(&board_db(), m)
++}
++
++pub fn save_agent_at(db: &Path, m: &Member) -> Result<(), String> {
++    let c = open_at(db).map_err(|e| e.to_string())?;
++    let tools = serde_json::to_string(&m.tools).unwrap_or_else(|_| "[]".into());
+     c.execute(
+-        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
++        "INSERT INTO members (handle, kind, display, persona, model, directory, agent, effort, permission_level, tools, created_by, created_at) VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          ON CONFLICT (handle) DO UPDATE SET display = excluded.display, persona = excluded.persona, model = excluded.model, directory = excluded.directory,
+-           agent = excluded.agent, effort = excluded.effort, hidden = 0",
+-        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, HUMAN, now()]).map_err(|e| e.to_string())?;
++           agent = excluded.agent, effort = excluded.effort, permission_level = excluded.permission_level, tools = excluded.tools, hidden = 0",
++        params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, m.permission_level, tools, HUMAN, now()]).map_err(|e| e.to_string())?;
+     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
+     if let Some(g) = general {
+         let _ = c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![g, m.handle]);
+@@ -596,6 +630,45 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
+ 
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    /// A save_agent round trip keeps the new columns: permission level and tools.
++    #[test]
++    fn save_agent_round_trips_permission_and_tools() {
++        let dir = std::env::temp_dir().join(format!("lumo-save-agent-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let db = dir.join("scratch.db");
++        let conn = rusqlite::Connection::open(&db).unwrap();
++        conn.execute_batch(
++            "CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, topic TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'channel', created_by TEXT DEFAULT '', created_at REAL, archived_at REAL);
++             CREATE TABLE channel_members (channel_id INTEGER, handle TEXT, PRIMARY KEY (channel_id, handle));
++             CREATE TABLE agent_sessions (handle TEXT, channel_id INTEGER, session_id TEXT NOT NULL, PRIMARY KEY (handle, channel_id));
++             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
++             CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL, UNIQUE (author, request_id));
++             CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', session_id TEXT DEFAULT '', created_by TEXT DEFAULT '', hidden INTEGER DEFAULT 0, color TEXT DEFAULT '', created_at REAL, role TEXT DEFAULT 'worker');",
++        ).unwrap();
++        conn.execute("INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (1, 'general', 'channel', 'santhosh', 1.0)", []).unwrap();
++        conn.close().unwrap();
++
++        let mut m = Member { handle: "tester".into(), kind: "agent".into(), display: "Tester".into(), persona: "p".into(), model: "".into(), directory: "".into(), agent: "build".into(), effort: "high".into(), permission_level: "owner".into(), tools: vec!["lumo_create_agent".into(), "lumo_update_agent".into()] };
++        save_agent_at(&db, &m).unwrap();
++
++        let loaded: Member = open_at(&db).unwrap().query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = 'tester'"), [], member_row).unwrap();
++        assert_eq!(loaded.permission_level, "owner");
++        assert_eq!(loaded.tools, vec!["lumo_create_agent".to_string(), "lumo_update_agent".to_string()]);
++        let dm: String = open_at(&db).unwrap().query_row("SELECT name FROM channels WHERE name = 'dm-tester'", [], |r| r.get(0)).unwrap();
++        assert_eq!(dm, "dm-tester");
++
++        // The update path overwrites the new columns and unhides the agent.
++        m.permission_level = "read".into();
++        m.tools = vec!["lumo_update_agent".into()];
++        save_agent_at(&db, &m).unwrap();
++        let loaded: Member = open_at(&db).unwrap().query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE handle = 'tester'"), [], member_row).unwrap();
++        assert_eq!(loaded.permission_level, "read");
++        assert_eq!(loaded.tools, vec!["lumo_update_agent".to_string()]);
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+ 
+ // ---------- channels: create, archive, delete ----------
