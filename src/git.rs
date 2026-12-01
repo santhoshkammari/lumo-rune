@@ -196,6 +196,15 @@ pub fn stage(tree: &Path, path: &str) -> Result<(), String> {
     git(tree, &["add", "--", path]).map(|_| ())
 }
 
+pub fn stage_many(tree: &Path, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(tree, &args).map(|_| ())
+}
+
 pub fn unstage(tree: &Path, path: &str) -> Result<(), String> {
     git(tree, &["reset", "-q", "--", path]).map(|_| ())
 }
