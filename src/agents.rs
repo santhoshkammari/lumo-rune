@@ -175,6 +175,8 @@ pub struct Oc {
     pub chat: Chat,
     pub slash_search: TextEdit,
     pub at_search: TextEdit,
+    /// Search buffer for the prompt-history popover's pinned field (visual state only).
+    pub history_search: TextEdit,
     pub suggestion_sel: usize,
     pub hovered_subagent: Option<String>,
     child_parent: Option<String>,
@@ -220,6 +222,7 @@ impl Default for Oc {
             chat: Chat::default(),
             slash_search: TextEdit::new(""),
             at_search: TextEdit::new(""),
+            history_search: TextEdit::new(""),
             suggestion_sel: 0,
             hovered_subagent: None,
             child_parent: None,

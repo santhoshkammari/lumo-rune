@@ -90,6 +90,7 @@ pub(super) fn center(s: &State, k: &Kit) -> El {
         .child(head)
         .child(col().w_full().grow(1.0).min_h(0.0).child(timeline))
         .children(suggestion_view(s, k))
+        .children(history_view::view(s, k))
         .child(session_view::composer::dock(s, p))
 }
 
