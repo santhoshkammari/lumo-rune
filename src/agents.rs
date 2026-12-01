@@ -208,6 +208,7 @@ pub struct Oc {
     media_ready: bool,
     commands_load: Latest<Vec<chat::Command>>,
     choices_load: Latest<Vec<Choice>>,
+    history_load: Latest<(Vec<String>, Vec<String>)>,
     children_load: Latest<Result<(String, Vec<chat::Child>), String>>,
     children_at: Instant,
     attach_load: Latest<Loaded>,
@@ -262,6 +263,7 @@ impl Default for Oc {
             media_ready: false,
             commands_load: Latest::default(),
             choices_load: Latest::default(),
+            history_load: Latest::default(),
             children_load: Latest::default(),
             children_at: long_ago,
             attach_load: Latest::default(),
@@ -538,9 +540,12 @@ impl Oc {
         self.catalog_load.set_waker(w.clone());
         self.commands_load.set_waker(w.clone());
         self.choices_load.set_waker(w.clone());
+        self.history_load.set_waker(w.clone());
         self.children_load.set_waker(w.clone());
         self.uploads.set_waker(w.clone());
         self.attach_load.set_waker(w);
+        // The doc is read once on start; prompts sent while it is in flight are overlaid.
+        self.history_load.request((), |_| crate::prompt_history::load(&crate::prompt_history::path()));
     }
 
     /// Loads the agent and model pickers' catalog if nothing has yet (e.g. from Settings → Agents).
@@ -821,6 +826,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
             return;
         }
         self.active = Some(id.to_string());
+        self.chat.history_search_cancel();
         *self.talk.borrow_mut() = None;
         self.talk_fp = TalkFp::default();
         // A route change cancels a queued-prompt edit and restores its stash as the draft.
@@ -1085,6 +1091,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         oc.chat.choices = c;
         oc.chat.choices_at = Some(Instant::now());
         changed = true;
+    }
+    if let Some((normal, shell)) = oc.history_load.take() {
+        if oc.chat.hydrate(normal, shell) {
+            let _ = crate::prompt_history::save(
+                &crate::prompt_history::path(), &oc.chat.history, &oc.chat.shell_history,
+            );
+        }
     }
     if let Some(r) = oc.children_load.take() {
         match r {
@@ -1647,8 +1660,21 @@ impl ComposerHost for State {
         };
         let echo = match &prompt.command {
             Some(cmd) => format!("/{cmd} {}", wire.display),
-            None => wire.display,
+            None => wire.display.clone(),
         };
+        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
+            t.messages.push(Message::User { id: mid.clone(), text: echo.clone() });
+        }
+
+        self.oc.chat.remember(&text);
+        self.oc.chat.history_search_cancel();
+        if self.oc.chat.hydrated {
+            let _ = crate::prompt_history::save(
+                &crate::prompt_history::path(), &self.oc.chat.history, &self.oc.chat.shell_history,
+            );
+        }
+
+
         let focused = self.oc.edit.focused;
         self.oc.chat.remember(&text);
         self.oc.edit = TextEdit::new("");
@@ -1758,14 +1784,62 @@ impl ComposerHost for State {
                 return true;
             }
         }
-        let shell = self.oc.shell_mode();
-        if ev.key == Key::Up && self.oc.edit.range().0 == 0
-            && self.oc.chat.history_up_mode(&mut self.oc.edit, shell) {
+        let mods = ev.mods;
+        let plain = !mods.alt && !mods.ctrl && !mods.cmd;
+        // Shift+Up on an empty draft opens the search list with the newest prompt previewed.
+        if plain && mods.shift && ev.key == Key::Up && self.oc.edit.text.is_empty()
+            && self.oc.chat.history_search_open(&mut self.oc.edit, false, self.oc.active.clone())
+        {
+            tx.instant();
+            return true;
+        }
+        if self.oc.chat.search.is_some() {
+            // A direct edit of the preview ends recall and puts the draft back.
+            let preview = self.oc.chat.search.as_ref()
+                .and_then(|s| s.rows.get(s.at).cloned()).unwrap_or_default();
+            if self.oc.edit.text != preview {
+                self.oc.chat.history_search_restore(&mut self.oc.edit);
+                tx.instant();
+                return true;
+            }
+            let handled = if ev.key == Key::Escape || (mods.cmd && ev.key == Key::Command('g')) {
+                self.oc.chat.history_search_restore(&mut self.oc.edit)
+            } else if plain && ev.key == Key::Up {
+                self.oc.chat.history_search_step(true, &mut self.oc.edit)
+            } else if plain && ev.key == Key::Down {
+                self.oc.chat.history_search_step(false, &mut self.oc.edit)
+            } else if plain && (ev.key == Key::Tab || ev.key == Key::Enter) {
+                self.oc.chat.history_search_accept(&mut self.oc.edit)
+            } else if plain {
+                // Typing goes to the search field, which refilters and previews the first hit.
+                let query = self.oc.chat.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+                let next = match &ev.key {
+                    Key::Text(s) => Some(format!("{query}{s}")),
+                    Key::Backspace => Some(query.chars().take(query.chars().count().saturating_sub(1)).collect()),
+                    _ => None,
+                };
+                match next {
+                    Some(next) => self.oc.chat.history_search_query(next, &mut self.oc.edit),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if handled {
+                tx.instant();
+                return true;
+            }
+        }
+        if self.oc.chat.search.is_none() && ev.key == Key::Up && self.oc.edit.range().0 == 0
+            && self.oc.chat.history_up(&mut self.oc.edit) {
+
             tx.instant();
             return true;
         }
         let caret_end = self.oc.edit.range().1 == self.oc.edit.text.len();
-        if ev.key == Key::Down && caret_end && self.oc.chat.history_down_mode(&mut self.oc.edit, shell) {
+        if self.oc.chat.search.is_none() && ev.key == Key::Down && caret_end
+            && self.oc.chat.history_down(&mut self.oc.edit) {
+
             tx.instant();
             return true;
         }
