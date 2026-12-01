@@ -8,6 +8,7 @@ mod chat;
 mod ai;
 mod convo;
 mod git;
+mod fuel;
 mod projects;
 mod prs;
 mod remote;
