@@ -156,6 +156,15 @@ pub fn branches(repo: &Path) -> Result<Vec<String>, String> {
     Ok(out.lines().map(str::to_string).collect())
 }
 
+/// Creates `name` from `from` (or HEAD) without switching to it.
+pub fn create_branch(repo: &Path, name: &str, from: &str) -> Result<(), String> {
+    let mut args = vec!["branch", name];
+    if !from.is_empty() {
+        args.push(from);
+    }
+    git(repo, &args).map(|_| ())
+}
+
 /// Adds a worktree for a new branch next to the repository: `<repo>-<branch>`.
 pub fn add_worktree(repo: &Path, branch: &str) -> Result<PathBuf, String> {
     let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

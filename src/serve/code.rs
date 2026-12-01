@@ -284,3 +284,59 @@ pub fn github_comment(req: &Request, kind: &str, n: u32) -> Result<Response, Res
     remote::comment(&slug(req)?, gh_kind(kind)?, n, &req.required("body")?).map_err(fail)?;
     Ok(Response::done())
 }
+
+fn param(req: &Request, key: &str) -> String {
+    req.param(key).unwrap_or_default()
+}
+
+fn said(out: String) -> Response {
+    Response::ok(json!({ "output": out }))
+}
+
+pub fn create_branch(req: &Request) -> Result<Response, Response> {
+    let name = req.required("name")?;
+    git::create_branch(&repo(req)?, name.trim(), &param(req, "from")).map_err(fail)?;
+    git::invalidate();
+    Ok(Response::done())
+}
+
+pub fn github_create_pr(req: &Request) -> Result<Response, Response> {
+    let repo = repo(req)?;
+    let head = req.required("head")?;
+    let title = req.param("title").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| head.clone());
+    let out = remote::create_pr(&repo, &slug(req)?, &head, &req.required("base")?, &title, &param(req, "body"), param(req, "draft") == "true")
+        .map_err(fail)?;
+    Ok(said(out))
+}
+
+pub fn github_create_issue(req: &Request) -> Result<Response, Response> {
+    let out = remote::create_issue(&repo(req)?, &slug(req)?, &req.required("title")?, &param(req, "body")).map_err(fail)?;
+    Ok(said(out))
+}
+
+pub fn github_merge(req: &Request, n: u32) -> Result<Response, Response> {
+    let method = req.param("method").unwrap_or_else(|| "merge".into());
+    if !matches!(method.as_str(), "merge" | "squash" | "rebase") {
+        return Err(Response::error(400, "method is merge, squash or rebase"));
+    }
+    let out = remote::merge_pr(&repo(req)?, &slug(req)?, n, &method, param(req, "delete") == "true").map_err(fail)?;
+    Ok(said(out))
+}
+
+pub fn github_state(req: &Request, kind: &str, n: u32) -> Result<Response, Response> {
+    let action = req.required("action")?;
+    if !matches!(action.as_str(), "close" | "reopen") {
+        return Err(Response::error(400, "action is close or reopen"));
+    }
+    let out = remote::set_state(&repo(req)?, &slug(req)?, gh_kind(kind)?, n, &action).map_err(fail)?;
+    Ok(said(out))
+}
+
+pub fn github_review(req: &Request, n: u32) -> Result<Response, Response> {
+    let event = req.required("event")?;
+    if !matches!(event.as_str(), "approve" | "request-changes" | "comment") {
+        return Err(Response::error(400, "event is approve, request-changes or comment"));
+    }
+    let out = remote::review(&slug(req)?, n, &event, &param(req, "body")).map_err(fail)?;
+    Ok(said(out))
+}

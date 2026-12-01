@@ -21,7 +21,7 @@ struct CodeView: View {
 
     var body: some View {
         List {
-            Section { branch }
+            Section { VStack(alignment: .leading, spacing: 10) { RepoChip(); branch } }
                 .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 .listRowBackground(Slack.background).listRowSeparator(.hidden)
             if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
