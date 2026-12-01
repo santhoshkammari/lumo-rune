@@ -20,13 +20,18 @@ lumo-rune/
       LumoPhoneApp.swift  @main, AppModel (saved connections, repo, agents), tab bar, connection editor
       API.swift           Lumo client + every JSON model
       Components.swift    theme, avatars, tiles, composer, ConversationView, Loader
-      HomeView.swift      Home: Code, Lumo chat, channels, a DM per agent
+      Slack.swift         Slack theme (aubergine header, colours) + components (tiles, chips, section headers, rows, message row) + Route
+      SlackLogic.swift    Foundation-only logic: Home sections/sort/filter, mentions, day labels, activity, search (tested in ios/LumoLogic)
+      SlackHome.swift     Home tab: header, banner, tiles, Unreads/Channels/DMs/Agents sections, add-channel popover, new message
+      ChannelScreen.swift channel/DM: glass name capsule, Welcome header, day separators, Slack composer (@, /, Aa, emoji), details
+      SlackTabs.swift     DMs, Activity, More and Search tabs
+      WorkspaceDrawer.swift  workspace (connection) switcher, Preferences, Help
       DashView.swift      Dash tab: filter pills, swipe to finish, quick capture bar for tasks and ideas
       CodeView.swift      worktree changes, stage, diff, commit, pull/push
       PRsView.swift       local PRs, GitHub PRs and issues, GitHub-mobile-style detail
       DiffView.swift      patch splitting, files list, coloured diff text
       AgentsView.swift    OpenCode sessions with smart tiles, chat-style transcript
-      MoreView.swift      chat, agent editor (OpenCode agent, model, effort), skills, usage, fuel, connections
+      MoreView.swift      screens pushed from More: chat, agent editor (OpenCode agent, model, effort), skills, usage, fuel, connections
 ```
 
 ## Run it
@@ -75,12 +80,15 @@ This is a personal sideloaded app, not an App Store build.
    Reuse the desktop's functions (`work::`, `git::`, `prs::`, `remote::`, `convo::`) rather than
    rewriting logic, so the phone and desktop never disagree.
 2. Test it from the laptop: `curl -H "Authorization: Bearer $(cat ~/.config/lumo/serve.token)" localhost:7744/api/...`
-3. Add the model to `API.swift`, then the view. Conversations reuse `ConversationView`
+3. Add the model to `API.swift`, then the view. Pure logic goes in `SlackLogic.swift` with a test in
+   `ios/LumoLogic` (`cd ios/LumoLogic && swift test`, runs on Linux). `python ios/scripts/smoke_api.py`
+   checks every GET the app makes against the Swift models. Conversations reuse `ConversationView`
    (`.board`, `.timeline` or `.bubbles` style); one-shot screens reuse `Loader`.
 
 ## Design
 
-- Liquid Glass for floating controls only (tab bar, composer, filter chips). Content sits on solid grouped cards.
-- GitHub iOS look: system black background, grouped grey cards, small filled `IconTile`s (`Theme.green/purple/teal/yellow/pink/slate`, never blue or orange), filled PR state badges, grey filter capsules. Chats hide the tab bar; the composer has a back button at the thumb. Dash's capture bar lives in `tabViewBottomAccessory` (one line with the minimized tab button) and opens the full `QuickCapture` with the keyboard. The logo is the living loop from `assets/brand/living_loop.py 5` (`mark.png`): one lavender loop on dark graphite; `LumoMark` draws it in SwiftUI and `Resources/AppIcon.png` is the app icon.
-- Channels feel like Slack (rounded-square avatars, grouped messages), PRs like GitHub mobile
-  (state icons, branch chips, files changed card, comment cards), agents and chat like Messages (bubbles).
+- Slack iOS, dark: aubergine gradient header (`Slack.header`) on a #1A1D21 canvas, five tabs Home / DMs / Activity / More / Search (search role), lavender selected tab.
+- Home: workspace logo (opens the drawer) and a glass capsule with the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Add channel" / "+ Start a new message" / "+ Add teammates"; a floating "+".
+- Channels: back circle + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
+- Liquid Glass for floating controls only. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
+- Pushed screens keep their own look: PRs like GitHub mobile, sessions and chat like Messages. They must not wrap themselves in a NavigationStack; every tab owns one and pushes `Route`s via `.slackRoutes()`.
