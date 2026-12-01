@@ -15,6 +15,8 @@ rune-knobs = { git = "https://github.com/santhoshkammari/rune", rev = "68d599e46
 rusqlite = { version = "0.32", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+opentunnel = "0.7"
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 # Keep opencode-rune's transitive rune crates on the same fork and rev as this app.
 [patch."https://github.com/anomalyco/rune"]

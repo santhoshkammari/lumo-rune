@@ -8,7 +8,8 @@ A local GitHub on [Rune](https://github.com/anomalyco/rune): git worktrees, bran
 cargo run -- /path/to/repo           # open the window from source
 ./scripts/install.sh                  # rebuild + install; refreshes launcher and icon
 cargo test
-cargo run -- serve                  # API for the iPhone app (port 7744)
+cargo run -- serve                  # API for the iPhone app (port 7744, same Wi-Fi)
+cargo run -- serve --remote         # also prints a public HTTPS URL + token (any network)
 ```
 
 The launcher always points at `~/.cargo/bin/lumo-rune`; `scripts/install.sh` uses `--force`
