@@ -1346,7 +1346,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
-    let root = rune_kit::root(base, overlays);
+    // The page takes file drags from other apps; timeline images dragged out of Lumo are
+    // handled by the composer's own drop target below. The overlay is inert and inertly drawn
+    // above every page, so a drop on unrelated UI can never be stolen by it.
+    let size = cx.layout_size("kit-root").map(|s| (s[0], s[1])).unwrap_or((0.0, 0.0));
+    let root = rune_kit::root(base, overlays)
+        .on_drop_files(crate::dropzone::drop)
+        .accepts_files(|path| !session_view::images::drag::is_own(path))
+        .on_drop_hover(crate::dropzone::hover)
+        .on_window_focus(|s: &mut State, focused, tx: &mut Tx| {
+            if !focused {
+                crate::dropzone::cancel(s, tx);
+            }
+        })
+        .child(crate::dropzone::overlay(s, k, size, cx.is_reduced_motion()));
     crate::prof_end("view", profile);
     root
 }

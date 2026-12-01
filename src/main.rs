@@ -24,6 +24,7 @@ mod tools;
 mod view;
 mod work;
 mod dash;
+mod dropzone;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,6 +126,8 @@ pub struct State {
     note: String,
     ws: space::Ws,
     oc: agents::Oc,
+    /// Files dragged over the window: the composer drop overlay's presence.
+    dropzone: dropzone::Dropzone,
     ov: session_view::ViewState,
     dock: session_view::dock::Dock,
     talk: Vec<convo::Note>,
@@ -285,6 +288,7 @@ impl State {
             note: String::new(),
             ws: space::Ws::default(),
             oc: agents::Oc::default(),
+            dropzone: dropzone::Dropzone::default(),
             ov: session_view::ViewState::default(),
             dock: session_view::dock::Dock::default(),
             talk: vec![],
@@ -886,6 +890,7 @@ fn setup(s: &mut State, waker: Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
     let mut changed = s.ws.poll();
+    changed |= dropzone::poll(s, tx);
     changed |= agents::poll(s, now, tx);
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
@@ -989,6 +994,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // Escape during a file drag clears the overlay without attaching anything.
+    if e.key == rune::Key::Escape && s.dropzone.shown() {
+        dropzone::cancel(s, tx);
+        return true;
+    }
     if e.mods.ctrl && e.is_command('k') {
         if s.palette.is_some() { s.palette = None } else { palette::open(s, tx) }
         return true;
