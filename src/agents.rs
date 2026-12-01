@@ -2105,9 +2105,7 @@ impl ComposerHost for State {
             .map(|(r, id)| (r.start + mark_shift..r.end + mark_shift, id.as_str()))
             .collect::<Vec<_>>())
             .into();
-        opencode_kit::mention::set_user_mentions(&mid, marks);        if let Some(t) = self.oc.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text: echo.clone() });
-        }
+        opencode_kit::mention::set_user_mentions(&mid, marks);
 
         self.oc.chat.remember(&text);
         self.oc.chat.history_search_cancel();
