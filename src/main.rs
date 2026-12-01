@@ -6,6 +6,7 @@ mod access;
 mod agents;
 mod chat;
 mod convo;
+mod composer_chrome;
 mod git;
 mod fuel;
 mod projects;
