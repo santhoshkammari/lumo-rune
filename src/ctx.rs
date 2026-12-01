@@ -19,6 +19,8 @@ pub enum Target {
     Agent(String),
     Task(u32),
     Message { channel: i64, body: String },
+    /// An OpenCode timeline message holding pictures, in `session`.
+    AgentMessage { session: String, message: String },
     Session(String),
     Pr(u32),
 }
@@ -138,6 +140,12 @@ fn items(s: &State, target: &Target, open_sub: Option<&'static str>) -> Vec<Menu
                     s.ws.insert_draft(&format!("{quoted}\n"));
                 }),
             ]
+        }
+        Target::AgentMessage { message, .. } => {
+            let mid = message.clone();
+            vec![act("Reply with image", &glyphs::FILE_IMAGE, move |s| {
+                s.reply_with_image(&mid);
+            })]
         }
         Target::Pr(id) => {
             let id = *id;

@@ -10,6 +10,7 @@ use std::time::Instant;
 use opencode_kit::model::Attachment;
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
+use session_view::composer::attachments::push_unique;
 use serde_json::Value;
 
 /// Largest file accepted as an attachment (20 MiB).
@@ -149,6 +150,14 @@ fn first_text<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| text(v, key))
 }
 
+/// One reply attachment, keeping upstream's `push_unique` dedupe and the size cap.
+fn push_reply(list: &mut Vec<Attachment>, a: Attachment) -> bool {
+    if a.bytes.len() > MAX_BYTES {
+        return false;
+    }
+    push_unique(list, a)
+}
+
 impl Chat {
     /// Commands from /api/command: a data array or a bare array.
     pub fn parse_commands(v: &serde_json::Value) -> Vec<Command> {
@@ -282,6 +291,20 @@ impl Chat {
     /// Moves the files out, leaving the list empty.
     pub fn take_files(&mut self) -> Vec<Attachment> {
         std::mem::take(&mut self.files)
+    }
+
+    /// Starts a reply draft with `files`, in order and deduped. Returns how many attached.
+    /// Nothing usable is a no-op: an existing draft is never cleared for an empty reply.
+    pub fn start_reply(&mut self, files: Vec<Attachment>) -> usize {
+        let mut ready = Vec::with_capacity(files.len());
+        for file in files {
+            push_reply(&mut ready, file);
+        }
+        if ready.is_empty() {
+            return 0;
+        }
+        self.files = ready;
+        self.files.len()
     }
 
     /// Records a sent prompt: at most 100, never empty nor a repeat of the newest entry.

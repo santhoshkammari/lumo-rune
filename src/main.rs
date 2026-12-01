@@ -15,6 +15,7 @@ mod ctx;
 mod palette;
 mod theme;
 mod providers;
+mod reply_image;
 mod rich;
 mod serve;
 mod session;
