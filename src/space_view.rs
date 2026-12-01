@@ -304,9 +304,13 @@ fn channel_view(s: &State, k: &Kit) -> El {
     }
     let input = chat_input(&ws.draft, format!("Message {title}")).on_edit(|s: &mut State| &mut s.ws.draft)
         .on_key(|s: &mut State, ev, _| s.ws.mention_key(&ev.key))
+        .on_change(|s: &mut State, _| s.ws.refresh_skills())
         .on_submit(|s: &mut State, _| s.ws.send()).build(k).key("draft");
     let tools = vec![
-        chat_tool("@", "Tag an agent (@name)", "draft-tag".into(), k, |s: &mut State| s.ws.insert_draft("@")),
+        chat_tool("@", "Tag an agent or skill (@name)", "draft-tag".into(), k, |s: &mut State| {
+            s.ws.insert_draft("@");
+            s.ws.refresh_skills();
+        }),
         chat_tool("#", "Link a channel", "draft-hash".into(), k, |s: &mut State| s.ws.insert_draft("#")),
     ];
     let mut composer = col().w_full().px(8.0).pb(8.0).pt(2.0).gap(6.0);

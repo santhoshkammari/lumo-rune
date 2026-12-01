@@ -171,7 +171,7 @@ pub struct Ws {
     pub fuel_load: Latest<Fuel>,
     pub tab: Tab,
     pub skills: Vec<Skill>,
-    skills_loaded: bool,
+    skills_at: Option<Instant>,
     pub skills_load: Latest<Vec<Skill>>,
     pub skill_search: TextEdit,
     pub usage: Result<Vec<Usage>, String>,
@@ -259,8 +259,8 @@ impl Default for Ws {
             fuel_load: Latest::default(),
             tab: Tab::Agents,
             skills: vec![],
-            skills_loaded: false,
-            skills_load: Latest::default(),
+            skills_at: None,
+            skills_load: Latest::default().debounce(Duration::from_millis(60)),
             skill_search: TextEdit::new(""),
             usage: Ok(vec![]),
             usage_load: Latest::default(),
@@ -345,7 +345,7 @@ impl Ws {
         self.tab = tab;
         match tab {
             Tab::Agents => self.reload_board(),
-            Tab::Skills if !self.skills_loaded && !self.skills_load.is_pending() => self.skills_load.request((), work::skills),
+            Tab::Skills if self.skills.is_empty() && !self.skills_load.is_pending() => self.skills_load.request((), work::skills),
             Tab::Usage => self.usage_load.request((), crate::fuel::load),
             Tab::Fuel => {
                 self.reload_fuel();
@@ -476,6 +476,14 @@ impl Ws {
             out
         };
         out
+    }
+
+    /// Re-reads the skills/workflows folder so @ matches reflect adds and deletes right away.
+    pub fn refresh_skills(&mut self) {
+        if self.tag_query().is_some_and(|(_, sigil, _)| sigil == '@') {
+            self.skills_at = Some(Instant::now());
+            self.skills_load.request((), work::skills);
+        }
     }
 
     /// Replaces the tag word at the caret with `insert` and a space.
@@ -912,12 +920,15 @@ impl Ws {
         }
         if let Some(sk) = self.skills_load.take() {
             self.skills = sk;
-            self.skills_loaded = true;
+            self.skills_at = Some(Instant::now());
             changed = true;
         }
-        // The @ picker offers skills alongside agents, so load them once at startup too.
-        if !self.skills_loaded && !self.skills_load.is_pending() {
-            self.skills_load.request((), work::skills);
+        // A skill added or removed while the @ picker stays open shows up on the next scan.
+        if self.tag_query().is_some_and(|(_, sigil, _)| sigil == '@')
+            && self.skills_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(2))
+            && !self.skills_load.is_pending()
+        {
+            self.refresh_skills();
         }
         if let Some(u) = self.usage_load.take() {
             // A provider that failed this round keeps its last windows (Claude's 5h / 7d).
