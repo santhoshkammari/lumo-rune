@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rune::{El, Image, ImageCache, Tx, Waker};
+use rune::{El, Image, ImageCache, LinkPaint, Span, Tx, Waker};
+use opencode_kit::mention::{self, SessionRef};
+use opencode_kit::model::SessionInfo;
 use rune_kit::{IconButton, IconButtonVariant, Kit, Markdown, glyphs};
 
 use crate::State;
@@ -21,11 +23,45 @@ thread_local! {
     static IMAGES: RefCell<HashMap<PathBuf, Image>> = RefCell::new(HashMap::new());
     /// Linkified message bodies, keyed by the body itself. Bounded so long sessions cannot grow forever.
     static LINKED: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Sessions the current frame can turn into chips, refreshed from State in view().
+    static SESSIONS: RefCell<Sessions> = RefCell::new(Sessions::default());
 }
 
 /// Starts the image decoder; call once from the app's setup with its waker.
 pub fn setup(waker: Waker) {
     CACHE.with(|c| *c.borrow_mut() = Some(ImageCache::new(waker)));
+}
+
+/// What the current window knows about sessions mentioned in a message.
+#[derive(Clone, Debug, Default)]
+pub struct Sessions {
+    pub known: HashMap<String, SessionRef>,
+    pub active: Option<String>,
+    pub now: i64,
+}
+
+impl Sessions {
+    pub fn new(list: &[SessionInfo], active: Option<&str>, now: i64) -> Self {
+        let mut known = HashMap::new();
+        for s in list {
+            if s.archived.is_none() {
+                known.insert(s.id.clone(), SessionRef {
+                    title: s.title.clone(), parent: s.parent.clone(),
+                    busy: s.busy.is_some(), updated: s.updated,
+                });
+            }
+        }
+        Sessions { known, active: active.map(str::to_owned), now }
+    }
+}
+
+/// Refreshed once per frame from State, so every bubble draws the same chips.
+pub fn set_sessions(list: &[SessionInfo], active: Option<&str>, now: i64) {
+    SESSIONS.with(|s| *s.borrow_mut() = Sessions::new(list, active, now));
+}
+
+fn sessions() -> Sessions {
+    SESSIONS.with(|s| s.borrow().clone())
 }
 
 /// A file the right panel is showing, read when it was opened.
@@ -200,6 +236,9 @@ fn image_for(src: &str) -> Option<Image> {
 }
 
 pub fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if let Some(id) = crate::session_chips::chip_of_link(url) {
+        return s.open_mentioned(id);
+    }
     if let Some(name) = url.strip_prefix("lumo:channel/") {
         return s.ws.open_channel_named(name);
     }
@@ -227,7 +266,22 @@ fn linked(body: &str) -> String {
 }
 
 pub fn markdown(body: &str, k: &Kit) -> El {
-    Markdown::new(linked(body))
+    markdown_with(body, k, &sessions())
+}
+
+/// A message body whose session ids are chips, with the current window's titles and hover tips.
+pub fn markdown_with(body: &str, k: &Kit, s: &Sessions) -> El {
+    let linked_body = linked(body);
+    let shown = crate::session_chips::rewrite(&linked_body, |id| s.known.get(id).cloned(), s.active.as_deref())
+        .unwrap_or(linked_body);
+    let tips: HashMap<String, String> = s.known.iter()
+        .map(|(id, info)| (crate::session_chips::chip_link(id), crate::session_chips::tip(info, id, s.now)))
+        .collect();
+    let ink = k.c.text_base;
+    let muted = k.c.text_muted;
+    let chip_bg = k.c.layer_02;
+    let known_ids: std::collections::HashSet<String> = s.known.keys().cloned().collect();
+    let md = Markdown::new(shown)
         .hard_breaks(true)
         .selectable(true)
         .images(image_for)
@@ -240,7 +294,25 @@ pub fn markdown(body: &str, k: &Kit) -> El {
             })
         })
         .on_link_tx(open_link)
-        .build(k)
+        .on_link_secondary(|s: &mut State, url, press, tx| {
+            if let Some(id) = crate::session_chips::chip_of_link(url) {
+                s.open_session_chip(id, press, tx);
+            }
+        })
+        .link_style(move |url| {
+            let Some(id) = crate::session_chips::chip_of_link(url) else {
+                return None;
+            };
+            let rest = Span::new(0, 0).color(ink).bg(chip_bg, 4.0);
+            let hover = if known_ids.contains(id) {
+                LinkPaint::new().color(muted).underline(muted)
+            } else {
+                LinkPaint::new()
+            };
+            Some((rest, hover))
+        })
+        .link_help(move |url| crate::session_chips::chip_of_link(url).and_then(|id| tips.get(id).cloned()));
+    md.build(k)
 }
 
 /// A copy button that shows while its `hover_group` ancestor is hovered.

@@ -9,7 +9,7 @@ mod uploads;
 mod composer_mode;
 mod chat_keys;
 mod mentions;
-
+mod session_chips;
 mod convo;
 mod composer_chrome;
 mod git;
@@ -37,12 +37,13 @@ mod dropzone;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rune::{AppSpec, KeyEvent, Latest, TextEdit, Tx, Waker};
+use rune::{AppSpec, KeyEvent, Latest, PointerPress, TextEdit, Tx, Waker};
+use opencode_kit::model::SessionInfo;
 use rune_kit::diff::{DiffState, FileDiff, parse};
 use rune_kit::shell::PaneState;
 
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static PROFILE: OnceLock<bool> = OnceLock::new();
 
@@ -150,6 +151,8 @@ pub struct State {
     ctx: Option<ctx::Ctx>,
     /// The Ctrl+K search, while open.
     palette: Option<palette::Palette>,
+    /// A short-lived Copied toast: title, detail, when it appeared.
+    toast: Option<(String, String, Instant)>,
     theme: theme::Theme,
 }
 
@@ -234,6 +237,47 @@ pub struct Item {
 }
 
 impl State {
+    /// Opens a session a chat chip names. One the window has not listed gets a placeholder in
+    /// the open session's folder and a quiet lookup, as opencode-rune's open_mentioned does.
+    pub fn open_mentioned(&mut self, id: &str) {
+        let from = self.oc.current().cloned().unwrap_or_default();
+        let has = self.oc.list.iter().any(|s| s.id == id);
+        match crate::session_chips::lookup_plan(has, self.oc.active.as_deref(), id, &from.project, &from.directory) {
+            crate::session_chips::Lookup::Current => {}
+            crate::session_chips::Lookup::Known => self.oc.open(id),
+            crate::session_chips::Lookup::Placeholder { project, directory } => {
+                self.oc.list.push(SessionInfo { id: id.to_owned(), project, directory, ..Default::default() });
+                self.oc.open(id);
+                self.oc.lookup(id);
+            }
+        }
+    }
+
+    /// Opens the three-action reference menu for a chip at the pointer. An unknown id is
+    /// looked up once, quietly; the menu keeps only the actions upstream offers.
+    pub fn open_session_chip(&mut self, id: &str, press: PointerPress, tx: &mut Tx) {
+        let (has, title) = {
+            let found = self.oc.list.iter().find(|s| s.id == id);
+            let title = found.filter(|s| s.archived.is_none())
+                .map(|s| s.title.trim().to_owned()).filter(|t| !t.is_empty());
+            (found.is_some(), title)
+        };
+        let active = self.oc.active.as_deref() == Some(id);
+        if crate::session_chips::actions(active, title.is_some()).is_empty() {
+            return;
+        }
+        self.ctx = Some(ctx::Ctx { target: ctx::Target::SessionChip { id: id.to_owned(), title }, at: press, sub: None });
+        if !has {
+            self.oc.lookup(id);
+        }
+        tx.instant();
+    }
+
+    /// A short-lived feedback toast, used by the chip's Copy actions.
+    pub fn toast(&mut self, title: &str, detail: &str) {
+        self.toast = Some((title.to_owned(), detail.to_owned(), Instant::now()));
+    }
+
     /// Shows a file in the right panel (from a path link or image in a message).
     fn peek(&mut self, path: PathBuf) {
         self.peeked = Some(rich::Peek::open(path));
@@ -312,6 +356,7 @@ impl State {
             peeked: None,
             ctx: None,
             palette: None,
+            toast: None,
             theme: theme::Theme::default(),
         }
     }
@@ -937,7 +982,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
     let mut changed = s.ws.poll();
     changed |= dropzone::poll(s, tx);
-    changed |= agents::poll(s, now, tx);
+    if s.toast.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(3)) {
+        s.toast = None;
+        changed = true;
+    }    changed |= agents::poll(s, now, tx);
     s.talk_stop.observe(Instant::now(), s.talk_busy());
     changed |= palette::poll(s);
     for key in std::mem::take(&mut s.ws.talk_done) {
