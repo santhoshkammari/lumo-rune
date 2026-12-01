@@ -21,6 +21,13 @@ const WORKSPACE = "/home/ntlpt24/Master/Projects/workspace";
 const DEFAULT_BOARD_DB = "/home/ntlpt24/Master/Projects/workspace/ws-vision/.run/board.db";
 const DEFAULT_BOARD_URLS = ["http://127.0.0.1:5212", "http://127.0.0.1:5299"];
 const HANDLE = /^[a-z][a-z0-9_-]{1,31}$/;
+const FREE_MODEL = /(^|[-/_])free($|[-/_])/;
+/// A free-tier model carries "free" in its id; the handle says so too, so free agents are
+/// recognisable at a glance. Keeps the handle inside HANDLE's 32-char limit.
+function freeName(handle, model) {
+  if (!FREE_MODEL.test(String(model || "").toLowerCase()) || handle.endsWith("-free")) return handle;
+  return `${handle.slice(0, 27).replace(/[-_]+$/, "")}-free`;
+}
 const GROUP_MENTIONS = new Set(["agents", "here", "all"]);
 const MENTION = /(?<![\w@])@([a-z][a-z0-9_-]{0,31})/g;
 const CACHE_MS = 30000;
@@ -311,7 +318,8 @@ export default {
         description:
           "Create a teammate for this board: a new agent which joins #general and can be " +
           "asked in any channel. Give a handle (a-z, digits, _, -), an optional display name and " +
-          "a one-line persona. Only create when you have a job in mind; do not create agents " +
+          "a one-line persona. Free-tier models (model id contains 'free') get -free appended to " +
+          "the handle automatically. Only create when you have a job in mind; do not create agents " +
           "for small tasks.",
         input: {
           type: "object",
@@ -319,13 +327,15 @@ export default {
             handle: { type: "string", description: "2-32 chars, starts with a letter, a-z digits _ -" },
             display: { type: "string", description: "Display name (optional, defaults to the handle)" },
             persona: { type: "string", description: "One line on what the agent does" },
+            model: { type: "string", description: "provider/model (optional, defaults to inkling-2-mini). A free-tier model gets -free appended to the handle." },
           },
           required: ["handle", "persona"],
           additionalProperties: false,
         },
         options: { namespace: "lumo", codemode: false },
         execute: async (input, context) => {
-          const handle = String(input.handle || "").trim().replace(/^@+/, "").toLowerCase();
+          const model = String(input.model || "").trim() || DEFAULT_MODEL;
+          const handle = freeName(String(input.handle || "").trim().replace(/^@+/, "").toLowerCase(), model);
           const display = String(input.display || "").trim();
           const persona = String(input.persona || "").trim();
           if (!HANDLE.test(handle) || GROUP_MENTIONS.has(handle))
@@ -352,7 +362,7 @@ export default {
               "created_by, hidden, role, created_at) VALUES (?, 'agent', ?, ?, ?, ?, ?, 0, 'worker', ?)",
             ].join(" ");
             db.run(insertMember, [
-              handle, displayName, persona, DEFAULT_MODEL, WORKSPACE, asker, Date.now() / 1000,
+              handle, displayName, persona, model, WORKSPACE, asker, Date.now() / 1000,
             ]);
             const general = db.all(
               "SELECT id FROM channels WHERE name = 'general' AND archived_at IS NULL",
