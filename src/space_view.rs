@@ -144,9 +144,9 @@ pub(super) fn clock_card(_: &State, k: &Kit) -> El {
             .child(gear))
 }
 
-/// How long until a quota window resets, or empty when the provider gives no reset time.
+/// How long until a quota window resets, or empty when there is no usable reset time.
 fn reset_label(reset: f64, now: f64) -> String {
-    if reset <= 0.0 {
+    if reset <= now {
         return String::new();
     }
     let left = (reset - now).max(0.0) as u64;
@@ -157,11 +157,8 @@ fn reset_label(reset: f64, now: f64) -> String {
     }
 }
 
-/// The 5h window's reset time, inline beside its label; the other windows have no reset line.
-fn reset_inline(name: &str, reset: f64, now: f64, k: &Kit) -> Option<El> {
-    if name != "5h" {
-        return None;
-    }
+/// A window's reset countdown, inline beside its label.
+fn reset_inline(reset: f64, now: f64, k: &Kit) -> Option<El> {
     let when = reset_label(reset, now);
     if when.is_empty() {
         return None;
@@ -169,12 +166,12 @@ fn reset_inline(name: &str, reset: f64, now: f64, k: &Kit) -> Option<El> {
     Some(text(when).font(k.ty.small).color(k.c.text_faint).pl(4.0).truncate().shrink().min_w(0.0))
 }
 
-/// One quota window: label, percent, reset when it is the 5h window, and the usage bar.
+/// One quota window: label, percent, reset countdown when known, and the usage bar.
 fn window_bar(name: &str, pct: f64, reset: f64, now: f64, k: &Kit) -> El {
     let ink = if pct >= 90.0 { red() } else if pct >= 60.0 { amber() } else { green() };
     let label = if name.contains('_') { "month".to_string() } else { name.to_string() };
     let mut head = row().w_full().child(text(label).font(k.ty.small).color(k.c.text_faint));
-    if let Some(when) = reset_inline(name, reset, now, k) {
+    if let Some(when) = reset_inline(reset, now, k) {
         head = head.child(when);
     }
     col().grow(1.0).min_w(0.0).gap(3.0)
