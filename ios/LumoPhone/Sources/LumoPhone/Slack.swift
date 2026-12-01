@@ -392,7 +392,7 @@ struct SlackMessageRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if showName && !compact {
                         HStack(spacing: 6) {
-                            Text(Mascot.of(message.author)).font(.system(size: 16))
+                            if let m = model.mascot(message.author) { Text(m).font(.system(size: 16)) }
                             Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
                         }
                     }
@@ -433,7 +433,7 @@ struct BubbleArt: View {
 /// Pushes a screen from any tab.
 enum Route: Hashable {
     case channel(Channel)
-    case code, chat, dash, activity, prs, sessions, agents, skills, usage, fuel, connections, browse
+    case code, chat, dash, activity, prs, sessions, agents, skills, usage, fuel, connections, browse, dms
 }
 
 extension View {
@@ -453,6 +453,7 @@ extension View {
             case .fuel: FuelView()
             case .connections: ConnectionsView()
             case .browse: BrowseChannels()
+            case .dms: DMsView()
             }
         }
     }
@@ -471,29 +472,48 @@ extension View {
     }
 }
 
-/// Every agent gets its own little character, picked from its handle so it never changes.
+/// Every agent gets its own animal: a big cast, no two agents share one, and the choice stays put
+/// as agents come and go (each starts at a slot picked from its handle and takes the next free one).
 enum Mascot {
-    static let cast = ["🐱", "🦊", "🐼", "🐸", "🐨", "🐙", "🐧", "🐰", "🐵", "🦝", "🐯", "🐻", "🦄", "🐳", "🐝", "🦖"]
+    static let cast = [
+        "🐱", "🦊", "🐼", "🐸", "🐨", "🐙", "🐧", "🐰", "🐵", "🦝", "🐯", "🐻", "🦄", "🐳", "🐝", "🦖",
+        "🐶", "🐹", "🐭", "🦁", "🐮", "🐷", "🐔", "🐤", "🦆", "🦅", "🦇", "🐺", "🐗", "🐴", "🐛", "🦋",
+        "🐌", "🐞", "🐢", "🐍", "🦎", "🦕", "🦑", "🦐", "🦀", "🐡", "🐠", "🐬", "🦭", "🐊", "🦓", "🦍",
+        "🦧", "🐘", "🦛", "🦏", "🐪", "🦒", "🦘", "🦬", "🐏", "🦙", "🐐", "🦌", "🦩", "🦚", "🦜", "🦢",
+        "🦤", "🐿️", "🦔", "🦦", "🦥", "🦨", "🦡", "🐓", "🦃", "🕊️", "🐇", "🐈", "🐕", "🦮", "🐉", "🐲",
+    ]
 
-    static func of(_ handle: String) -> String {
-        if handle == "lumo" { return "🦉" }
+    static func slot(_ handle: String) -> Int {
         // djb2: stable across launches, unlike hashValue.
         let h = handle.lowercased().unicodeScalars.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1.value) }
-        return cast[Int(h % UInt64(cast.count))]
+        return Int(h % UInt64(cast.count))
+    }
+
+    static func assign(_ handles: [String]) -> [String: String] {
+        var taken = Set<Int>(), out: [String: String] = [:]
+        for h in Set(handles).sorted() where h != "lumo" {
+            guard taken.count < cast.count else { break }
+            var i = slot(h)
+            while taken.contains(i) { i = (i + 1) % cast.count }
+            taken.insert(i); out[h] = cast[i]
+        }
+        return out
     }
 }
 
 /// While an agent works, its character climbs up behind the message box like a cat on a wall,
 /// sways and looks around, with a small "on it" bubble.
 struct PeekingAgent: View {
+    @Environment(AppModel.self) private var model
     let handle: String
     let name: String
     @State private var up = false
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            Text(Mascot.of(handle))
-                .font(.system(size: 38))
+            Group {
+                if let m = model.mascot(handle) { Text(m).font(.system(size: 38)) } else { Avatar(name: handle, size: 34) }
+            }
                 .phaseAnimator([0, 1, 2, 3, 4, 5]) { face, phase in
                     face
                         .rotationEffect(.degrees([0, -12, 0, 12, 0, 0][phase]), anchor: .bottom)
