@@ -1029,6 +1029,7 @@ impl ComposerHost for State {
                     if let Some(at) = at {
                         self.oc.chat.scheduled.push(chat::Scheduled {
                             body: body.clone(), at, mode, context: "agents".into(),
+                            pills: pills.clone(), sigil,
                         });
                         self.oc.edit.clear();
                         self.set_status("Message scheduled");
@@ -1186,9 +1187,12 @@ impl State {
         };
         let mut wire = chat::wire(&text, &self.oc.chat.choices);
         wire.pills = pills.to_vec();
-        let note = chat::context_note(sigil, pills);
-        wire.text.push_str(&note);
-        wire.display.push_str(&note);
+        // Slash command arguments must stay clean: only plain prompts carry the context line.
+        if command.is_none() {
+            let note = chat::context_note(sigil, pills);
+            wire.text.push_str(&note);
+            wire.display.push_str(&note);
+        }
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
         let prompt = Prompt {
             id: Some(message_id()),

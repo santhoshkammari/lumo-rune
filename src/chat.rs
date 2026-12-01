@@ -386,6 +386,8 @@ pub struct Scheduled {
     pub at: i64,
     pub mode: SendMode,
     pub context: String,
+    pub pills: Vec<Pill>,
+    pub sigil: Sigil,
 }
 
 /// The single decision both composers make before anything is sent.
@@ -473,14 +475,29 @@ pub fn compose_plan(text: &str, now: i64, _context: &str) -> ComposeAction {
 
 /// A scheduled message has already been planned: send it verbatim, without re-reading control
 /// tokens that may still sit in its body.
-pub fn compose_scheduled(text: &str, _context: &str) -> ComposeAction {
+pub fn compose_scheduled_with(text: &str, pills: Vec<Pill>, sigil: Sigil, _context: &str) -> ComposeAction {
     let body = text.trim();
     if body.is_empty() {
         return ComposeAction::Ignore;
     }
     ComposeAction::Send {
-        body: body.into(), mode: SendMode::Now, at: None, pills: pills(body), sigil: Sigil::Plain,
+        body: body.into(), mode: SendMode::Now, at: None, pills, sigil,
     }
+}
+
+pub fn compose_scheduled(text: &str, context: &str) -> ComposeAction {
+    compose_scheduled_with(text, pills(text), Sigil::Plain, context)
+}
+
+/// Appends the context note to an outgoing body, but leaves `/clear` exactly as typed: its
+/// equality check is the command, and a note would turn it into a literal thread message.
+pub fn command_body(text: &str, sigil: Sigil, ps: &[Pill]) -> String {
+    if text.trim() == "/clear" {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    out.push_str(&context_note(sigil, ps));
+    out
 }
 
 /// Quotes a message for a reply, keeping the `@author` tag that wakes the agent.
@@ -1086,6 +1103,9 @@ mod tests {
         assert!(pills("see http://x/#frag and a@b").is_empty());
         assert!(pills("plain words").is_empty());
         assert!(pills("[[ ]]").is_empty());
+        assert_eq!(command_body("/clear", Sigil::Command, &[]), "/clear");
+        assert_eq!(command_body("ship it", Sigil::Plain, &[]), "ship it");
+        assert!(command_body("hi #general", Sigil::Channel, &pills("hi #general")).contains("channel: general"));
         assert!(pills("meeting 12:30:00 today").is_empty());
         assert!(pills("issue #123 is fixed").is_empty());
         assert_eq!(pills("[[one]] then [[unclosed then [[two]]").len(), 2);

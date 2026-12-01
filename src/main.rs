@@ -840,6 +840,7 @@ impl State {
             if let Some(at) = at {
                 self.oc.chat.scheduled.push(chat::Scheduled {
                     body: body.clone(), at, mode, context: self.talk_key.clone(),
+                    pills: pills.clone(), sigil,
                 });
                 self.talk_draft.clear();
                 self.status = "Message scheduled".into();
@@ -855,9 +856,9 @@ impl State {
     }
 
     /// Posts a pre-planned body (also used for scheduled messages) to the thread.
-    fn send_talk_body(&mut self, pane: Pane, body: &str, pills: &[chat::Pill], sigil: chat::Sigil) -> bool {
-        let mut body = body.to_owned();
-        body.push_str(&chat::context_note(sigil, pills));
+    /// Some(true) sent, Some(false) failed, None handled without sending (/clear).
+    fn send_talk_body(&mut self, pane: Pane, body: &str, pills: &[chat::Pill], sigil: chat::Sigil) -> Option<bool> {
+        let body = chat::command_body(body, sigil, pills);
         let store = self.talk_store();
         let key = self.talk_key.clone();
         if body == "/clear" {
@@ -865,7 +866,7 @@ impl State {
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             convo::rename(&store, &key, &format!("{key}-cleared-{stamp}"));
             self.talk.clear();
-            return false;
+            return None;
         }
         let github = match pane {
             Pane::Gh(n) => self.remote.github.clone().map(|g| (g, "pr", n)),
@@ -897,7 +898,7 @@ impl State {
                 Ok(reply)
             });
         }
-        true
+        Some(true)
     }
 
     fn show_pr_file(&mut self) {
@@ -992,25 +993,27 @@ fn flush_scheduled(s: &mut State, tx: &mut Tx) -> bool {
     let (key, talk_edit, oc_edit) = (s.talk_key.clone(), s.talk_draft.clone(), s.oc.edit.clone());
     let mut sent = false;
     for m in due {
-        let ok = if m.context == "agents" {
-            match chat::compose_scheduled(&m.body, "agents") {
-                chat::ComposeAction::Send { body, pills, sigil, .. } => s.send_agents_body(&body, &pills, sigil, tx),
-                _ => false,
+        let outcome = if m.context == "agents" {
+            match chat::compose_scheduled_with(&m.body, m.pills.clone(), m.sigil, "agents") {
+                chat::ComposeAction::Send { body, pills, sigil, .. } => {
+                    Some(s.send_agents_body(&body, &pills, sigil, tx))
+                }
+                _ => None,
             }
         } else if let Some(pane) = Pane::parse(&m.context) {
             s.talk_key = m.context.clone();
-            match chat::compose_scheduled(&m.body, "talk") {
+            match chat::compose_scheduled_with(&m.body, m.pills.clone(), m.sigil, "talk") {
                 chat::ComposeAction::Send { body, pills, sigil, .. } => s.send_talk_body(pane, &body, &pills, sigil),
-                _ => false,
+                _ => None,
             }
         } else {
-            false
+            Some(false)
         };
-        if ok {
-            sent = true;
-        } else {
+        if outcome == Some(false) {
             s.set_status("Scheduled message kept — send target was not ready");
             s.oc.chat.scheduled.push(chat::Scheduled { at: State::now_secs() + 60, ..m });
+        } else {
+            sent = true;
         }
     }
     s.talk_key = key.clone();
