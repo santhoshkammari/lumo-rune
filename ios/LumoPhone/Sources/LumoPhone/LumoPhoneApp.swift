@@ -35,6 +35,7 @@ final class AppModel {
     var activeID: UUID? { didSet { save() } }
     var repo: String { didSet { UserDefaults.standard.set(repo, forKey: "repo") } }
     var repos: [Repo] = []
+    var addingRepo = false
     var agents: [Member] = [] { didSet { mascots = Mascot.assign(agents.map(\.handle)) } }
     /// Each agent's own animal; agents past the cast keep their letter avatar.
     var mascots: [String: String] = [:]
@@ -205,6 +206,7 @@ struct RootView: View {
             await model.refresh()
             await model.loadFeed()
         }
+        .sheet(isPresented: $model.addingRepo) { AddRepoSheet() }
         .sheet(isPresented: .constant(!model.connected)) {
             ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
         }

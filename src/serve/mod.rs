@@ -394,6 +394,8 @@ fn route(req: &Request) -> Result<Response, Response> {
 
         // Code: repos, worktrees, changes, diffs, commits
         ("GET", ["api", "repos"]) => code::repos(),
+        ("POST", ["api", "repos"]) => code::add_repo(req)?,
+        ("GET", ["api", "repos", "discover"]) => code::discover_repos(req),
         ("GET", ["api", "worktrees"]) => code::worktrees(req)?,
         ("GET", ["api", "branches"]) => code::branches(req)?,
         ("POST", ["api", "branches"]) => code::create_branch(req)?,

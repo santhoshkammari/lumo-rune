@@ -38,6 +38,70 @@ pub fn repos() -> Response {
     Response::ok(json!(list))
 }
 
+/// Git repos under the home folder (a few levels deep) that Lumo does not list yet, matching `q`.
+pub fn discover_repos(req: &Request) -> Response {
+    let q = param(req, "q").trim().to_lowercase();
+    let known = known_repos();
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let mut found = Vec::new();
+    walk_repos(&home, 0, &mut found);
+    let list: Vec<Value> = found
+        .into_iter()
+        .filter(|p| !known.contains(p))
+        .filter(|p| q.is_empty() || p.to_string_lossy().to_lowercase().contains(&q))
+        .take(100)
+        .map(|r| json!({ "path": r.display().to_string(), "name": projects::name(&r) }))
+        .collect();
+    Response::ok(json!(list))
+}
+
+fn walk_repos(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() >= 2000 {
+        return;
+    }
+    if dir.join(".git").is_dir() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            !n.starts_with('.') && !matches!(n.as_str(), "node_modules" | "target" | "snap" | "venv" | "site-packages" | "__pycache__" | "build" | "dist")
+        })
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    for d in dirs {
+        walk_repos(&d, depth + 1, out);
+    }
+}
+
+/// Adds a folder to Lumo's repo list (the same list the desktop app shows), making it a git repo
+/// first when it is not one yet.
+pub fn add_repo(req: &Request) -> Result<Response, Response> {
+    let raw = req.required("path")?;
+    let raw = raw.trim();
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(raw),
+    };
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(Response::error(404, "no such folder on the laptop"));
+    }
+    let path = path.canonicalize().map_err(|e| fail(e.to_string()))?;
+    projects::ensure_repo(&path).map_err(fail)?;
+    let file = projects::config_path();
+    let mut list = projects::load(&file);
+    if !list.contains(&path) {
+        list.push(path.clone());
+        projects::try_save(&file, &list).map_err(fail)?;
+    }
+    Ok(Response::ok(json!({ "path": path.display().to_string(), "name": projects::name(&path) })))
+}
+
 pub fn worktrees(req: &Request) -> Result<Response, Response> {
     let trees = git::worktrees(&repo(req)?).map_err(fail)?;
     let list: Vec<Value> = trees
