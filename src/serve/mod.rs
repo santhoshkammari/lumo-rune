@@ -428,6 +428,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         // Dash, chat, settings
         ("GET", ["api", "tasks"]) => home::tasks(req),
         ("POST", ["api", "tasks"]) => home::add_task(req)?,
+        ("POST", ["api", "tasks", t]) => home::edit_task(id(t)? as u32, req)?,
         ("POST", ["api", "tasks", t, "archive"]) => home::archive_task(id(t)? as u32),
         ("POST", ["api", "tasks", t, "restore"]) => home::restore_task(id(t)? as u32),
         ("GET", ["api", "chat"]) => home::chat(),
