@@ -22,6 +22,8 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "nord", name: "Nord", seed: Some(["#2e3440", "#eceff4", "#88c0d0"]), dark: true },
     Preset { id: "forest", name: "Forest", seed: Some(["#111a15", "#e3ede6", "#5fb98a"]), dark: true },
     Preset { id: "midnight", name: "Midnight", seed: Some(["#0f1320", "#e4e8f5", "#7c8cff"]), dark: true },
+    Preset { id: "solarized-dark", name: "Solarized Dark", seed: Some(["#002b36", "#839496", "#268bd2"]), dark: true },
+    Preset { id: "solarized-light", name: "Solarized Light", seed: Some(["#fdf6e3", "#657b83", "#268bd2"]), dark: false },
 ];
 
 pub const CUSTOM: &str = "custom";
