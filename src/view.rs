@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
+use rune::{Color, Cx, El, Icon, ScrollFade, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, oklch, row, text};
 
 #[path = "space_view.rs"]
 pub(crate) mod space_view;
@@ -16,7 +16,7 @@ use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Dd, Item, Pane, Side, State, git, projects, prs, remote};
+use crate::{Dd, Item, Pane, Side, State, composer_chrome, git, projects, prs, remote};
 
 static DOTS: Icon = Icon {
     name: "lumo-dots",
@@ -47,6 +47,19 @@ static UP: Icon = Icon {
     name: "lumo-up",
     view: 16.0,
     body: r#"<path d="M8 13V4M4.5 7.5L8 4L11.5 7.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Upstream's submit glyphs: a stop square when a run is stoppable, and shell mode's return
+/// arrow. The send arrow reuses `UP` above.
+static STOP: Icon = Icon {
+    name: "lumo-stop",
+    view: 16.0,
+    body: r#"<path d="M13 3H3V13H13V3Z" fill="currentColor"/>"#,
+};
+static SHELL_SEND: Icon = Icon {
+    name: "lumo-shell-send",
+    view: 16.0,
+    body: r#"<path d="M2.5 9.5H12.5C13.0523 9.5 13.5 9.05228 13.5 8.5V5.5C13.5 4.94772 13.0523 4.5 12.5 4.5H8.5M5.5 12.5L2.5 9.5L5.5 6.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
 static REFRESH: Icon = Icon {
     name: "lumo-refresh",
@@ -1175,10 +1188,10 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(head).child(body)
 }
 
-/// A Slack-style message box: a roomy input, a hint line and a send button inside one frame.
+/// A Slack-style message box: a roomy input, a hint line and toolbar controls in one frame.
 /// The chat box used everywhere (channels, DMs, PR conversations, Chat): a borderless input
 /// over a toolbar of `tools` on the left and Send on the right, in one rounded box.
-/// Enter sends; there is no send button (as in opencode-rune's composer).
+/// Enter sends; the toolbar buttons only add affordances, they never re-route the keyboard.
 fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
     col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
         .child(row().w_full().px(6.0).pt(4.0).child(input.grow(1.0).min_w(0.0)))
@@ -1187,9 +1200,10 @@ fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
 }
 
 /// The chat box's text field: plain (the box is its frame), wrapping onto new lines and
-/// growing with them up to 10 rows, then scrolling inside.
+/// growing up to upstream's 180pt cap, then scrolling inside with a feathered edge.
 fn chat_input(edit: &TextEdit, placeholder: String) -> TextArea {
-    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(1, 10).width(None)
+    let cap = composer_chrome::editor_height(100, 20.0, 44.0);
+    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(1, 9).max_height(cap).width(None)
 }
 
 /// A small toolbar button in the chat box, like Slack's @ and /.
@@ -1198,19 +1212,90 @@ fn chat_tool(label: &str, help: &str, key: String, k: &Kit, press: impl Fn(&mut 
         .on_press(press).build(k).key(key)
 }
 
+/// The + affordance: the existing native attachment picker, opened without a backend call.
+fn talk_attach(k: &Kit) -> El {
+    IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
+        .label("Attach files").help("Attach images or files")
+        .on_press_tx(|s: &mut State, tx: &mut Tx| s.oc.pick_attachment_files(tx)).build(k).key("talk-add")
+}
+
+/// The upstream ghost slash affordance. It only inserts `/`; suggestion keys keep their
+/// existing routing and `/clear` is still handled on send.
+fn talk_slash() -> El {
+    let p = session_view::palette::pal(true);
+    session_view::composer::ghost(&p, "talk-slash", "/", false, p.text)
+        .label_static("Slash command").help("Insert / to start a command")
+        .on_press(|s: &mut State| {
+            let n = s.talk_draft.text.len();
+            s.talk_draft.set_caret(n);
+            s.talk_draft.insert("/");
+            s.talk_draft.focused = true;
+        })
+}
+
+/// Upstream's submit elevation, glyph swap and disabled state for the Talk composer.
+/// Send still uses `send_talk`; the stop glyph uses the existing session interrupt.
+fn talk_submit(s: &State, me: Pane) -> El {
+    let p = session_view::palette::pal(true);
+    let ready = !s.talk_draft.text.trim().is_empty();
+    let busy = s.ws.talking.iter().any(|(key, _)| key == &s.talk_key);
+    let mode = composer_chrome::submit_mode(ready, busy, false);
+    let live = mode != composer_chrome::SubmitMode::Disabled;
+    let label = composer_chrome::submit_label(mode);
+    let glyph = match composer_chrome::submit_glyph(mode, false) {
+        composer_chrome::SubmitGlyph::Stop => &STOP,
+        composer_chrome::SubmitGlyph::Shell => &SHELL_SEND,
+        composer_chrome::SubmitGlyph::Send => &UP,
+    };
+    let b = session_view::composer::submit_button(p, live)
+        .label(label).help(label).help_above()
+        .child(icon(glyph, 16.0).color(p.q.submit_text).transition(session_view::composer::stop_glyph_swap()));
+    if !live {
+        return b;
+    }
+    b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        if mode == composer_chrome::SubmitMode::Stop {
+            s.oc.stop();
+            tx.instant();
+        } else {
+            s.send_talk(me);
+        }
+    })
+}
 
 fn talk_composer(s: &State, me: Pane, k: &Kit) -> El {
     let hint = if matches!(me, Pane::Pr(_)) { "Reply in the thread; @agent starts a fresh session with the whole thread" } else { "Comment, or tag an agent: @fix work on this" };
+    let ready = !s.talk_draft.text.trim().is_empty();
+    let busy = s.ws.talking.iter().any(|(key, _)| key == &s.talk_key);
     let input = chat_input(&s.talk_draft, hint.into())
         .on_edit(|s: &mut State| &mut s.talk_draft)
-        .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k).key("talk-draft");
+        .on_submit(move |s: &mut State, _| s.send_talk(me)).build(k)
+        .key("talk-draft")
+        .clip_fade_linear(0.0, 16.0, 0.0, 0.0)
+        .scroll_fade(ScrollFade::feather(16.0).end_only())
+        .scroll_margin(16.0)
+        .animate_edit_layout();
     let at = chat_tool("@", "Tag an agent", "talk-tag".into(), k, |s: &mut State| {
         let n = s.talk_draft.text.len();
         s.talk_draft.set_caret(n);
         s.talk_draft.insert("@");
         s.talk_draft.focused = true;
     });
-    col().w_full().padding(8.0).child(composer_box(input, vec![at], k))
+    let mut tools = vec![talk_attach(k), talk_slash(), at];
+    if composer_chrome::queue_chevron(busy, ready) {
+        let p = session_view::palette::pal(true);
+        tools.push(session_view::composer::ghost_with(&p, "talk-queue",
+            icon(&glyphs::CHEVRON_DOWN, 12.0).color(p.icon), false, false)
+            .help("Prompt queued while the agent runs"));
+    }
+    let hint = if busy { "Live · Enter to send · / commands · @ tags" } else { "Enter to send · Shift+Enter new line · / commands · @ tags" };
+    col().w_full().padding(8.0).child(
+        col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
+            .child(row().w_full().px(6.0).pt(4.0).child(input.grow(1.0).min_w(0.0)))
+            .child(row().w_full().px(8.0).pb(8.0).gap(2.0).center_y()
+                .children(tools).child(el().grow(1.0))
+                .child(text(hint).font(k.ty.small).color(k.c.text_faint)).child(el().w(6.0))
+                .child(talk_submit(s, me))))
 }
 
 /// A pull request's conversation: comments, agents at work, and the composer.
