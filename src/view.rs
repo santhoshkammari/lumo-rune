@@ -11,6 +11,8 @@ use rune::{Color, Cx, El, Icon, Key, KeyEvent, ScrollFade, ScrollSpec, Spring, T
 pub(crate) mod space_view;
 #[path = "agents_view.rs"]
 mod agents_view;
+#[path = "history_view.rs"]
+mod history_view;
 pub use agents_view::agent_toolbar;
 use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SplitView, TabItem, TabOrientation, TabStrip};
