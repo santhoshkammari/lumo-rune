@@ -19,6 +19,7 @@ pub enum Target {
     Agent(String),
     Task(u32),
     Message { channel: i64, body: String },
+    Session(String),
     Pr(u32),
 }
 
@@ -73,7 +74,7 @@ fn choice(label: String, on: bool, f: impl Fn(&mut State) + 'static) -> MenuEntr
     }))
 }
 
-fn items(s: &State, target: &Target) -> Vec<MenuItem> {
+fn items(s: &State, target: &Target, open_sub: Option<&'static str>) -> Vec<MenuItem> {
     match target {
         Target::Folder(p) => {
             let (open, dup, ren, rm) = (p.clone(), p.clone(), p.clone(), p.clone());
@@ -110,6 +111,7 @@ fn items(s: &State, target: &Target) -> Vec<MenuItem> {
             ]
         }
         Target::Agent(handle) => agent_items(s, handle),
+        Target::Session(id) => session_items(s, id, open_sub),
         Target::Task(id) => {
             let id = *id;
             let task = s.ws.tasks.iter().find(|t| t.id == id);
@@ -164,6 +166,95 @@ fn items(s: &State, target: &Target) -> Vec<MenuItem> {
             v
         }
     }
+}
+
+
+/// Actions on one OpenCode session, mirroring the session list's own right-click menu.
+fn session_items(s: &State, id: &str, open_sub: Option<&'static str>) -> Vec<MenuItem> {
+    let Some(info) = s.oc.list.iter().find(|session| session.id == id) else {
+        return vec![];
+    };
+
+    if open_sub == Some("copy") {
+        return vec![
+            copy("Session ID", id.to_string()),
+            copy("Session title", info.title.clone()),
+            copy("Project ID", info.project.clone()),
+            copy("Folder", info.directory.clone()),
+        ];
+    }
+
+    if open_sub == Some("delete") {
+        let confirm = id.to_string();
+        return vec![
+            act("Delete session", &glyphs::CLOSE, move |s| {
+                s.oc.act(&confirm, crate::agents::SessionAction::Delete(confirm.clone()));
+            }).danger(true),
+            act("Cancel", &glyphs::CLOSE, |_| {}),
+        ];
+    }
+
+    let copy_entries: Vec<MenuEntry> = vec![
+        MenuEntry::item(copy("Session ID", id.to_string())),
+        MenuEntry::item(copy("Session title", info.title.clone())),
+        MenuEntry::item(copy("Project ID", info.project.clone())),
+        MenuEntry::item(copy("Folder", info.directory.clone())),
+    ];
+    let (open, rename, title) = (id.to_string(), id.to_string(), info.title.clone());
+    let mark = id.to_string();
+    let export = id.to_string();
+    let commit = id.to_string();
+    let folder = info.directory.clone();
+    let mark_label = if s.oc.unread.contains(id) { "Mark as read" } else { "Mark as unread" };
+    let mut items = vec![
+        act("Open", &glyphs::FOLDER_OPEN, move |s| {
+            s.oc.open(&open);
+
+            s.ws.space = Space::Agents;
+        }),
+
+        act("Rename…", &glyphs::CURSOR_TEXT, move |s| {
+            let mut edit = TextEdit::new(title.clone());
+            edit.anchor = 0;
+            edit.focused = true;
+
+            s.session_rename = Some((rename.clone(), edit));
+        }),
+
+
+        act(mark_label, &glyphs::CHECK, move |s| s.oc.toggle_unread(&mark)),
+        sub(s, "Copy", copy_entries),
+        act("Export…", &glyphs::FILE, move |s| {
+            s.oc.act(&export, crate::agents::SessionAction::Export);
+        }),
+        act("Commit this session", &glyphs::CHECK, move |s| {
+            s.oc.active = Some(commit.clone());
+            s.commit_browse_all = false;
+            s.ws.go(Space::Code);
+            s.refresh();
+        }),
+        act("Open folder in Code", &glyphs::FOLDER_OPEN, move |s| {
+            s.active = PathBuf::from(&folder);
+            s.ws.go(Space::Code);
+            s.refresh();
+        }),
+    ];
+
+    let busy = s.oc.status(info) == crate::agents::Status::Working;
+    if busy {
+        let stop = id.to_string();
+        items.push(act("Stop session", &glyphs::CLOSE, move |s| {
+            s.oc.stop_session(&stop);
+        }));
+    }
+
+    items.push(MenuItem::new("Delete…").icon(&glyphs::CLOSE).danger(true)
+        .on_select(|s: &mut State| {
+            if let Some(ctx) = &mut s.ctx {
+                ctx.sub = Some("delete");
+            }
+        }));
+    items
 }
 
 /// Model, reasoning, agent type, settings and delete for one agent (its DM row or card).
@@ -233,8 +324,10 @@ pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
         BUILT.with(|b| *b.borrow_mut() = None);
         return;
     };
-    let rev = format!("{:?}|{:?}|{}|{}|{}|{}", c.target, c.sub, s.oc.catalog.models.len(),
-        s.oc.catalog.agents.len(), s.ws.tasks.len(), s.ws.board.members.len());
+    let titles: Vec<&str> = s.oc.list.iter().map(|session| session.title.as_str()).collect();
+    let rev = format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}", c.target, c.sub,
+        s.oc.catalog.models.len(), s.oc.catalog.agents.len(), s.ws.tasks.len(),
+        s.ws.board.members.len(), titles.join("|"), s.oc.unread.len(), s.session_rename.is_some());
     let cached = BUILT.with(|b| {
         let b = b.borrow();
         match b.as_ref() {
@@ -247,7 +340,7 @@ pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let mut menu = Menu::new("ctx-menu").label("Actions").min_width(200.0).at(c.at.x, c.at.y).open(true).on_close(|s: &mut State| s.ctx = None);
-    for item in items(s, &c.target) {
+    for item in items(s, &c.target, c.sub) {
         menu = menu.item(item);
     }
     let mut els = Vec::new();

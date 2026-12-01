@@ -70,6 +70,9 @@ pub struct State {
     active: PathBuf,
     changes: Vec<git::Change>,
     selected: Option<String>,
+    commit_browse_all: bool,
+    commit_excluded: Vec<String>,
+    session_rename: Option<(String, TextEdit)>,
     diff: DiffState,
     message: TextEdit,
     branch_name: TextEdit,
@@ -126,6 +129,7 @@ pub struct State {
     ws: space::Ws,
     oc: agents::Oc,
     ov: session_view::ViewState,
+    dock: session_view::dock::Dock,
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
@@ -238,6 +242,9 @@ impl State {
             active: PathBuf::new(),
             changes: vec![],
             selected: None,
+            commit_browse_all: false,
+            commit_excluded: Vec::new(),
+            session_rename: None,
             diff: DiffState::new(vec![]),
             message: TextEdit::new(""),
             branch_name: TextEdit::new(""),
@@ -286,6 +293,7 @@ impl State {
             ws: space::Ws::default(),
             oc: agents::Oc::default(),
             ov: session_view::ViewState::default(),
+            dock: session_view::dock::Dock::default(),
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
@@ -891,6 +899,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.detail.set_waker(waker.clone());
     s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
+    s.oc.session_job.set_waker(waker.clone());
     s.refresh_job.set_waker(waker.clone());
     s.diff_job.set_waker(waker.clone());
     s.pr_patch_job.set_waker(waker.clone());
@@ -1030,6 +1039,12 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if palette::on_key(s, e) {
+        return true;
+    }
+    if s.ws.space == space::Space::Agents
+        && session_view::dock::shown(s).is_some()
+        && session_view::dock::question::key(s, e, tx)
+    {
         return true;
     }
     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {

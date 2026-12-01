@@ -133,12 +133,12 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
 pub(super) fn clock_card(_: &State, k: &Kit) -> El {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (time, date) = work::local_clock(now);
+    let time_style = rune::TextStyle { size: 18.0, line_height: 0.0, ..k.ty.body_medium };
     let gear = IconButton::new(&GEAR).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Settings").help("Settings")
         .on_press(|s: &mut State| s.ws.go(Space::Settings)).build(k).key("side-settings");
-    col().w_full().px(16.0).pt(12.0).pb(14.0).gap(10.0)
-        .child(el().w_full().h(1.0).fill(k.c.border_weak))
-        .child(row().w_full().gap(6.0).center_y()
-            .child(text(time).font(rune::TextStyle { size: 20.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_base).shrink())
+    col().w_full().px(8.0).pt(8.0).pb(12.0)
+        .child(row().w_full().gap(4.0).center_y()
+            .child(text(time).font(time_style).color(k.c.text_base).shrink())
             .child(text(date).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0))
             .child(el().grow(1.0))
             .child(gear))
@@ -151,10 +151,37 @@ fn reset_label(reset: f64, now: f64) -> String {
     }
     let left = (reset - now).max(0.0) as u64;
     if left >= 86400 {
-        format!("resets in {}d {}h", left / 86400, left % 86400 / 3600)
+        format!("in {}d {}h", left / 86400, left % 86400 / 3600)
     } else {
-        format!("resets in {}h {}m", left / 3600, left % 3600 / 60)
+        format!("in {}h {}m", left / 3600, left % 3600 / 60)
     }
+}
+
+/// The 5h window's reset time, inline beside its label; the other windows have no reset line.
+fn reset_inline(name: &str, reset: f64, now: f64, k: &Kit) -> Option<El> {
+    if name != "5h" {
+        return None;
+    }
+    let when = reset_label(reset, now);
+    if when.is_empty() {
+        return None;
+    }
+    Some(text(when).font(k.ty.small).color(k.c.text_faint).pl(4.0).truncate().shrink().min_w(0.0))
+}
+
+/// One quota window: label, percent, reset when it is the 5h window, and the usage bar.
+fn window_bar(name: &str, pct: f64, reset: f64, now: f64, k: &Kit) -> El {
+    let ink = if pct >= 90.0 { red() } else if pct >= 60.0 { amber() } else { green() };
+    let label = if name.contains('_') { "month".to_string() } else { name.to_string() };
+    let mut head = row().w_full().child(text(label).font(k.ty.small).color(k.c.text_faint));
+    if let Some(when) = reset_inline(name, reset, now, k) {
+        head = head.child(when);
+    }
+    col().grow(1.0).min_w(0.0).gap(3.0)
+        .child(head.child(el().grow(1.0))
+            .child(text(format!("{pct:.0}%")).font(k.ty.small_medium).color(k.c.text_muted)))
+        .child(row().w_full().h(4.0).radius(2.0).fill(k.c.layer_02)
+            .child(el().h(4.0).radius(2.0).w_frac((pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink)))
 }
 
 /// The fuel strip: 24h token use plus every provider's quota windows, as bars. It sits at the
@@ -172,21 +199,7 @@ pub(super) fn fuel_card(s: &State, k: &Kit) -> El {
         for u in list.iter().filter(|u| !u.windows.is_empty() && s.ws.providers.sidebar(&u.id, true)) {
             let mut bars = row().w_full().gap(10.0);
             for (name, pct, reset) in &u.windows {
-                let ink = if *pct >= 90.0 { red() } else if *pct >= 60.0 { amber() } else { green() };
-                let label = if name.contains('_') { "month".to_string() } else { name.clone() };
-                let mut window = col().grow(1.0).min_w(0.0).gap(3.0)
-                    .child(row().w_full().child(text(label).font(k.ty.small).color(k.c.text_faint)).child(el().grow(1.0))
-                        .child(text(format!("{pct:.0}%")).font(k.ty.small_medium).color(k.c.text_muted)))
-                    .child(row().w_full().h(4.0).radius(2.0).fill(k.c.layer_02)
-                        .child(el().h(4.0).radius(2.0).w_frac((*pct as f32 / 100.0).clamp(0.0, 1.0)).fill(ink)));
-                // The 5h window is the one that rolls over during a session.
-                if name == "5h" {
-                    let when = reset_label(*reset, now);
-                    if !when.is_empty() {
-                        window = window.child(text(when).font(k.ty.small).color(k.c.text_faint).truncate());
-                    }
-                }
-                bars = bars.child(window);
+                bars = bars.child(window_bar(name, *pct, *reset, now, k));
             }
             let name = u.provider.split([' ', '/']).next().unwrap_or("").to_string();
             usage = usage.child(col().w_full().gap(4.0).child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(bars));

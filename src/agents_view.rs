@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::agents::{Menu, Status};
+use crate::agents::{Menu, SessionAction, Status};
 use crate::chat::{Child, Kind, Suggest};
 use rune::{Align, Side, Tx};
 use session_view::TimelineHost;
@@ -337,6 +337,18 @@ pub(super) fn menu_layer(s: &State, p: &session_view::palette::Pal) -> Vec<El> {
     ]
 }
 
+fn commit_session_rename(s: &mut State) {
+    let Some((session, edit)) = s.session_rename.take() else {
+        return;
+    };
+    let title = edit.text.trim().to_string();
+    if title.is_empty() {
+        return;
+    }
+
+    s.oc.act(&session, SessionAction::Rename(title));
+}
+
 pub(super) fn sessions(s: &State, k: &Kit) -> El {
     let oc = &s.oc;
     let needle = oc.search.text.to_lowercase();
@@ -355,17 +367,30 @@ pub(super) fn sessions(s: &State, k: &Kit) -> El {
         let id = info.id.clone();
         let on = oc.active.as_deref() == Some(info.id.as_str());
         let title = if info.title.is_empty() { "New session".to_string() } else { info.title.clone() };
+        let mut body = col().grow(1.0).min_w(0.0).gap(1.0);
+        if s.session_rename.as_ref().is_some_and(|(renaming, _)| renaming == &info.id) {
+            let editor = TextInput::new(&s.session_rename.as_ref().unwrap().1)
+                .placeholder("Session title")
+                .on_edit(|s: &mut State| &mut s.session_rename.as_mut().unwrap().1)
+                .on_submit(|s: &mut State, _| commit_session_rename(s))
+                .build(k)
+                .key(format!("oc-rename-{}", info.id));
+            body = body.child(editor);
+        } else {
+            body = body.child(text(short(&title, 40)).font(k.ty.ui).color(k.c.text_base));
+        }
+        let detail = format!("{}  ·  {}", folder(&info.directory), st.label());
+        body = body.child(text(detail).font(k.ty.small).color(k.c.text_muted));
         let mut r = row().w_full().gap(8.0).px(10.0).py(7.0).center_y().radius(k.radius.md)
             .child(dot(status_color(st, k)))
-            .child(col().grow(1.0).min_w(0.0).gap(1.0)
-                .child(text(short(&title, 40)).font(k.ty.ui).color(k.c.text_base))
-                .child(text(format!("{}  ·  {}", folder(&info.directory), st.label())).font(k.ty.small).color(k.c.text_muted)))
-            .on_press(move |s: &mut State| s.oc.open(&id)).key(format!("oc-{}", info.id));
+            .child(body)
+            .on_press(move |s: &mut State| s.oc.open(&id))
+            .key(format!("oc-{}", info.id));
         if on {
             r = r.fill(k.c.layer_03);
         }
         if let Some(g) = groups.iter_mut().find(|(g, _)| *g == st) {
-            g.1.push(r);
+            g.1.push(crate::ctx::on_right(r, crate::ctx::Target::Session(info.id.clone())));
         }
     }
     let mut list = col().w_full().gap(2.0);
