@@ -87,7 +87,7 @@ fn dash_tool(input: &Value) -> Result<String, String> {
         other => return Err(format!("unknown dash action {other:?}; use list, show, add, edit, comment, archive, restore")),
     };
     let all: Vec<String> = head.into_iter().chain(args).collect();
-    crate::work::dash(&all.iter().map(String::as_str).collect::<Vec<_>>())
+    crate::dash::dash(&all.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 pub fn run_cli(name: &str, input: &str) -> Result<String, String> {
