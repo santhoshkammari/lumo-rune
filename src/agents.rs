@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use opencode_kit::client::Server;
-use opencode_kit::model::{Message, ModelRef, SessionInfo, Transcript, parse_messages, parse_sessions};
+use opencode_kit::model::{Message, ModelRef, Pending, SessionInfo, Transcript, parse_messages, parse_sessions};
 use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 use rune_knobs::Knobs;
 use session_view::composer::{ComposerHost, is_stop_shortcut, land};
@@ -76,12 +76,12 @@ pub fn load_catalog(server: Server) -> Catalog {
 
 type Listing = Result<(Server, Vec<SessionInfo>, Vec<String>), String>;
 
-#[derive(Clone, Copy)]
-struct PendingEntry { has: bool, at: Instant }
+#[derive(Clone)]
+struct PendingEntry { items: Vec<Pending>, at: Instant }
 
 impl Default for PendingEntry {
     fn default() -> Self {
-        Self { has: false, at: Instant::now() - Duration::from_secs(60) }
+        Self { items: Vec::new(), at: Instant::now() - Duration::from_secs(60) }
     }
 }
 
@@ -98,7 +98,22 @@ fn pending_map() -> &'static Mutex<HashMap<String, PendingEntry>> {
 
 /// Cached answer, no HTTP and no working() gate: a prompt stays NeedsInput until a probe clears it.
 pub fn pending_has(id: &str) -> bool {
-    pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|e| e.has)
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|e| !e.items.is_empty())
+}
+
+/// The cached requests, so the question dock can show the form instead of just needing input.
+pub fn pending_items(session: &str) -> Vec<Pending> {
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).get(session)
+        .map(|e| e.items.clone()).unwrap_or_default()
+}
+
+fn pending_request(id: &str) -> Option<Pending> {
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).values()
+        .find_map(|e| e.items.iter().find(|p| p.id() == id).cloned())
+}
+
+fn pending_forget(session: &str) {
+    pending_map().lock().unwrap_or_else(|e| e.into_inner()).remove(session);
 }
 
 fn pending_stale(id: &str) -> bool {
@@ -116,9 +131,9 @@ pub fn refresh_pending(server: &Server, sessions: &[SessionInfo], active: Option
         .take(PENDING_PROBE_CAP)
         .collect();
     for id in probes.drain(..) {
-        let has = !server.pending(id).is_empty();
+        let items = server.pending(id);
         let mut map = pending_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(id.to_string(), PendingEntry { has, at: Instant::now() });
+        map.insert(id.to_string(), PendingEntry { items, at: Instant::now() });
     }
     sessions.iter().filter(|s| pending_has(&s.id)).map(|s| s.id.clone()).collect()
 }
@@ -146,6 +161,12 @@ pub struct Oc {
     pub model_search: TextEdit,
     pub catalog: Catalog,
     catalog_load: Latest<Catalog>,
+    dock_shown: Option<String>,
+    pub session_files: Vec<String>,
+    session_files_load: Latest<Result<Vec<String>, String>>,
+    session_files_at: Instant,
+    pub unread: std::collections::HashSet<String>,
+    pub session_job: Latest<Result<(SessionAction, String), String>>,
 }
 
 impl Default for Oc {
@@ -173,6 +194,12 @@ impl Default for Oc {
             model_search: TextEdit::new(""),
             catalog: Catalog::default(),
             catalog_load: Latest::default(),
+            dock_shown: None,
+            session_files: Vec::new(),
+            session_files_load: Latest::default(),
+            session_files_at: long_ago,
+            unread: std::collections::HashSet::new(),
+            session_job: Latest::default(),
         }
     }
 }
@@ -191,6 +218,65 @@ fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
     let list: Vec<SessionInfo> = parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && s.archived.is_none()).collect();
     let needs = refresh_pending(&server, &list, active.as_deref());
     Ok((server, list, needs))
+}
+
+fn clear_deleted_session(oc: &mut Oc, action: &SessionAction) {
+    let SessionAction::Delete(id) = action else {
+        return;
+    };
+    if oc.active.as_deref() != Some(id.as_str()) {
+        return;
+    }
+
+    oc.active = None;
+    *oc.talk.borrow_mut() = None;
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionAction {
+    Rename(String),
+    Delete(String),
+    Export,
+}
+
+fn session_action(
+    (server, id, action): (Server, String, SessionAction),
+) -> Result<(SessionAction, String), String> {
+    let note = match &action {
+        SessionAction::Rename(title) => {
+            server.rename_session(&id, title).map_err(err)?;
+            format!("Renamed session to {title}")
+        }
+        SessionAction::Delete(_) => {
+            server.delete_session(&id).map_err(err)?;
+            "Session deleted".into()
+        }
+        SessionAction::Export => {
+            let (name, json) = server.export_session(&id).map_err(err)?;
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+            let path = home.join(".config/lumo/exports").join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, json).map_err(|e| e.to_string())?;
+            format!("Exported to {}", path.display())
+        }
+    };
+
+    Ok((action, note))
+}
+
+/// Files the active OpenCode session actually touched, straight from its own diff.
+fn load_session_files((server, id): (Server, String)) -> Result<Vec<String>, String> {
+    let v = server.read(&format!("/api/session/{id}/diff")).map_err(err)?;
+    let data = v["data"].as_array().or_else(|| v.as_array());
+    Ok(data
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["file"].as_str())
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 fn load_talk((server, id): (Server, String)) -> Result<Transcript, String> {
@@ -239,7 +325,7 @@ impl Oc {
             Status::NeedsInput
         } else if working(s) {
             Status::Working
-        } else if s.idle.is_some_and(|i| s.viewed.is_none_or(|v| i > v)) {
+        } else if self.unread.contains(&s.id) || s.idle.is_some_and(|i| s.viewed.is_none_or(|v| i > v)) {
             Status::Unread
         } else {
             Status::Idle
@@ -289,6 +375,26 @@ impl Oc {
     pub fn stop(&mut self) {
         if let (Some(server), Some(id)) = (self.server.clone(), self.active.clone()) {
             self.sent.request((server, id), |(server, id)| server.interrupt(&id).map_err(err));
+        }
+    }
+
+    pub fn stop_session(&mut self, id: &str) {
+        if let Some(server) = self.server.clone() {
+            self.sent.request((server, id.to_string()), |(server, id)| {
+                server.interrupt(&id).map_err(err)
+            });
+        }
+    }
+
+    pub fn act(&mut self, id: &str, action: SessionAction) {
+        if let Some(server) = self.server.clone() {
+            self.session_job.request((server, id.to_string(), action), session_action);
+        }
+    }
+
+    pub fn toggle_unread(&mut self, id: &str) {
+        if !self.unread.remove(id) {
+            self.unread.insert(id.to_string());
         }
     }
 
@@ -407,6 +513,31 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         oc.catalog = c;
         changed = true;
     }
+    if let (Some(server), Some(id)) = (oc.server.clone(), oc.active.clone()) {
+        if oc.session_files_at.elapsed() > Duration::from_secs(5) && !oc.session_files_load.is_pending() {
+            oc.session_files_at = Instant::now();
+            oc.session_files_load.request((server, id), load_session_files);
+        }
+    }
+    if let Some(r) = oc.session_files_load.take() {
+        if let Ok(files) = r {
+            if oc.session_files != files {
+                oc.session_files = files;
+                changed = true;
+            }
+        }
+    }
+    if let Some(result) = oc.session_job.take() {
+        match result {
+            Ok((action, note)) => {
+                clear_deleted_session(oc, &action);
+                oc.note = note;
+                oc.refresh();
+            }
+            Err(e) => oc.note = e,
+        }
+        changed = true;
+    }
     if let Some(r) = oc.made.take() {
         match r {
             Ok(info) => {
@@ -434,6 +565,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             oc.reload_talk();
         }
         changed |= session_view::poll(s, now, tx);
+        let shown = session_view::dock::shown(s);
+        if s.oc.dock_shown != shown {
+            s.oc.dock_shown = shown;
+            session_view::dock::morph(s, tx);
+            changed = true;
+        }
     }
     changed
 }
@@ -443,6 +580,10 @@ pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
     if e.mods.ctrl && e.is_command('n') {
         let dir = if s.has_repo() { s.active.display().to_string() } else { std::env::var("HOME").unwrap_or_default() };
         s.oc.new_session(dir);
+        return true;
+    }
+    if e.key == Key::Escape && s.session_rename.is_some() {
+        s.session_rename = None;
         return true;
     }
     if e.key == Key::Escape && s.oc.menu.is_some() {
@@ -487,6 +628,14 @@ impl TimelineHost for State {
     fn is_session_live(&self, session: &str) -> bool {
         self.oc.active.as_deref() == Some(session) && self.oc.busy()
     }
+    fn session_waiting(&self, session: &str) -> Option<session_view::working::Waiting> {
+        let items = pending_items(session);
+        if items.iter().any(|p| matches!(p, Pending::Permission { .. })) {
+            return Some(session_view::working::Waiting::Approval);
+        }
+        items.iter().any(|p| matches!(p, Pending::Form { .. }))
+            .then_some(session_view::working::Waiting::Answer)
+    }
     session_view::delegate_view_state!(ov);
 }
 
@@ -505,6 +654,15 @@ impl ComposerHost for State {
     }
     fn composer_toolbar_items(&self, _p: &session_view::palette::Pal, _scope: &str, _queues: bool) -> Vec<rune::El> {
         crate::view::agent_toolbar(self)
+    }
+    fn composer_face(&self, p: &session_view::palette::Pal) -> Option<Vec<rune::El>> {
+        session_view::dock::face(self, p)
+    }
+    fn composer_face_bare(&self) -> bool {
+        session_view::dock::bare(self)
+    }
+    fn composer_face_transition(&self) -> rune::Transition {
+        session_view::dock::face_transition(self.knobs())
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         let text = self.oc.edit.text.trim().to_owned();
@@ -535,11 +693,89 @@ impl ComposerHost for State {
         tx.instant();
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if session_view::dock::shown(self).is_some() && session_view::dock::question::key(self, ev, tx) {
+            return true;
+        }
         if self.oc.busy() && is_stop_shortcut(ev) {
             self.composer_stop(tx);
             return true;
         }
         false
+    }
+}
+
+
+/// The shared question dock, wired to the polled pending requests and the session's reply API.
+impl session_view::dock::DockHost for State {
+    fn dock(&self) -> &session_view::dock::Dock {
+        &self.dock
+    }
+    fn dock_mut(&mut self) -> &mut session_view::dock::Dock {
+        &mut self.dock
+    }
+    fn dock_pending(&self, id: &str) -> Vec<Pending> {
+        pending_items(id)
+    }
+    fn dock_parent(&self, id: &str) -> Option<String> {
+        self.oc.list.iter().find(|s| s.id == id).and_then(|s| s.parent.clone())
+    }
+    fn dock_question_composer(&self) -> bool {
+        true
+    }
+    fn dock_reply_permission(&mut self, id: &str, decision: &str) {
+        let (Some(server), Some(session)) = (self.oc.server.clone(), self.oc.active.clone()) else {
+            return;
+        };
+
+        self.oc.sent.request(
+            (server, session.clone(), id.to_string(), decision.to_string()),
+            |(server, session, id, decision)| {
+                server.reply_permission(&session, &id, &decision).map_err(err)
+            },
+        );
+        pending_forget(&session);
+        self.oc.list_at = Instant::now() - Duration::from_secs(4);
+    }
+
+    fn dock_submit_form(&mut self, id: &str) {
+        let (Some(server), Some(session)) = (self.oc.server.clone(), self.oc.active.clone()) else {
+            return;
+        };
+        let Some(Pending::Form { fields, .. }) = pending_request(id) else {
+            return;
+        };
+        let Some(answer) = self.dock.answer(id, &fields) else {
+            return;
+        };
+
+        self.oc.sent.request(
+            (server, session.clone(), id.to_string(), answer),
+            |(server, session, id, answer)| {
+                server.reply_form(&session, &id, answer).map_err(err)
+            },
+        );
+        self.dock.forget(id);
+        pending_forget(&session);
+        self.oc.list_at = Instant::now() - Duration::from_secs(4);
+    }
+
+    fn dock_dismiss_form(&mut self, id: &str) {
+        let (Some(server), Some(session)) = (self.oc.server.clone(), self.oc.active.clone()) else {
+            return;
+        };
+
+        self.oc.sent.request(
+            (server, session.clone(), id.to_string()),
+            |(server, session, id)| {
+                server.cancel_form(&session, &id).map_err(err)
+            },
+        );
+        self.dock.forget(id);
+        pending_forget(&session);
+        self.oc.list_at = Instant::now() - Duration::from_secs(4);
+    }
+    fn dock_waiting(&self, id: &str) -> bool {
+        pending_request(id).is_some()
     }
 }
 

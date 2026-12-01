@@ -6,7 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
 
 use std::sync::LazyLock;
 
@@ -369,30 +371,97 @@ pub fn sync(repo: &Path) -> Sync {
     out
 }
 
+fn cache_path(repo: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut hash: u64 = 1469598103934665603;
+    for byte in key.to_string_lossy().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    Some(PathBuf::from(home).join(".cache/lumo-rune").join(format!("remote-{hash:016x}.json")))
+}
+
+/// The last GitHub lists, so the PR panel has data on the first frame of a new run.
+pub fn load_cache(repo: &Path) -> Option<Sync> {
+    let text = std::fs::read_to_string(cache_path(repo)?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let at = v["at"].as_f64().unwrap_or(0.0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    if at <= 0.0 || now - at > 3600.0 {
+        return None;
+    }
+    Some(Sync {
+        github: v["github"].as_str().map(str::to_string),
+        prs: parse_items(v["prs"].as_str().unwrap_or("[]")),
+        issues: parse_items(v["issues"].as_str().unwrap_or("[]")),
+        error: None,
+    })
+}
+
+fn save_cache(repo: &Path, sync: &Sync, pr_json: &str, issue_json: &str) {
+    let Some(path) = cache_path(repo) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let body = json!({
+        "at": at,
+        "github": &sync.github,
+        "prs": pr_json,
+        "issues": issue_json,
+    });
+    let _ = std::fs::write(path, body.to_string());
+}
+
 fn sync_uncached(repo: &Path) -> Sync {
-    let mut out = Sync::default();
-    if let Err(e) = git_cmd(repo, &["fetch", "--all", "--prune", "--quiet"], NET_TIMEOUT) {
+    let slug = github_of(repo);
+    // Fetch and both GitHub lists are independent: start all three together so the PR
+    // panel never waits for a slow fetch before it even asks GitHub.
+    let (fetched, listed_prs, listed_issues) = match &slug {
+        Some(slug) => {
+            let slug = slug.clone();
+            let (f, p, i) = std::thread::scope(|scope| {
+                let f = scope.spawn(|| git_cmd(repo, &["fetch", "--all", "--prune", "--quiet"], NET_TIMEOUT));
+                let p = scope.spawn(|| gh(&["pr", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url,headRefName,baseRefName"]));
+                let i = scope.spawn(|| gh(&["issue", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url"]));
+                (f.join(), p.join(), i.join())
+            });
+            (
+                f.unwrap_or_else(|_| Err("fetch panicked".into())),
+                Some(p.unwrap_or_else(|_| Err("pr list panicked".into()))),
+                Some(i.unwrap_or_else(|_| Err("issue list panicked".into()))),
+            )
+        }
+        None => (git_cmd(repo, &["fetch", "--all", "--prune", "--quiet"], NET_TIMEOUT), None, None),
+    };
+    let mut out = Sync { github: slug.clone(), ..Sync::default() };
+    if let Err(e) = fetched {
         out.error = Some(format!("fetch: {e}"));
     }
-    let Some(slug) = github_of(repo) else { return out };
-
-    // The two list calls are independent; run them at the same time instead of back to back.
-    let (prs, issues) = std::thread::scope(|scope| {
-        let prs = scope.spawn(|| gh(&["pr", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url,headRefName,baseRefName"]));
-        let issues = scope.spawn(|| gh(&["issue", "list", "-R", &slug, "-s", "all", "-L", "100", "--json", "number,title,state,author,body,url"]));
-        (prs.join(), issues.join())
-    });
-    match prs {
-        Ok(Ok(j)) => out.prs = parse_items(&j),
-        Ok(Err(e)) => out.error = Some(e),
-        Err(_) => out.error = Some("pr list panicked".into()),
+    let mut pr_json = String::new();
+    let mut issue_json = String::new();
+    if let Some(result) = listed_prs {
+        match result {
+            Ok(j) => {
+                pr_json = j.clone();
+                out.prs = parse_items(&j);
+            }
+            Err(e) => out.error = Some(e),
+        }
     }
-    match issues {
-        Ok(Ok(j)) => out.issues = parse_items(&j),
-        Ok(Err(e)) => out.error = Some(e),
-        Err(_) => out.error = Some("issue list panicked".into()),
+    if let Some(result) = listed_issues {
+        match result {
+            Ok(j) => {
+                issue_json = j.clone();
+                out.issues = parse_items(&j);
+            }
+            Err(e) => out.error = Some(e),
+        }
     }
-    out.github = Some(slug);
+    if slug.is_some() && !pr_json.is_empty() && !issue_json.is_empty() {
+        save_cache(repo, &out, &pr_json, &issue_json);
+    }
     out
 }
 

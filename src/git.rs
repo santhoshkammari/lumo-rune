@@ -67,34 +67,41 @@ pub fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
     list
 }
 
-pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
-    let mut list = parse_worktrees(&git(repo, &["worktree", "list", "--porcelain"])?);
-    let targets: Vec<(usize, PathBuf)> = list
-        .iter()
-        .enumerate()
-        .filter(|(_, wt)| !wt.bare)
-        .map(|(i, wt)| (i, wt.path.clone()))
-        .collect();
-    let counts: Vec<(usize, usize)> = std::thread::scope(|scope| {
-        let mut found = Vec::new();
+/// Worktree list without any per-worktree status: one cheap git call, independent of
+/// how many worktrees exist or how large each one is.
+pub fn worktrees_light(repo: &Path) -> Result<Vec<Worktree>, String> {
+    let out = git(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktrees(&out))
+}
 
-        for batch in targets.chunks(4) {
+/// Changed-file counts for several worktrees, in parallel batches. A missing or broken
+/// worktree is left uncounted instead of failing the whole scan.
+pub fn dirty_counts(paths: &[PathBuf]) -> HashMap<PathBuf, usize> {
+    let mut out = HashMap::new();
+    std::thread::scope(|scope| {
+        for batch in paths.chunks(8) {
             let spawned: Vec<_> = batch
                 .iter()
-                .map(|(index, path)| scope.spawn(move || (*index, status_count(path))))
+                .map(|path| scope.spawn(move || (path.clone(), status_count(path))))
                 .collect();
-
-            let ready = spawned
-                .into_iter()
-                .filter_map(|handle| handle.join().ok())
-                .filter_map(|(index, result)| result.ok().map(|count| (index, count)));
-
-            found.extend(ready);
+            for handle in spawned {
+                if let Ok((path, Ok(count))) = handle.join() {
+                    out.insert(path, count);
+                }
+            }
         }
-        found
     });
-    for (index, count) in counts {
-        list[index].dirty = count;
+    out
+}
+
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
+    let mut list = worktrees_light(repo)?;
+    let targets: Vec<PathBuf> = list.iter().filter(|wt| !wt.bare).map(|wt| wt.path.clone()).collect();
+    let counts = dirty_counts(&targets);
+    for wt in &mut list {
+        if let Some(count) = counts.get(&wt.path) {
+            wt.dirty = *count;
+        }
     }
     Ok(list)
 }
@@ -187,6 +194,15 @@ pub fn changes(tree: &Path) -> Result<Vec<Change>, String> {
 
 pub fn stage(tree: &Path, path: &str) -> Result<(), String> {
     git(tree, &["add", "--", path]).map(|_| ())
+}
+
+pub fn stage_many(tree: &Path, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(tree, &args).map(|_| ())
 }
 
 pub fn unstage(tree: &Path, path: &str) -> Result<(), String> {

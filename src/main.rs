@@ -69,6 +69,9 @@ pub struct State {
     active: PathBuf,
     changes: Vec<git::Change>,
     selected: Option<String>,
+    commit_browse_all: bool,
+    commit_excluded: Vec<String>,
+    session_rename: Option<(String, TextEdit)>,
     diff: DiffState,
     message: TextEdit,
     branch_name: TextEdit,
@@ -109,6 +112,9 @@ pub struct State {
     /// Repo duplication runs off the UI thread; reflink makes it near-instant.
     duplicate_job: Latest<Result<PathBuf, String>>,
     stat_cache: HashMap<String, String>,
+    /// Worktree dirty counts, requested only when the worktree picker opens.
+    dirty_job: Latest<HashMap<PathBuf, usize>>,
+    dirty_cache: HashMap<PathBuf, usize>,
     review_hash: HashMap<u32, u64>,
     /// Derived display data recomputed in `poll`, never in the render function.
     cache: view::ViewCache,
@@ -122,6 +128,7 @@ pub struct State {
     ws: space::Ws,
     oc: agents::Oc,
     ov: session_view::ViewState,
+    dock: session_view::dock::Dock,
     talk: Vec<convo::Note>,
     talk_key: String,
     talk_draft: TextEdit,
@@ -234,6 +241,9 @@ impl State {
             active: PathBuf::new(),
             changes: vec![],
             selected: None,
+            commit_browse_all: false,
+            commit_excluded: Vec::new(),
+            session_rename: None,
             diff: DiffState::new(vec![]),
             message: TextEdit::new(""),
             branch_name: TextEdit::new(""),
@@ -263,6 +273,8 @@ impl State {
             folder_job: Latest::default(),
             duplicate_job: Latest::default(),
             stat_cache: HashMap::new(),
+            dirty_job: Latest::default(),
+            dirty_cache: HashMap::new(),
             review_hash: HashMap::new(),
             cache: view::ViewCache::default(),
             kit: theme::Theme::default().kit(),
@@ -280,6 +292,7 @@ impl State {
             ws: space::Ws::default(),
             oc: agents::Oc::default(),
             ov: session_view::ViewState::default(),
+            dock: session_view::dock::Dock::default(),
             talk: vec![],
             talk_key: String::new(),
             talk_draft: TextEdit::new(""),
@@ -318,6 +331,8 @@ impl State {
             _ => Some(prs::Status::Open),
         };
         s.refresh();
+        s.remote = remote::load_cache(&s.repo).unwrap_or_default();
+        view::recompute(&mut s);
         s.restore_tabs();
         if let Ok(sp) = std::env::var("LUMO_SPACE") {
             s.ws.go(space::Space::parse(&sp));
@@ -367,6 +382,8 @@ impl State {
         *self = State { repos, left, right, pr_filter: filter, syncing, job, detail, ws, theme, active: path.clone(), repo: path, ..State::blank(config) };
         self.sync();
         self.refresh();
+        self.remote = remote::load_cache(&self.repo).unwrap_or_default();
+        view::recompute(self);
         self.restore_tabs();
         self.persist();
     }
@@ -491,7 +508,7 @@ impl State {
         let repo = self.repo.clone();
         let active = self.active.clone();
         self.refresh_job.request((repo, active), |(repo, active)| RefreshData {
-            worktrees: git::worktrees(&repo).unwrap_or_default(),
+            worktrees: git::worktrees_light(&repo).unwrap_or_default(),
             branches: git::branches(&repo).unwrap_or_default(),
             prs: prs::load(&repo),
             changes: git::changes(&active).unwrap_or_default(),
@@ -518,6 +535,15 @@ impl State {
     fn toggle_dd(&mut self, d: Dd) {
         self.dd = if self.dd == Some(d) { None } else { Some(d) };
         self.dd_search.clear();
+        // Counting changes in every worktree is the only O(worktrees x files) step, so it
+        // runs only when the picker is opened, off the frame thread and capped.
+        if self.dd == Some(Dd::Tree) && !self.dirty_job.is_pending() {
+            let paths: Vec<PathBuf> = self.worktrees.iter()
+                .filter(|wt| !wt.bare).take(64).map(|wt| wt.path.clone()).collect();
+            if !paths.is_empty() {
+                self.dirty_job.request(paths, |paths| git::dirty_counts(&paths));
+            }
+        }
     }
 
     fn default_base(&self) -> Option<String> {
@@ -836,7 +862,8 @@ impl State {
         self.worktrees.iter().map(|w| {
             let name = w.branch.clone().unwrap_or_else(|| "(detached)".into());
             let place = if w.path == self.repo { "main folder".to_string() } else { format!("worktree · {}", projects::name(&w.path)) };
-            let tag = if w.dirty > 0 { format!("{place} · {} changed", w.dirty) } else { place };
+            let dirty = self.dirty_cache.get(&w.path).copied().unwrap_or(0);
+            let tag = if dirty > 0 { format!("{place} · {dirty} changed") } else { place };
             Item { value: w.path.display().to_string(), label: name, tag: Some(tag) }
         }).collect()
     }
@@ -847,6 +874,18 @@ impl State {
             let tag = tree.map(|w| if w.path == self.repo { "main folder".to_string() } else { format!("worktree · {}", projects::name(&w.path)) });
             Item { value: b.clone(), label: b.clone(), tag }
         }).collect();
+        // Worktrees are options here too: a branch label is the value when checked out,
+        // otherwise the worktree HEAD, which `git diff target...source` accepts.
+        for w in &self.worktrees {
+            if w.bare {
+                continue;
+            }
+            let value = w.branch.clone().unwrap_or_else(|| w.head.clone());
+            let label = w.branch.clone().unwrap_or_else(|| format!("worktree · {}", projects::name(&w.path)));
+            let dirty = self.dirty_cache.get(&w.path).copied().unwrap_or(0);
+            let tag = if dirty > 0 { format!("worktree · {dirty} changed") } else { "worktree".into() };
+            items.push(Item { value, label, tag: Some(tag) });
+        }
         items.sort_by_key(|i| i.tag.is_none());
         items
     }
@@ -859,10 +898,12 @@ fn setup(s: &mut State, waker: Waker) {
     s.detail.set_waker(waker.clone());
     s.review_job.set_waker(waker.clone());
     s.oc.set_waker(waker.clone());
+    s.oc.session_job.set_waker(waker.clone());
     s.refresh_job.set_waker(waker.clone());
     s.diff_job.set_waker(waker.clone());
     s.pr_patch_job.set_waker(waker.clone());
     s.stat_job.set_waker(waker.clone());
+    s.dirty_job.set_waker(waker.clone());
     s.folder_job.set_waker(waker.clone());
     s.duplicate_job.set_waker(waker.clone());
     // `new()` requested this before a waker existed; re-issue so the first refresh wakes the UI.
@@ -920,6 +961,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some((key, stat)) = s.stat_job.take() {
         s.stat_cache.insert(key, stat);
+        changed = true;
+    }
+    if let Some(counts) = s.dirty_job.take() {
+        s.dirty_cache = counts;
         changed = true;
     }
     if let Some(picked) = s.folder_job.take() {
@@ -993,6 +1038,12 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if palette::on_key(s, e) {
+        return true;
+    }
+    if s.ws.space == space::Space::Agents
+        && session_view::dock::shown(s).is_some()
+        && session_view::dock::question::key(s, e, tx)
+    {
         return true;
     }
     if s.ws.space == space::Space::Agents && agents::on_key(s, e) {
