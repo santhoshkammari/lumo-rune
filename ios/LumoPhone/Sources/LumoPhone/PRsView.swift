@@ -110,7 +110,7 @@ struct PRsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             List {
                 if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
                 if source != "local", let message = remote?.error {
