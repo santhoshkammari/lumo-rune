@@ -157,6 +157,20 @@ pub fn agent_toolbar(s: &State) -> Vec<El> {
     if !efforts.is_empty() {
         items.push(trigger(if cur.is_empty() { "Default".into() } else { capital(&cur) }, "oc-effort", &k, Menu::Effort));
     }
+    // One card per exact file range, after the model controls. The hover X removes only it.
+    for (i, f) in s.oc.context.iter().enumerate() {
+        let label = crate::selection::label(f);
+        let path = f.path.clone();
+        let gone = f.clone();
+        let close = IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small).label("Remove line selection").help("Remove this line selection")
+            .on_press(move |s: &mut State| crate::selection::remove(&mut s.oc.context, &gone))
+            .build(k).key(format!("ctx-{i}-close")).group_opacity(0.0, 1.0);
+        items.push(row().key(format!("ctx-{i}")).h(24.0).gap(2.0).px(4.0).center_y()
+            .radius(k.radius.sm).fill(k.c.layer_02).hover(k.c.layer_03).hover_group().help(path)
+            .child(text(label).font(k.ty.small).color(k.c.text_base))
+            .child(close));
+    }
     items.push(el().grow(1.0).h(28.0));
     items
 }

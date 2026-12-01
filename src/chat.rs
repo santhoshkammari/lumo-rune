@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use opencode_kit::model::Attachment;
+use opencode_kit::path::{absolute, basename, encode_path};
 use opencode_kit::prompt::{AgentInput, FileInput, Mention, SkillInput};
 use rune::TextEdit;
 use serde_json::Value;
@@ -142,6 +143,19 @@ pub fn wire(text: &str, choices: &[Choice]) -> Wire {
     }
     out.text.push_str(&text[at..]);
     out
+}
+
+/// A file's lines sent as context without a mention: `file://<path>?start=<a>&end=<b>`.
+///
+/// Vendored from task #3135's tested `context_input` so this branch builds against main.
+/// Drop this copy when integrating #3135 and keep its call site in `selection::take`.
+pub fn context_input(directory: &str, path: &str, start: u32, end: u32) -> FileInput {
+    FileInput {
+        uri: format!("file://{}?start={start}&end={end}", encode_path(&absolute(directory, path))),
+        name: basename(path).to_owned(),
+        mime: Some("text/plain".into()),
+        ..Default::default()
+    }
 }
 
 /// First field present in a JSON row, in the given priority order.

@@ -5,6 +5,7 @@
 mod access;
 mod agents;
 mod chat;
+mod selection;
 mod convo;
 mod git;
 mod fuel;
@@ -998,6 +999,12 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if s.ws.space == space::Space::Agents
         && session_view::dock::shown(s).is_some()
         && session_view::dock::question::key(s, e, tx)
+    {
+        return true;
+    }
+    // Ctrl+Shift+L is mapped by #3131; this branch owns its body until they integrate.
+    if (s.ws.space == space::Space::Agents || s.ws.space == space::Space::Code)
+        && agents::add_selection_key(s, e, tx)
     {
         return true;
     }

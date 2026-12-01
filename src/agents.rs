@@ -20,9 +20,14 @@ use session_view::TimelineHost;
 
 use crate::State;
 use crate::chat::{self, Chat, Choice, Kind, Suggest};
+use crate::selection::{self, ContextFile};
 
 /// Agents Ctrl+. cycles through, as in opencode-rune.
 const AGENTS: &[&str] = &["build", "plan"];
+
+/// Feedback when Ctrl+Shift+L has nothing to capture.
+const NO_FILE: &str = "No open file to take a selection from.";
+const NO_LINES: &str = "No line selection in the open file. Select lines first.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
@@ -173,6 +178,8 @@ pub struct Oc {
     catalog_load: Latest<Catalog>,
     /// Lightweight composer state: attachments, commands, @ choices, history, subagents.
     pub chat: Chat,
+    /// Exact file line ranges waiting as context cards on the composer.
+    pub context: Vec<ContextFile>,
     pub slash_search: TextEdit,
     pub at_search: TextEdit,
     pub suggestion_sel: usize,
@@ -218,6 +225,7 @@ impl Default for Oc {
             catalog: Catalog::default(),
             catalog_load: Latest::default(),
             chat: Chat::default(),
+            context: Vec::new(),
             slash_search: TextEdit::new(""),
             at_search: TextEdit::new(""),
             suggestion_sel: 0,
@@ -859,6 +867,59 @@ fn active_suggestion(chat: &Chat, sel: usize) -> Option<(bool, String)> {
     }
 }
 
+impl State {
+    /// The active file's path and the diff pane's ordered 1-based line selection.
+    ///
+    /// Rune exposes line selection on `DiffState`, not on the peek's Markdown text, so an
+    /// open file here is the file under the selected diff, or a peeked file (no lines yet).
+    fn selected_lines(&self) -> (Option<String>, Option<(u32, u32)>) {
+        let sel = self.diff.selection();
+        let path = sel
+            .and_then(|r| self.diff.files().get(r.file))
+            .map(|f| {
+                let p = f.new_path.as_deref().or(f.old_path.as_deref()).unwrap_or_default();
+                if Path::new(p).is_absolute() { p.to_owned() } else { self.active.join(p).display().to_string() }
+            })
+            .or_else(|| self.peeked.as_ref().map(|p| p.path.display().to_string()));
+        let lines = sel.map(|r| (r.start.line.min(r.end.line), r.start.line.max(r.end.line)));
+        (path, lines)
+    }
+
+    /// Ctrl+Shift+L: capture the selected lines as one composer context card, or say why not.
+    pub fn add_selection(&mut self, tx: &mut Tx) {
+        let (path, lines) = self.selected_lines();
+        let Some(path) = path else {
+            self.status = NO_FILE.into();
+            self.oc.note = NO_FILE.into();
+            tx.instant();
+            return;
+        };
+        let Some((start, end)) = lines else {
+            self.status = NO_LINES.into();
+            self.oc.note = NO_LINES.into();
+            tx.instant();
+            return;
+        };
+        let Some(file) = selection::capture(Some(path), Some((start, end))) else { return };
+        if selection::add(&mut self.oc.context, file) {
+            self.status.clear();
+            if self.oc.note == NO_FILE || self.oc.note == NO_LINES {
+                self.oc.note.clear();
+            }
+            tx.instant();
+        }
+    }
+}
+
+/// Ctrl+Shift+L, the chord #3131 maps to `ChatKey::AddSelection`; this workstream owns its body.
+pub fn add_selection_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if e.mods.ctrl && !e.mods.alt && e.mods.shift && e.is_command('l') {
+        s.add_selection(tx);
+        return true;
+    }
+    false
+}
+
 /// The opencode-rune shortcuts that apply here: Ctrl+N new session, Ctrl+. agent, Esc / Ctrl+G stop.
 pub fn on_key(s: &mut State, e: &KeyEvent) -> bool {
     if e.mods.ctrl && e.is_command('n') {
@@ -986,7 +1047,7 @@ impl ComposerHost for State {
         self.oc.pick_attachment_files(tx);
     }
     fn composer_has_extra_payload(&self) -> bool {
-        !self.oc.chat.files.is_empty()
+        !self.oc.chat.files.is_empty() || !self.oc.context.is_empty()
     }
     fn composer_active_option(&self) -> Option<String> {
         self.oc.chat.suggestions.as_ref().map(|s| match s {
@@ -1027,6 +1088,13 @@ impl ComposerHost for State {
         };
         let mut wire = chat::wire(&body, &self.oc.chat.choices);
         wire.files.extend(attachment_inputs(&self.oc.chat.take_files()));
+        // A slash command keeps the cards for the next real prompt. A plain send folds each
+        // range into the prompt as `file://<abs>?start=&end=` with no mention, then clears them.
+        if command.is_none() {
+            let directory = self.oc.current().map(|c| c.directory.clone())
+                .unwrap_or_else(|| self.active.display().to_string());
+            wire.files.extend(selection::take(&directory, &mut self.oc.context));
+        }
         let prompt = Prompt {
             id: Some(message_id()),
             text: wire.text.clone(),
@@ -1064,6 +1132,9 @@ impl ComposerHost for State {
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if session_view::dock::shown(self).is_some() && session_view::dock::question::key(self, ev, tx) {
+            return true;
+        }
+        if add_selection_key(self, ev, tx) {
             return true;
         }
         if self.oc.busy() && is_stop_shortcut(ev) {
