@@ -7,18 +7,6 @@ struct WorkspaceDrawer: View {
     @State private var adding = false
     @State private var preferences = false
     @State private var help = false
-    @State private var search = false
-
-    /// The screens you open every day; setup screens live in Preferences.
-    private let shortcuts: [(Route, String, String)] = [
-        (.chat, "sparkles", "Lumo chat"),
-        (.code, "chevron.left.forwardslash.chevron.right", "Code"),
-        (.prs, "arrow.triangle.pull", "Pull requests"),
-        (.sessions, "bolt.horizontal.circle", "Sessions"),
-        (.automations, "clock.arrow.2.circlepath", "Automations"),
-        (.fuel, "fuelpump", "Fuel"),
-        (.usage, "gauge.with.needle", "AI usage"),
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -43,12 +31,6 @@ struct WorkspaceDrawer: View {
                         .padding(.horizontal, 10)
                     }
                     footer("plus", "Add a repo") { model.addingRepo = true }
-
-                    title("Jump to")
-                    footer("magnifyingglass", "Search messages") { search = true }
-                    ForEach(shortcuts, id: \.2) { route, symbol, label in
-                        footer(symbol, label, chevron: true) { jump(route) }
-                    }
                 }
                 .padding(.top, 6)
             }
@@ -67,23 +49,11 @@ struct WorkspaceDrawer: View {
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
         .sheet(isPresented: $help) { HelpView() }
-        .sheet(isPresented: $search) { SearchView() }
     }
 
     private func title(_ text: String) -> some View {
         Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted).textCase(.uppercase)
             .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 8)
-    }
-
-    /// Closes the sidebar and pushes the screen onto Home, where the sidebar lives.
-    private func jump(_ route: Route) {
-        model.tab = "home"
-        model.go = route
-        // Let the screen land under the sidebar first, then slide the sidebar away over it.
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(120))
-            withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
-        }
     }
 
     private func row(_ c: Connection) -> some View {
@@ -120,13 +90,12 @@ struct WorkspaceDrawer: View {
         }
     }
 
-    private func footer(_ symbol: String, _ title: String, chevron: Bool = false, _ tap: @escaping () -> Void) -> some View {
+    private func footer(_ symbol: String, _ title: String, _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 16) {
                 Image(systemName: symbol).font(.title3).frame(width: 28)
                 Text(title).font(.body)
                 Spacer()
-                if chevron { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted) }
             }
             .foregroundStyle(Slack.strong)
             .padding(.horizontal, 20).frame(height: 50).contentShape(.rect)
