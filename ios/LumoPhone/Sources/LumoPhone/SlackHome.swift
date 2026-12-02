@@ -38,8 +38,9 @@ struct SlackHome: View {
             .overlay(alignment: .top) { floatingBar }
             .slackCanvas()
             // Inside the NavigationStack: a pushed channel covers the bar, as the system bar did.
+            // The bar floats over the scroll view so the glass has rows to sample.
             .toolbar(.hidden, for: .tabBar)
-            .safeAreaInset(edge: .bottom, spacing: 0) { BottomTabBar() }
+            .bottomBar()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
             // The sidebar's Jump-to rows push here, so Back lands on Home.

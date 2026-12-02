@@ -60,6 +60,8 @@ final class AppModel {
     var reachable = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
+    /// A keyboard is on screen: the bottom bar steps aside and the room reserved for it collapses.
+    var typing = false
     /// The selected tab, and the last screen tab (the bottom mic is an action, not a screen).
     var tab = "home" { didSet { if tab != "search" && tab != "voice" { lastTab = tab } } }
     var lastTab = "home"
@@ -237,19 +239,15 @@ struct RootView: View {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") {
                     NavigationStack {
-                        ActivityView(pushed: true)
+                        ActivityView(pushed: true, tabBar: true)
+                            .bottomBar()
                             .toolbar(.hidden, for: .tabBar)
-                            .safeAreaInset(edge: .bottom, spacing: 0) { BottomTabBar() }
                             .slackRoutes()
                     }
                 }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
-                    NavigationStack {
-                        DashView()
-                            .toolbar(.hidden, for: .tabBar)
-                            .safeAreaInset(edge: .bottom, spacing: 0) { BottomTabBar() }
-                            .slackRoutes()
-                    }
+                    // Dash has its own bottom bar, so it places the tab bar itself (below the filters).
+                    NavigationStack { DashView().slackRoutes() }
                 }
             }
             .tint(Slack.tabTint)
@@ -272,6 +270,8 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in model.typing = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in model.typing = false }
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
@@ -338,6 +338,9 @@ struct BottomTabBar: View {
     private static let heightFraction: CGFloat = 0.19
     private static let minHeight: CGFloat = 52
     private static let maxHeight: CGFloat = 64
+    /// The gap the capsule keeps above the bottom safe area, and the room a screen reserves for it.
+    static let gap: CGFloat = 8
+    static func room(scale: CGFloat) -> CGFloat { maxHeight * scale + gap }
     private static let tabs = [
         BarTab(id: "home", title: "Home", symbol: "house", solid: "house.fill"),
         BarTab(id: "activity", title: "Activity", symbol: "bell", solid: "bell.fill"),
@@ -346,42 +349,41 @@ struct BottomTabBar: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    /// Dynamic Type multiplier for the capsule; the inset reserves the grown height for it.
+    /// Dynamic Type multiplier for the capsule; the room reserved for it grows with the text.
     @ScaledMetric(relativeTo: .caption2) private var textScale: CGFloat = 1
-    /// The bar would otherwise float over the keyboard; while typing the screen's own bar has the bottom.
-    @State private var typing = false
 
     private var micOn: Bool { model.dictation.active || model.voiceSending }
 
     var body: some View {
         Group {
-            if typing {
+            if model.typing {
                 Color.clear.frame(height: 0)
             } else {
                 GeometryReader { proxy in
                     let width = proxy.size.width * Self.widthFraction
-                    HStack(spacing: 0) {
-                        ForEach(Self.tabs) { tab in
-                            let on = model.tab == tab.id
-                            Button { model.tab = tab.id } label: {
-                                BarLabel(title: tab.title, symbol: on ? tab.solid : tab.symbol, on: on)
+                    // One container keeps the tab bar's own glass shapes sampling together.
+                    GlassEffectContainer {
+                        HStack(spacing: 0) {
+                            ForEach(Self.tabs) { tab in
+                                let on = model.tab == tab.id
+                                Button { model.tab = tab.id } label: {
+                                    BarLabel(title: tab.title, symbol: on ? tab.solid : tab.symbol, on: on)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(tab.title)
+                                .accessibilityAddTraits(on ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(tab.title)
-                            .accessibilityAddTraits(on ? .isSelected : [])
+                            mic
                         }
-                        mic
+                        .frame(width: width, height: height(for: width))
+                        .modifier(BarSurface(reduced: reduceTransparency))
                     }
-                    .frame(width: width, height: height(for: width))
-                    .modifier(BarSurface(reduced: reduceTransparency))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
                 .frame(height: Self.maxHeight * textScale)
-                .padding(.bottom, 8)
+                .padding(.bottom, Self.gap)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
     }
 
     /// The capsule's height comes from its own width, never a fixed pt value, so it keeps the
@@ -444,12 +446,35 @@ private struct BarSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         if reduced {
+            // Fewer transparency: an opaque plane that still reads as chrome above the content.
             content
                 .background(Slack.raised, in: .capsule)
-                .overlay(Capsule().strokeBorder(Slack.outline, lineWidth: 1))
+                .overlay(Capsule().strokeBorder(
+                    LinearGradient(colors: [.white.opacity(0.16), .white.opacity(0.03)],
+                                   startPoint: .top, endPoint: .bottom), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
         } else {
-            content.glassEffect(.regular, in: .capsule)
+            content.glassEffect(.regular.interactive(), in: .capsule)
         }
+    }
+}
+
+extension View {
+    /// Floats the app's bottom bar over this screen. Only the scroll content's bottom margin moves,
+    /// so the screen keeps its full frame and rows scroll *under* the glass, which is what the
+    /// material samples. A safe area inset would reserve an empty strip instead, and the glass
+    /// would sample nothing but the flat app background.
+    func bottomBar() -> some View { modifier(BottomBarHost()) }
+}
+
+private struct BottomBarHost: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @ScaledMetric(relativeTo: .caption2) private var textScale: CGFloat = 1
+
+    func body(content: Content) -> some View {
+        content
+            .contentMargins(.bottom, model.typing ? 0 : BottomTabBar.room(scale: textScale), for: .scrollContent)
+            .overlay(alignment: .bottom) { BottomTabBar() }
     }
 }
 

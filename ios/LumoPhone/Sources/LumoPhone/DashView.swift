@@ -16,6 +16,7 @@ struct DashView: View {
     @State private var undo: DashTask?
     @State private var capturing = false
     @FocusState private var searching: Bool
+    @ScaledMetric(relativeTo: .caption2) private var barScale: CGFloat = 1
 
     static let kinds = [("today", "Today", "sun.max"), ("quick", "Quick", "bolt"), ("anytime", "Anytime", "tray")]
 
@@ -76,7 +77,10 @@ struct DashView: View {
                 if let undo { undoToast(undo) }
                 if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { bottomBar }
             }
+            // Leave the tab bar's strip free; it floats under these filters.
+            .padding(.bottom, model.typing ? 0 : BottomTabBar.room(scale: barScale))
         }
+        .overlay(alignment: .bottom) { BottomTabBar() }
         // Like a chat: the bar stays until you start typing, then the box takes its place.
         .animation(.snappy, value: searching)
         .scrollDismissesKeyboard(.interactively)
