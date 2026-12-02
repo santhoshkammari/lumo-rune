@@ -77,8 +77,7 @@ struct DashView: View {
                 if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { bottomBar }
             }
         }
-        // Like a chat: the tab bar stays until you start typing, then the box takes its place.
-        .toolbar(searching || capturing ? .hidden : .visible, for: .tabBar)
+        // Like a chat: the bar stays until you start typing, then the box takes its place.
         .animation(.snappy, value: searching)
         .scrollDismissesKeyboard(.interactively)
         .animation(.snappy, value: capturing)

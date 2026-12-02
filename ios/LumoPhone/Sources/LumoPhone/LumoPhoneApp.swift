@@ -1,4 +1,5 @@
 import BackgroundTasks
+import Combine
 import SwiftUI
 
 @main
@@ -229,22 +230,29 @@ struct RootView: View {
             if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
         }
         ZStack(alignment: .leading) {
+            // The system tab bar cannot be resized, so every tab hides it and the app draws
+            // BottomTabBar as the tab root's bottom inset instead. Home puts its own bar inside
+            // SlackHome's NavigationStack, where its stack is created.
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
-                Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
-                Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
-                Tab(value: "voice") { EmptyView() } label: {
-                    VoiceTabMic(active: model.dictation.active || model.voiceSending,
-                                holdStart: { model.voiceHoldStart() }, holdEnd: { model.voiceHoldEnd() })
+                Tab("Activity", systemImage: "bell", value: "activity") {
+                    NavigationStack {
+                        ActivityView(pushed: true)
+                            .toolbar(.hidden, for: .tabBar)
+                            .safeAreaInset(edge: .bottom, spacing: 0) { BottomTabBar() }
+                            .slackRoutes()
+                    }
+                }
+                Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
+                    NavigationStack {
+                        DashView()
+                            .toolbar(.hidden, for: .tabBar)
+                            .safeAreaInset(edge: .bottom, spacing: 0) { BottomTabBar() }
+                            .slackRoutes()
+                    }
                 }
             }
             .tint(Slack.tabTint)
-            .tabBarMinimizeBehavior(.never)
-            .onChange(of: model.tab) { _, now in
-                guard now == "voice" else { return }
-                model.tab = "home"
-                Task { await model.voiceTap() }
-            }
             .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
             .overlay {
                 if model.drawer {
@@ -318,30 +326,118 @@ struct VoiceBar: View {
     }
 }
 
-/// The bottom-bar mic: a tap is handled by tab selection; only hold and release need a gesture.
-struct VoiceTabMic: View {
-    let active: Bool
-    let holdStart: () -> Void
-    let holdEnd: () -> Void
+/// The app's own bottom bar: Home, Activity, Dash and the mic in a glass capsule. There is no
+/// public way to resize the system tab bar, so the tab contents hide it and this takes its place.
+/// It sits as a bottom safe-area inset on each tab's root, so a pushed screen covers it just like
+/// the system bar, and the drawer's offset carries it with the tab content.
+struct BottomTabBar: View {
+    /// Share of the screen the bar spans. The four destinations split it evenly.
+    static let widthFraction: CGFloat = 0.75
+    private static let tabs = [
+        BarTab(id: "home", title: "Home", symbol: "house", solid: "house.fill"),
+        BarTab(id: "activity", title: "Activity", symbol: "bell", solid: "bell.fill"),
+        BarTab(id: "dash", title: "Dash", symbol: "checkmark.circle", solid: "checkmark.circle.fill"),
+    ]
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    /// The bar grows with the captions instead of clipping them at larger text sizes.
+    @ScaledMetric(relativeTo: .caption2) private var height: CGFloat = 52
+    /// The bar would otherwise float over the keyboard; while typing the screen's own bar has the bottom.
+    @State private var typing = false
+
+    private var micOn: Bool { model.dictation.active || model.voiceSending }
 
     var body: some View {
-        Label {
-            Text("Voice")
-        } icon: {
-            Image(systemName: active ? "mic.fill" : "mic")
-                .font(.system(size: 17, weight: .semibold))
-                .frame(width: 30, height: 34)
-                .contentShape(.rect)
+        Group {
+            if typing {
+                Color.clear.frame(height: 0)
+            } else {
+                GeometryReader { proxy in
+                    HStack(spacing: 0) {
+                        ForEach(Self.tabs) { tab in
+                            let on = model.tab == tab.id
+                            Button { model.tab = tab.id } label: {
+                                BarLabel(title: tab.title, symbol: on ? tab.solid : tab.symbol, on: on)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(tab.title)
+                            .accessibilityAddTraits(on ? .isSelected : [])
+                        }
+                        mic
+                    }
+                    .frame(width: proxy.size.width * Self.widthFraction, height: height)
+                    .modifier(BarSurface(reduced: reduceTransparency))
+                    .frame(maxWidth: .infinity)
+                }
+                .frame(height: height)
+                .padding(.bottom, 8)
+            }
         }
-        .accessibilityLabel(active ? "Done recording" : "Talk to Kiwi")
-        .gesture(
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
+    }
+
+    /// A tap records and a second tap sends; holding records from 0.35 s and releasing sends.
+    /// The model's lastHold guard keeps a hold's release from being counted as a tap too.
+    private var mic: some View {
+        Button { Task { await model.voiceTap() } } label: {
+            BarLabel(title: micOn ? "Done" : "Voice", symbol: micOn ? "mic.fill" : "mic", on: micOn)
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.35)
-                .onEnded { _ in holdStart() }
+                .onEnded { _ in model.voiceHoldStart() }
                 .sequenced(before: DragGesture(minimumDistance: 0))
                 .onEnded { value in
-                    if case .second(true, _) = value { holdEnd() }
+                    if case .second(true, _) = value { model.voiceHoldEnd() }
                 }
         )
+        .accessibilityLabel(micOn ? "Done recording" : "Talk to Kiwi")
+    }
+}
+
+/// A destination in the bar: the value it selects and the symbol for each state.
+private struct BarTab: Identifiable {
+    let id: String
+    let title: String
+    let symbol: String
+    let solid: String
+}
+
+/// One destination: symbol over its caption, tinted while it is the screen on show.
+private struct BarLabel: View {
+    let title: String
+    let symbol: String
+    let on: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: on ? .semibold : .regular))
+                .frame(height: 20)
+            Text(title)
+                .font(.caption2.weight(on ? .semibold : .regular))
+                .lineLimit(1).minimumScaleFactor(0.6)
+        }
+        .foregroundStyle(on ? Slack.tabTint : Slack.muted)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(.rect)
+    }
+}
+
+/// Liquid Glass, or a solid card for anyone who turned transparency down.
+private struct BarSurface: ViewModifier {
+    let reduced: Bool
+
+    func body(content: Content) -> some View {
+        if reduced {
+            content
+                .background(Slack.raised, in: .capsule)
+                .overlay(Capsule().strokeBorder(Slack.outline, lineWidth: 1))
+        } else {
+            content.glassEffect(.regular, in: .capsule)
+        }
     }
 }
 
