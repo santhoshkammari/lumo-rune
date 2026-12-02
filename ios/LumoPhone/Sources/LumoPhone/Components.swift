@@ -212,7 +212,7 @@ func markdown(_ text: String) -> AttributedString {
     var s = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     // Inline `code`: smaller monospace on a grey chip, like ChatGPT.
     for run in s.runs where run.inlinePresentationIntent?.contains(.code) == true {
-        s[run.range].font = .system(size: 15, design: .monospaced)
+        s[run.range].font = .system(size: 16, design: .monospaced)
         s[run.range].backgroundColor = Color(white: 0.5, opacity: 0.22)
     }
     Linkify.paths(in: &s)
@@ -234,25 +234,25 @@ struct MarkdownText: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(Self.parse(text).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let s):
                     Text(markdown(s)).font(level == 1 ? .title2.weight(.bold) : level == 2 ? .title3.weight(.bold) : .headline)
-                        .padding(.top, 6)
+                        .padding(.top, 10)
                 case .paragraph(let s):
-                    Text(markdown(s)).lineSpacing(4)
+                    Text(markdown(s)).lineSpacing(7).font(.body)
                 case .item(let marker, let s, let indent):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(marker).foregroundStyle(.secondary).monospacedDigit().frame(minWidth: 14, alignment: .trailing)
-                        Text(markdown(s)).lineSpacing(4)
+                        Text(markdown(s)).lineSpacing(7)
                     }
                     .padding(.leading, CGFloat(indent) * 18)
                 case .code(let lang, let s):
                     VStack(alignment: .leading, spacing: 4) {
                         if !lang.isEmpty { Text(lang).font(.caption2.weight(.semibold)).foregroundStyle(.secondary) }
                         ScrollView(.horizontal) {
-                            Text(s).font(.system(size: 12.5, design: .monospaced)).fixedSize()
+                            Text(s).font(.system(size: 13, design: .monospaced)).fixedSize()
                         }
                         .scrollIndicators(.hidden)
                     }

@@ -43,7 +43,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
     var hex: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) {
         switch self {
         case .slate: (0x1A1D21, 0x222529, 0x313338, 0xECECEC, 0xFFFFFF, 0x9B9B9B, 0x1D9BD1)
-        case .midnight: (0x000000, 0x0E0E10, 0x1C1C1E, 0xE5E5E7, 0xFFFFFF, 0x8E8E93, 0x0A84FF)
+        case .midnight: (0x000000, 0x1C1C1E, 0x2C2C2E, 0xE5E5E7, 0xFFFFFF, 0x8E8E93, 0x0A84FF)
         case .dracula: (0x282A36, 0x2F3241, 0x44475A, 0xF8F8F2, 0xFFFFFF, 0x9AA2C8, 0xBD93F9)
         case .nord: (0x2E3440, 0x3B4252, 0x434C5E, 0xE5E9F0, 0xECEFF4, 0x9AA5B8, 0x88C0D0)
         case .githubLight: (0xFFFFFF, 0xF6F8FA, 0xEAEEF2, 0x1F2328, 0x0D1117, 0x59636E, 0x0969DA)
@@ -97,7 +97,7 @@ struct SlackHeader<Content: View>: View {
 
     var body: some View {
         content()
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 24)
             .padding(.top, 4).padding(.bottom, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(alignment: .bottom) {
@@ -396,7 +396,7 @@ struct DaySeparator: View {
 
     var body: some View {
         Text(label).font(.footnote.weight(.medium)).foregroundStyle(Slack.muted)
-            .frame(maxWidth: .infinity).padding(.top, 18).padding(.bottom, 2)
+            .frame(maxWidth: .infinity).padding(.top, 24).padding(.bottom, 8)
     }
 }
 
@@ -432,7 +432,7 @@ struct SlackMessageRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.top, compact ? 6 : 16)
+                .padding(.top, compact ? 8 : 24)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     if showName && !compact {
@@ -461,10 +461,10 @@ struct SlackMessageRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, compact ? 8 : 18)
+                .padding(.top, compact ? 10 : 26)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 24)
         .contextMenu {
             Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.body }
         }
