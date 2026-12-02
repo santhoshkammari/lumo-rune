@@ -465,6 +465,7 @@ struct SlackMessageRow: View {
                         }
                         .scrollIndicators(.hidden)
                     }
+                    ForEach(Artifacts.mentioned(in: parts.text), id: \.self) { ArtifactCard(path: $0) }
                     if message.replies > 0 {
                         Label(Slackish.replies(message.replies), systemImage: "bubble.left")
                             .font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)

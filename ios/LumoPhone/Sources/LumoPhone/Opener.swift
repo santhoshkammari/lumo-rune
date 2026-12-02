@@ -18,6 +18,7 @@ struct OpenedFile: Decodable, Sendable {
     let mime: String
     let kind: String
     var size: Int?
+    var modified: Int?
     var data: String?
     var text: String?
     var truncated: Bool?
@@ -238,7 +239,7 @@ struct FileOpenView: View {
             if let img = decoded {
                 ScrollView([.horizontal, .vertical]) {
                     Image(uiImage: img).resizable().scaledToFit()
-                        .frame(width: UIScreen.main.bounds.width * zoom)
+                        .containerRelativeFrame(.horizontal) { w, _ in w * zoom }
                 }
                 .gesture(MagnifyGesture().onChanged { zoom = max(1, min(6, $0.magnification)) })
                 .onTapGesture(count: 2) { withAnimation { zoom = zoom > 1 ? 1 : 2.5 } }
@@ -246,6 +247,8 @@ struct FileOpenView: View {
             }
         case "pdf":
             if let d = f.data.flatMap({ Data(base64Encoded: $0) }) { PDFBox(data: d) }
+        case "text" where Artifacts.extensions.contains((f.path as NSString).pathExtension.lowercased()):
+            ArtifactFullView(path: f.path, initial: f.text ?? "")
         case "text":
             textView(f.text ?? "", truncated: f.truncated == true)
         case "folder":

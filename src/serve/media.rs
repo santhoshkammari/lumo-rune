@@ -64,13 +64,21 @@ pub fn open(req: &Request) -> Result<Response, Response> {
         entries.truncate(500);
         return Ok(Response::ok(json!({ "name": name, "path": shown, "mime": "", "kind": "folder", "entries": entries })));
     }
-    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let meta = fs::metadata(&path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    // Lets the phone notice an agent's edit to a generated page and swap the new version in.
+    let modified = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     if size > MAX_OPEN {
         return Err(Response::error(409, format!("{name} is {} MB, too big to open on the phone", size >> 20)));
     }
     let bytes = fs::read(&path).map_err(|e| Response::error(500, e.to_string()))?;
     let mime = mime(&path);
-    let (kind, body) = if mime.starts_with("image/") {
+    // SVG goes out as text: the phone draws it in a web view (UIImage can't decode it).
+    let (kind, body) = if mime.starts_with("image/") && mime != "image/svg+xml" {
         ("image", json!({ "data": encode(&bytes) }))
     } else if mime == "application/pdf" {
         ("pdf", json!({ "data": encode(&bytes) }))
@@ -80,7 +88,7 @@ pub fn open(req: &Request) -> Result<Response, Response> {
         let cut = bytes.len().min(MAX_TEXT);
         ("text", json!({ "text": String::from_utf8_lossy(&bytes[..cut]), "truncated": cut < bytes.len() }))
     };
-    let mut out = json!({ "name": name, "path": shown, "mime": mime, "kind": kind, "size": size });
+    let mut out = json!({ "name": name, "path": shown, "mime": mime, "kind": kind, "size": size, "modified": modified });
     if let (Some(o), Some(b)) = (out.as_object_mut(), body.as_object()) {
         o.extend(b.clone());
     }
