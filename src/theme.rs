@@ -6,7 +6,23 @@ use rune_kit::{Kit, PaletteSeed};
 
 use crate::work;
 
-/// A preset: id, shown name, and its seed (None means rune-kit's neutral kit).
+/// The default Dark preset uses OpenCode's own theme, so Lumo's out-of-the-box palette is the
+/// same near-black / charcoal-grey one as OpenCode Desktop. Other presets keep their seeds.
+fn dark_kit() -> Kit {
+    rune_theme_opencode::kit(true).clone()
+}
+
+fn preset_kit(p: &Preset) -> Kit {
+    if p.id == "dark" {
+        return dark_kit();
+    }
+    match p.seed {
+        Some(c) => parse_seed(c).map(Kit::from_palette).unwrap_or_else(|| Kit::neutral(p.dark)),
+        None => Kit::neutral(p.dark),
+    }
+}
+
+/// A preset: id, shown name, and its seed (None means the neutral kit, except Dark: OpenCode's).
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
@@ -71,12 +87,11 @@ impl Theme {
     /// The kit to draw with; an unknown id or a bad custom colour falls back to Dark.
     pub fn kit(&self) -> Kit {
         if self.id == CUSTOM {
-            return self.custom_seed().map(Kit::from_palette).unwrap_or_else(|| Kit::neutral(true));
+            return self.custom_seed().map(Kit::from_palette).unwrap_or_else(dark_kit);
         }
         match PRESETS.iter().find(|p| p.id == self.id) {
-            Some(Preset { seed: Some(c), .. }) => parse_seed(*c).map(Kit::from_palette).unwrap_or_else(|| Kit::neutral(true)),
-            Some(p) => Kit::neutral(p.dark),
-            None => Kit::neutral(true),
+            Some(p) => preset_kit(p),
+            None => dark_kit(),
         }
     }
 
@@ -104,10 +119,7 @@ impl Theme {
 
 /// The swatch colours shown on a preset's card: background, text, accent.
 pub fn swatches(p: &Preset) -> [Color; 3] {
-    let k = match p.seed {
-        Some(c) => parse_seed(c).map(Kit::from_palette).unwrap_or_else(|| Kit::neutral(p.dark)),
-        None => Kit::neutral(p.dark),
-    };
+    let k = preset_kit(p);
     [k.c.bg_base, k.c.text_base, k.c.bg_accent]
 }
 
@@ -122,6 +134,31 @@ mod tests {
                 assert!(parse_seed(c).is_some(), "{}", p.id);
             }
         }
+    }
+
+    #[test]
+    fn default_uses_opencode_dark_palette() {
+        let t = Theme::default();
+        assert_eq!(t.id, "dark");
+        let k = t.kit();
+        assert!(k.dark);
+        // OpenCode's dark tokens (rune-theme-opencode/assets/theme.json): page #121212,
+        // base #161616, deep #080808, layers #242424/#2e2e2e, ink #fafafa/#aeaeae,
+        // border #ffffff1a. assert them here so the default cannot drift back to neutral.
+        for (got, want) in [
+            (k.c.page, hex("#121212").unwrap()),
+            (k.c.bg_base, hex("#161616").unwrap()),
+            (k.c.bg_deep, hex("#080808").unwrap()),
+            (k.c.layer_01, hex("#242424").unwrap()),
+            (k.c.layer_02, hex("#2e2e2e").unwrap()),
+            (k.c.text_base, hex("#fafafa").unwrap()),
+            (k.c.text_muted, hex("#aeaeae").unwrap()),
+            (k.c.border_base, hex("#ffffff1a").unwrap()),
+        ] {
+            assert_eq!(got, want, "the default must use OpenCode's dark palette");
+        }
+        // The rest of the picker is untouched.
+        assert!(!Theme { id: "light".into(), custom: t.custom.clone() }.kit().dark);
     }
 
     #[test]
