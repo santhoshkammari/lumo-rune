@@ -154,26 +154,31 @@ struct SlackHome: View {
     }
 
     private var tiles: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 10) {
-                tile(.sessions, "bolt.horizontal.circle", "Agents", counts.working.map { "\($0) working" })
-                tile(.dash, "checkmark.circle", "To-dos", counts.tasks.map { Slackish.plural($0, "item") })
-                tile(.prs, "arrow.triangle.pull", "PRs", counts.prs.map { "\($0) open" })
-                tile(.code, "chevron.left.forwardslash.chevron.right", "Code", counts.changes.map { Slackish.plural($0, "change") })
-                tile(.usage, "gauge.with.needle", "Usage", "Limits")
-                tile(.fuel, "fuelpump", "Fuel", "Today")
-                tile(.skills, "bookmark", "Skills", "Library")
+        let cards = [
+            TileCard(route: .sessions, symbol: "bolt.horizontal.circle", title: "Agents", subtitle: counts.working.map { "\($0) working" }),
+            TileCard(route: .dash, symbol: "checkmark.circle", title: "To-dos", subtitle: counts.tasks.map { Slackish.plural($0, "item") }),
+            TileCard(route: .prs, symbol: "arrow.triangle.pull", title: "PRs", subtitle: counts.prs.map { "\($0) open" }),
+            TileCard(route: .code, symbol: "chevron.left.forwardslash.chevron.right", title: "Code", subtitle: counts.changes.map { Slackish.plural($0, "change") }),
+            TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: "Limits"),
+            TileCard(route: .fuel, symbol: "fuelpump", title: "Fuel", subtitle: "Today"),
+            TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: "Library"),
+        ]
+        let rows = stride(from: 0, to: cards.count, by: 4).map { Array(cards[$0..<min($0 + 4, cards.count)]) }
+        return VStack(spacing: 10) {
+            ForEach(rows.indices, id: \.self) { i in
+                HStack(spacing: 10) {
+                    ForEach(rows[i]) { card in
+                        NavigationLink(value: card.route) {
+                            SlackTile(symbol: card.symbol, title: card.title, subtitle: card.subtitle ?? "—")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
-            .padding(.horizontal, 16).padding(.vertical, 2)
         }
-        .scrollIndicators(.hidden)
-        .padding(.vertical, 18)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 20)
         .overlay(alignment: .bottom) { Rectangle().fill(Slack.line).frame(height: 1) }
-    }
-
-    private func tile(_ route: Route, _ symbol: String, _ title: String, _ subtitle: String?) -> some View {
-        NavigationLink(value: route) { SlackTile(symbol: symbol, title: title, subtitle: subtitle ?? "—") }
-            .buttonStyle(.plain)
     }
 
     // MARK: Sections
@@ -304,6 +309,15 @@ struct HomeCounts: Equatable, Sendable {
                           prs: await prs?.count { $0.status == "open" },
                           changes: await changes?.count)
     }
+}
+
+/// One tile in Home's grid: route, symbol, title and subtitle.
+private struct TileCard: Identifiable {
+    let route: Route
+    let symbol: String
+    let title: String
+    let subtitle: String?
+    var id: String { title }
 }
 
 /// Every channel, searchable.

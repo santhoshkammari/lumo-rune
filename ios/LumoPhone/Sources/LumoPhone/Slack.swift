@@ -212,7 +212,7 @@ struct SlackTile: View {
             Text(subtitle).font(.body).foregroundStyle(Slack.muted).lineLimit(1)
         }
         .padding(14)
-        .frame(width: 104, height: 92, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 90, maxHeight: 90, alignment: .leading)
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Slack.outline))
         .contentShape(.rect)
     }
