@@ -159,9 +159,10 @@ struct SlackHome: View {
             TileCard(route: .dash, symbol: "checkmark.circle", title: "To-dos", subtitle: counts.tasks.map { Slackish.plural($0, "item") }),
             TileCard(route: .prs, symbol: "arrow.triangle.pull", title: "PRs", subtitle: counts.prs.map { "\($0) open" }),
             TileCard(route: .code, symbol: "chevron.left.forwardslash.chevron.right", title: "Code", subtitle: counts.changes.map { Slackish.plural($0, "change") }),
-            TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: "Limits"),
+            TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: counts.fuel.map(compact)),
             TileCard(route: .fuel, symbol: "fuelpump", title: "Fuel", subtitle: "Today"),
-            TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: "Library"),
+            TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: counts.skills.map { Slackish.plural($0, "skill") }),
+            TileCard(route: .skills, symbol: "arrow.triangle.branch", title: "Workflows", subtitle: counts.workflows.map { Slackish.plural($0, "workflow") }),
         ]
         let rows = stride(from: 0, to: cards.count, by: 4).map { Array(cards[$0..<min($0 + 4, cards.count)]) }
         return VStack(spacing: 10) {
@@ -297,6 +298,10 @@ struct HomeCounts: Equatable, Sendable {
     var tasks: Int?
     var prs: Int?
     var changes: Int?
+    /// Last 24 hours of tokens, for the Usage tile.
+    var fuel: Int?
+    var skills: Int?
+    var workflows: Int?
 
     @MainActor static func load(_ model: AppModel) async -> HomeCounts {
         let lumo = model.lumo, repo = model.repo
@@ -304,10 +309,15 @@ struct HomeCounts: Equatable, Sendable {
         async let tasks: [DashTask]? = try? lumo.get("/api/tasks", ["archive": "0"])
         async let prs: [LocalPR]? = repo.isEmpty ? nil : try? lumo.get("/api/prs", ["repo": repo])
         async let changes: [Change]? = repo.isEmpty ? nil : try? lumo.get("/api/changes", ["repo": repo, "tree": repo])
+        async let fuel: Fuel? = try? lumo.get("/api/fuel", ["hours": "24"])
+        async let skills: [Skill]? = try? lumo.get("/api/skills")
         return HomeCounts(working: await sessions?.count { $0.status == "working" },
                           tasks: await tasks?.count,
                           prs: await prs?.count { $0.status == "open" },
-                          changes: await changes?.count)
+                          changes: await changes?.count,
+                          fuel: await fuel?.tokens,
+                          skills: await skills?.filter { !$0.workflow }.count,
+                          workflows: await skills?.filter { $0.workflow }.count)
     }
 }
 
