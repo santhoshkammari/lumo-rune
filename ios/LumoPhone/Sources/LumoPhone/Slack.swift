@@ -432,12 +432,21 @@ struct SlackMessageRow: View {
     var body: some View {
         Group {
             if mine {
-                HStack {
-                    Spacer(minLength: 56)
-                    Text(markdown(message.body)).font(.body).foregroundStyle(Slack.strong)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Slack.bubble, in: .rect(cornerRadius: 22, style: .continuous))
+                let parts = Linkify.images(in: message.body)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !parts.images.isEmpty {
+                        HStack(spacing: 6) { ForEach(parts.images, id: \.self) { AttachmentThumb(path: $0) } }
+                    }
+                    if !parts.text.isEmpty {
+                        HStack {
+                            Spacer(minLength: 56)
+                            Text(markdown(parts.text)).font(.body).foregroundStyle(Slack.strong)
+                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                .background(Slack.bubble, in: .rect(cornerRadius: 22, style: .continuous))
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.top, compact ? 6 : 16)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -447,7 +456,15 @@ struct SlackMessageRow: View {
                             Text(name).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
                         }
                     }
-                    MarkdownText(text: message.body).foregroundStyle(Slack.text)
+                    let parts = Linkify.images(in: message.body)
+                    let shown = parts.images + Linkify.mentionedImages(in: parts.text).filter { !parts.images.contains($0) }
+                    MarkdownText(text: parts.text).foregroundStyle(Slack.text)
+                    if !shown.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 6) { ForEach(shown, id: \.self) { AttachmentThumb(path: $0, size: 96) } }
+                        }
+                        .scrollIndicators(.hidden)
+                    }
                     if message.replies > 0 {
                         Label(Slackish.replies(message.replies), systemImage: "bubble.left")
                             .font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
@@ -484,7 +501,7 @@ struct BubbleArt: View {
 /// Pushes a screen from any tab.
 enum Route: Hashable {
     case channel(Channel)
-    case code, chat, dash, activity, prs, sessions, agents, skills, usage, fuel, connections, browse, dms
+    case code, chat, dash, activity, prs, sessions, agents, skills, usage, fuel, connections, browse, dms, automations
 }
 
 extension View {
@@ -505,6 +522,7 @@ extension View {
             case .connections: ConnectionsView()
             case .browse: BrowseChannels()
             case .dms: DMsView()
+            case .automations: AutomationsView()
             }
         }
     }

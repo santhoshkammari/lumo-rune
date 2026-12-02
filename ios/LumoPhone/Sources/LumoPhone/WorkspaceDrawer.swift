@@ -14,6 +14,7 @@ struct WorkspaceDrawer: View {
         (.code, "chevron.left.forwardslash.chevron.right", "Code"),
         (.prs, "arrow.triangle.pull", "Pull requests"),
         (.sessions, "bolt.horizontal.circle", "Sessions"),
+        (.automations, "clock.arrow.2.circlepath", "Automations"),
         (.fuel, "fuelpump", "Fuel"),
         (.usage, "gauge.with.needle", "AI usage"),
     ]
@@ -163,6 +164,9 @@ struct PreferencesView: View {
                     LabeledContent("Connected to", value: model.active?.host ?? "—")
                     LabeledContent("Status", value: model.reachable ? "Online" : "Offline")
                     LabeledContent("Repository", value: model.repoName)
+                }
+                Section {
+                    NavigationLink { NotificationSettings() } label: { Label("Notifications", systemImage: "bell.badge") }
                 }
                 Section("Theme") {
                     ForEach(AppTheme.allCases) { t in

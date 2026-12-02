@@ -1,9 +1,24 @@
+import BackgroundTasks
 import SwiftUI
 
 @main
 struct LumoPhoneApp: App {
     @State private var model = AppModel()
     @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
+    @Environment(\.scenePhase) private var phase
+
+    init() {
+        let model = self.model
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Notifier.refreshID, using: nil) { task in
+            Notifier.scheduleBackground()
+            let work = Task { @MainActor in
+                await model.loadChannels()
+                await Notifier.shared.check(model)
+                task.setTaskCompleted(success: true)
+            }
+            task.expirationHandler = { work.cancel() }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -12,6 +27,7 @@ struct LumoPhoneApp: App {
                 .environment(model)
                 .tint(Slack.strong)
                 .preferredColorScheme(AppTheme.current.dark ? .dark : .light)
+                .onChange(of: phase) { _, p in if p == .background { Notifier.scheduleBackground() } }
         }
     }
 }
@@ -36,6 +52,8 @@ final class AppModel {
     var repo: String { didSet { UserDefaults.standard.set(repo, forKey: "repo") } }
     var repos: [Repo] = []
     var addingRepo = false
+    /// A path or link tapped in a message, shown full screen.
+    var opening: Opening?
     var agents: [Member] = [] { didSet { mascots = Mascot.assign(agents.map(\.handle)) } }
     /// Each agent's own animal; agents past the cast keep their letter avatar.
     var mascots: [String: String] = [:]
@@ -48,6 +66,8 @@ final class AppModel {
     var lastTab = "home"
     /// A screen the sidebar asked for; More pushes it and clears this.
     var go: Route?
+    /// The channel on screen; no banners for it.
+    var viewing: Int?
     var me: Member?
     var channels: [Channel] = []
     var feed: [Slackish.Item] = []
@@ -100,6 +120,11 @@ final class AppModel {
             let members: [Member] = try await lumo.get("/api/members")
             let agents = members.filter { $0.kind == "agent" }
             if agents != self.agents { self.agents = agents }
+            let missing = agents.filter { a in !channels.contains { $0.dm && $0.title == a.handle } }
+            if !channels.isEmpty && !missing.isEmpty {
+                for a in missing { let _: OpenedDM? = try? await lumo.post("/api/dms", ["handle": a.handle]) }
+                await loadChannels()
+            }
             let me = members.first { $0.kind == "human" }
             if me != self.me { self.me = me }
         } catch {
@@ -203,10 +228,21 @@ struct RootView: View {
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
+            Notifier.shared.start(model)
             await model.refresh()
             await model.loadFeed()
+            await Notifier.shared.check(model)
+            // Agents made by other agents show up within seconds, here and on the desktop.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(8))
+                await model.refresh()
+                await model.loadChannels()
+                await Notifier.shared.check(model)
+            }
         }
-        .sheet(isPresented: $model.addingRepo) { AddRepoSheet() }
+        .sheet(isPresented: $model.addingRepo) { AddRepoSheet().opensLinks(model) }
+        .fullScreenCover(item: $model.opening) { OpenerView(opening: $0) }
+        .opensLinks(model)
         .sheet(isPresented: .constant(!model.connected)) {
             ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
         }

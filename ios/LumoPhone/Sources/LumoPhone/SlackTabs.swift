@@ -79,7 +79,6 @@ struct DMsView: View {
                     HStack(spacing: 6) {
                         Text(who.map { $0.display.isEmpty ? $0.handle : $0.display } ?? c.title)
                             .font(.body.weight(c.unread > 0 ? .heavy : .bold)).foregroundStyle(Slack.strong).lineLimit(1)
-                        if who?.kind == "agent" { TypeBadge(text: "Agent") }
                         Spacer(minLength: 4)
                         Text(Slackish.shortStamp(last?.at ?? 0)).font(.subheadline).foregroundStyle(Slack.muted)
                     }
@@ -204,6 +203,7 @@ struct MoreView: View {
 
     private let rows: [(Route, String, Color, String, String)] = [
         (.dms, "bubble.left.and.bubble.right", .blue, "Direct messages", "Private chats with your agents"),
+        (.automations, "clock.arrow.2.circlepath", .purple, "Automations", "Timers, schedules and watches"),
         (.agents, "person.2", .purple, "Agents", "Add and tune your teammates"),
         (.skills, "bookmark", .teal, "Skills", "What your agents know how to do"),
         (.connections, "server.rack", .gray, "Workspaces", "Laptops this phone connects to"),

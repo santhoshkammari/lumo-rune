@@ -35,7 +35,6 @@ struct SlackHome: View {
             }
             .scrollIndicators(.hidden)
             .overlay(alignment: .top) { floatingBar }
-            .overlay(alignment: .bottomTrailing) { FloatingPlus { composing = true } }
             .slackCanvas()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
@@ -200,7 +199,7 @@ struct SlackHome: View {
         NavigationLink(value: Route.channel(c)) {
             if c.dm {
                 SidebarRow(title: model.member(c.title)?.display ?? c.title, bold: c.unread > 0,
-                           badge: model.member(c.title)?.kind == "agent" ? "Agent" : nil, count: c.unread) {
+                           count: c.unread) {
                     PersonAvatar(handle: c.title, size: 26)
                 }
             } else {
@@ -401,7 +400,7 @@ struct NewMessageSheet: View {
                     Section("Agents") {
                         ForEach(agents) { a in
                             Button { Task { await pick(a.handle) } } label: {
-                                SidebarRow(title: a.display.isEmpty ? a.handle : a.display, bold: true, badge: "Agent") { Avatar(name: a.handle, size: 26) }
+                                SidebarRow(title: a.display.isEmpty ? a.handle : a.display, bold: true) { Avatar(name: a.handle, size: 26) }
                             }
                             .buttonStyle(.plain)
                             .listRowInsets(EdgeInsets())

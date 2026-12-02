@@ -121,7 +121,6 @@ struct AgentRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(member.display.isEmpty ? member.handle : member.display).font(.body.weight(.bold)).foregroundStyle(Slack.strong)
-                    TypeBadge(text: "Agent")
                 }
                 Text("@\(member.handle) · \(member.runsAs)").font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
             }

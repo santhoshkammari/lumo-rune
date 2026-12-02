@@ -11,6 +11,14 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>com.santhosh.LumoPhone.refresh</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Lumo talks to the Lumo server on your laptop over Wi-Fi.</string>
 </dict>

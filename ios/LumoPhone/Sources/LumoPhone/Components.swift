@@ -215,6 +215,7 @@ func markdown(_ text: String) -> AttributedString {
         s[run.range].font = .system(size: 15, design: .monospaced)
         s[run.range].backgroundColor = Color(white: 0.5, opacity: 0.22)
     }
+    Linkify.paths(in: &s)
     return s
 }
 
@@ -260,10 +261,7 @@ struct MarkdownText: View {
                     .background(Slack.raised, in: .rect(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Slack.line))
                 case .table(let s):
-                    ScrollView(.horizontal) {
-                        Text(s).font(.system(size: 12, design: .monospaced)).fixedSize()
-                    }
-                    .scrollIndicators(.hidden)
+                    MarkdownTable(source: s)
                 case .quote(let s):
                     Text(markdown(s))
                         .foregroundStyle(.secondary)
@@ -709,7 +707,7 @@ struct RepoMenu<Label: View>: View {
                 ForEach(model.repos) { Text($0.name).tag($0.path) }
             }
             Divider()
-            Button("Add a repo…", systemImage: "plus") { model.addingRepo = true }
+            Button("Add or remove repos…", systemImage: "folder.badge.gearshape") { model.addingRepo = true }
         } label: {
             label()
         }
@@ -735,6 +733,23 @@ struct AddRepoSheet: View {
                             Label("Add \(query)", systemImage: "folder.badge.plus")
                         }
                     } footer: { Text("A folder that isn't a git repo yet gets `git init`.") }
+                }
+                if query.isEmpty && !model.repos.isEmpty {
+                    Section {
+                        ForEach(model.repos) { r in
+                            HStack(spacing: 12) {
+                                Image(systemName: r.path == model.repo ? "checkmark.circle.fill" : "folder")
+                                    .foregroundStyle(r.path == model.repo ? Slack.link : Slack.muted)
+                                Text(r.name).foregroundStyle(.primary)
+                            }
+                            .swipeActions {
+                                Button("Remove", systemImage: "minus.circle", role: .destructive) { Task { await remove(r) } }
+                            }
+                            .contextMenu {
+                                Button("Remove from Lumo", systemImage: "minus.circle", role: .destructive) { Task { await remove(r) } }
+                            }
+                        }
+                    } header: { Text("In Lumo") } footer: { Text("Swipe left to remove a repo from Lumo. The folder stays on the laptop.") }
                 }
                 Section {
                     if loading && found.isEmpty {
@@ -774,7 +789,7 @@ struct AddRepoSheet: View {
             .alert("Couldn't add", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(error ?? "") }
-            .navigationTitle("Add a repo")
+            .navigationTitle("Repos")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } } }
         }
@@ -793,6 +808,16 @@ struct AddRepoSheet: View {
         let lumo = model.lumo
         let q = looksLikePath ? "" : query
         if let list: [Repo] = try? await lumo.get("/api/repos/discover", ["q": q]) { found = list }
+    }
+
+    private func remove(_ r: Repo) async {
+        do {
+            let _: Done = try await model.lumo.post("/api/repos/remove", ["path": r.path])
+            await model.refresh()
+            await search()
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func add(_ path: String) async {
@@ -843,5 +868,49 @@ struct Loader<Value: Sendable, Content: View>: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+
+/// A markdown table drawn as a real grid: bold header row, hairline rules, cells wrap, and the
+/// whole table scrolls sideways when it is wider than the screen. Works with or without the
+/// `|---|` separator row.
+struct MarkdownTable: View {
+    let source: String
+
+    private var rows: [[String]] {
+        source.split(separator: "\n").map { line in
+            var t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("|") { t.removeFirst() }
+            if t.hasSuffix("|") { t.removeLast() }
+            return t.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+    }
+
+    var body: some View {
+        let rows = rows
+        let cols = rows.map(\.count).max() ?? 0
+        ScrollView(.horizontal) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                ForEach(rows.indices, id: \.self) { r in
+                    GridRow {
+                        ForEach(0..<cols, id: \.self) { c in
+                            let cell = c < rows[r].count ? rows[r][c] : ""
+                            Text((try? AttributedString(markdown: cell)) ?? AttributedString(cell))
+                                .font(r == 0 ? .subheadline.weight(.bold) : .subheadline)
+                                .foregroundStyle(r == 0 ? Slack.strong : Slack.text)
+                                .frame(minWidth: 70, maxWidth: 220, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                        }
+                    }
+                    .background(r == 0 ? Slack.raised : Color.clear)
+                    if r < rows.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Slack.outline))
+            .clipShape(.rect(cornerRadius: 10, style: .continuous))
+        }
+        .scrollIndicators(.hidden)
     }
 }

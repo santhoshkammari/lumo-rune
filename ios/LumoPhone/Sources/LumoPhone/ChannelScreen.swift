@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// What every Slack-style conversation shares: the header, day separators, grouped rows, a
@@ -12,6 +13,8 @@ struct SlackThread<Header: View>: View {
     var error: String?
     @Binding var draft: String
     var focused: FocusState<Bool>.Binding
+    /// Rewrites the draft into plain English (channels and DMs only); nil keeps Quick asks.
+    var rewrite: (@MainActor (String) async throws -> String)? = nil
     let send: (String) -> Void
     @ViewBuilder var header: () -> Header
     @State private var scroll = ScrollPosition(edge: .bottom)
@@ -69,7 +72,7 @@ struct SlackThread<Header: View>: View {
                         .zIndex(1)
                         .transition(.opacity)
                 }
-                SlackComposer(placeholder: placeholder, draft: $draft, focused: focused, inChannel: inChannel, send: send)
+                SlackComposer(placeholder: placeholder, draft: $draft, focused: focused, inChannel: inChannel, rewrite: rewrite, send: send)
             }
         }
     }
@@ -136,7 +139,11 @@ struct ChannelScreen: View {
     var body: some View {
         SlackThread(messages: messages, loaded: loaded, waiting: waiting,
                     placeholder: channel.dm ? "Message \(title)" : "Message #\(channel.name)",
-                    inChannel: channel.dm ? [] : authors, error: error, draft: $draft, focused: $focused) { text in
+                    inChannel: channel.dm ? [] : authors, error: error, draft: $draft, focused: $focused,
+                    rewrite: { [channel, model] text in
+                        let out: Output = try await model.lumo.post("/api/rewrite", ["channel": String(channel.id), "body": text])
+                        return out.output
+                    }) { text in
             Task { await send(text) }
         } header: {
             welcome
@@ -168,7 +175,8 @@ struct ChannelScreen: View {
         } message: { Text("Saved on this phone.") }
         .sheet(isPresented: $details) { ChannelDetails(channel: channel, messages: messages, title: title) { Task { await load() } } }
         .sheet(isPresented: $huddle) { NewSessionView { _ in huddle = false } }
-        .onAppear { note = UserDefaults.standard.string(forKey: noteKey) ?? "" }
+        .onAppear { note = UserDefaults.standard.string(forKey: noteKey) ?? ""; model.viewing = channel.id }
+        .onDisappear { if model.viewing == channel.id { model.viewing = nil } }
         .task {
             while !Task.isCancelled {
                 await load()
@@ -182,7 +190,7 @@ struct ChannelScreen: View {
     private var subtitle: String {
         guard channel.dm else { return Slackish.channelSubtitle(members: memberCount, tabs: 2) }
         guard let who else { return "Direct message" }
-        return who.kind == "agent" ? "Agent" + (who.model.isEmpty ? "" : " • \(who.model)") : "Direct message"
+        return who.kind == "agent" ? (who.model.isEmpty ? "Agent" : who.model) : "Direct message"
     }
 
     // MARK: Header
@@ -193,7 +201,6 @@ struct ChannelScreen: View {
                 PersonAvatar(handle: channel.title, size: 72)
                 HStack(spacing: 8) {
                     Text(title).font(.title.weight(.heavy)).foregroundStyle(Slack.strong)
-                    if who?.kind == "agent" { TypeBadge(text: "Agent") }
                 }
                 Text(who.map { $0.persona.isEmpty ? "This is your private conversation with @\($0.handle)." : $0.persona }
                      ?? "This conversation is just between you and @\(channel.title).")
@@ -354,9 +361,15 @@ struct SlackComposer: View {
     @Binding var draft: String
     var focused: FocusState<Bool>.Binding
     var inChannel: Set<String> = []
+    var rewrite: (@MainActor (String) async throws -> String)? = nil
     let send: (String) -> Void
+    @State private var rewriting = false
     @State private var tray: Tray?
     @State private var files: [Change]?
+    @State private var images: [UIImage] = []
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var picking = false
+    @State private var uploading = false
 
     enum Tray { case format, files, asks }
 
@@ -370,7 +383,8 @@ struct SlackComposer: View {
         ("Status", "Where are you? Result first, then what's left."),
     ]
 
-    private var expanded: Bool { focused.wrappedValue || !draft.isEmpty || tray != nil }
+    /// Always the full box: it never shrinks to one line while scrolling or unfocused.
+    private var expanded: Bool { true }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -397,6 +411,7 @@ struct SlackComposer: View {
                         .accessibilityLabel("Dictate")
                     }
                 }
+                if !images.isEmpty { attachments }
                 if expanded {
                     if let tray { trayView(tray).transition(.move(edge: .bottom).combined(with: .opacity)) }
                     tools
@@ -411,20 +426,87 @@ struct SlackComposer: View {
         .animation(.snappy(duration: 0.18), value: expanded)
         .animation(.snappy(duration: 0.18), value: tray)
         .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { tray = nil } }
+        .photosPicker(isPresented: $picking, selection: $picked, maxSelectionCount: 6, matching: .images)
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                for item in items {
+                    if let d = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: d) { images.append(img) }
+                }
+                picked = []
+            }
+        }
     }
 
+    /// Images waiting to go with the next message; tap the x to drop one.
+    private var attachments: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(images.indices, id: \.self) { i in
+                    Image(uiImage: images[i]).resizable().scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(.rect(cornerRadius: 10, style: .continuous))
+                        .overlay(alignment: .topTrailing) {
+                            Button { images.remove(at: i) } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 18))
+                                    .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
+                            }
+                            .buttonStyle(.plain).offset(x: 5, y: -5)
+                            .accessibilityLabel("Remove image")
+                        }
+                }
+                if uploading { ProgressView().padding(.horizontal, 8) }
+            }
+            .padding(.top, 6).padding(.trailing, 6)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var canSubmit: Bool { !uploading && (Slackish.canSend(draft) || !images.isEmpty) }
+
     private var tools: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 18) {
+            Menu {
+                Button("Photo library", systemImage: "photo.on.rectangle") { picking = true }
+                Button("Paste image", systemImage: "doc.on.clipboard") {
+                    if let img = UIPasteboard.general.image { images.append(img) }
+                }
+                .disabled(!UIPasteboard.general.hasImages)
+            } label: {
+                Image(systemName: "plus").font(.system(size: 18, weight: .semibold)).foregroundStyle(Slack.strong)
+                    .frame(width: 34, height: 34).background(Slack.line, in: .circle)
+            }
+            .accessibilityLabel("Attach")
             toolButton("at", "Mention", on: Slackish.mentionQuery(draft) != nil) { insert("@") }
             toolButton("chevron.left.forwardslash.chevron.right", "Code block", on: false) {
                 draft = Slackish.apply(.codeBlock, to: draft); focused.wrappedValue = true
             }
             toolButton("textformat", "Formatting", on: tray == .format) { toggle(.format) }
             toolButton("doc.text", "Changed files", on: tray == .files) { toggle(.files) }
-            toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
+            if let rewrite {
+                Button {
+                    let before = draft
+                    rewriting = true
+                    Task { @MainActor in
+                        defer { rewriting = false }
+                        // Failures keep the original text; nothing is ever sent from here.
+                        if let out = try? await rewrite(before), draft == before, !out.isEmpty { draft = out }
+                    }
+                } label: {
+                    Group {
+                        if rewriting { ProgressView() } else { Image(systemName: "sparkles").font(.system(size: 20)) }
+                    }
+                    .foregroundStyle(Slack.muted).frame(width: 30, height: 34).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(rewriting || !Slackish.canSend(draft))
+                .accessibilityLabel("Rewrite in plain English")
+            } else {
+                toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
+            }
             Spacer()
             Button(action: submit) {
-                let ready = Slackish.canSend(draft)
+                let ready = canSubmit
                 Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold))
                     .foregroundStyle(ready ? Slack.onSend : Slack.muted.opacity(0.6))
                     .frame(width: 38, height: 38)
@@ -433,14 +515,32 @@ struct SlackComposer: View {
                     .animation(.spring(duration: 0.25, bounce: 0.5), value: ready)
             }
             .buttonStyle(.plain)
-            .disabled(!Slackish.canSend(draft))
+            .disabled(!canSubmit)
             .accessibilityLabel("Send")
         }
     }
 
     private func submit() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Slackish.canSend(text) else { return }
+        guard canSubmit else { return }
+        if !images.isEmpty {
+            let pending = images
+            uploading = true
+            Task { @MainActor in
+                defer { uploading = false }
+                var paths: [String] = []
+                for img in pending {
+                    guard let p = try? await uploadImage(img, with: model.lumo) else { return }  // keep draft + images on failure
+                    paths.append(p)
+                }
+                images = []
+                tray = nil
+                draft = ""
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                send(([text] + paths.map { "![image](\($0))" }).filter { !$0.isEmpty }.joined(separator: "\n\n"))
+            }
+            return
+        }
         tray = nil
         draft = ""
         // A vertical TextField can keep its text while the keyboard still holds a prediction or
@@ -603,7 +703,6 @@ struct ChannelDetails: View {
                         HStack(spacing: 12) {
                             PersonAvatar(handle: h, size: 30)
                             Text(model.member(h)?.display ?? h)
-                            if model.member(h)?.kind == "agent" { TypeBadge(text: "Agent") }
                         }
                     }
                 }
