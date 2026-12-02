@@ -254,19 +254,40 @@ struct SearchTests {
         #expect(many.count == 8 && many.first == "q19")
     }
 
+    private func voiceItem(_ channel: String, dm: Bool = true, author: String = "kiwi", body: String, at: Double) -> Slackish.Item {
+        Slackish.Item(channelID: channel.hashValue, channelName: channel, dm: dm, unread: false,
+                      messageID: at.hashValue, author: author, body: body, at: at, replies: 0)
+    }
+
     @Test func voiceSearchScopedToKiwiDM() {
-        func item(_ channel: String, _ dm: Bool, _ body: String, _ at: Double) -> Slackish.Item {
-            Slackish.Item(channelID: channel.hashValue, channelName: channel, dm: dm, unread: false,
-                          messageID: at.hashValue, author: "kiwi", body: body, at: at, replies: 0)
-        }
         let items = [
-            item("general", false, "voice search release", 1),
-            item("dm-rbi", true, "voice search numbers", 2),
-            item("dm-kiwi", true, "voice search board", 4),
-            item("dm-kiwi", true, "unrelated note", 3),
+            voiceItem("general", dm: false, body: "voice search release", at: 1),
+            voiceItem("dm-rbi", body: "voice search numbers", at: 2),
+            voiceItem("dm-kiwi", body: "voice search board", at: 4),
+            voiceItem("dm-kiwi", body: "unrelated note", at: 3),
         ]
         let hits = Slackish.voiceSearch(items, inDM: "kiwi", query: "VOICE search")
         #expect(hits.map(\.body) == ["voice search board"])
         #expect(Slackish.voiceSearch(items, inDM: "kiwi", query: "nothing").isEmpty)
+    }
+
+    @Test func voiceSearchMatchesAuthorAndIgnoresSimilarHandles() {
+        let items = [
+            voiceItem("DM-KIWI", body: "hello there", at: 2),
+            voiceItem("dm-kiwi-bot", body: "hello there", at: 3),
+        ]
+        #expect(Slackish.voiceSearch(items, inDM: "kiwi", query: "HELLO").map(\.body) == ["hello there"])
+        // The author is searchable too: saying "kiwi" finds Kiwi's own messages.
+        #expect(Slackish.voiceSearch(items, inDM: "kiwi", query: "kiwi").count == 1)
+    }
+
+    @Test func voiceSearchOrdersNewestFirstAndEmptyQueryStaysInDM() {
+        let items = [
+            voiceItem("dm-kiwi", body: "old", at: 1),
+            voiceItem("dm-kiwi", body: "newest", at: 5),
+            voiceItem("dm-kiwi", body: "middle", at: 3),
+            voiceItem("general", dm: false, body: "also", at: 9),
+        ]
+        #expect(Slackish.voiceSearch(items, inDM: "kiwi", query: "").map(\.body) == ["newest", "middle", "old"])
     }
 }
