@@ -10,6 +10,7 @@
 | OpenCode | runs your agents | <https://opencode.ai> (Lumo looks for `~/.opencode/bin/opencode`) |
 | `gh`, logged in (optional) | GitHub PRs, issues, pushes | <https://cli.github.com>, then `gh auth login` |
 | Python with `pip` (optional) | the one-line install | any Python 3.8+ |
+| Google Chrome and `poppler-utils` (optional) | pictures of generated pages and PDFs inside the desktop chat | your distro, e.g. `sudo apt install poppler-utils` |
 
 A Wayland or X11 desktop session is required for the window. `serve` runs headless.
 
@@ -74,4 +75,5 @@ The token is in `~/.config/lumo/serve.token`. On first run it is a random 128-bi
 | The window does not open | Run from a desktop session (Wayland or X11). Over SSH, use `serve` instead |
 | The app shows old behaviour after an update | An older binary is earlier on PATH: check `which -a lumo-rune`, then launch the new one once so the menu entry re-points |
 | GitHub tabs are empty | `gh auth status` must show you are logged in |
+| A page or PDF in chat shows no picture | install Google Chrome (`google-chrome-stable`) for pages and `poppler-utils` (`pdftoppm`) for PDFs |
 | The phone says "bad token" | Paste the exact contents of `~/.config/lumo/serve.token` |
