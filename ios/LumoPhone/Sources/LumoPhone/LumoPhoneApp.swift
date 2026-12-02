@@ -59,8 +59,8 @@ final class AppModel {
     var reachable = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
-    /// The selected tab, and the last non-search one (Search's X goes back to it).
-    var tab = "home" { didSet { if tab != "search" { lastTab = tab } } }
+    /// The selected tab, and the last screen tab (the bottom mic is an action, not a screen).
+    var tab = "home" { didSet { if tab != "search" && tab != "voice" { lastTab = tab } } }
     var lastTab = "home"
     /// A screen the sidebar asked for; More pushes it and clears this.
     var go: Route?
@@ -71,6 +71,11 @@ final class AppModel {
     var feed: [Slackish.Item] = []
     var feedLoaded = false
     var boardError: String?
+    /// The bottom-bar mic listens here; the listening bar is drawn at app root.
+    var dictation = Dictation()
+    var voiceSending = false
+    var voiceError: String?
+    private var lastHold = Date.distantPast
     /// Agents plus the human, for @mentions.
     var people: [Member] { (me.map { [$0] } ?? []) + agents }
     var meHandle: String { me?.handle ?? Theme.human }
@@ -171,6 +176,39 @@ final class AppModel {
         return c
     }
 
+    /// Home's mic: speech-to-text sent straight to Kiwi's DM, without opening the chat.
+    func sendVoice(_ said: String) async throws {
+        guard let body = Slackish.voiceBody(said) else { return }
+        let c = try await dm(with: Slackish.voiceAgent)
+        let _: Done = try await lumo.post("/api/channels/\(c.id)/messages", ["body": body])
+        await refresh()
+        await loadChannels()
+    }
+
+    private func finishVoice() async {
+        let said = await dictation.finish()
+        guard let body = Slackish.voiceBody(said), !voiceSending else { return }
+        voiceSending = true
+        do { try await sendVoice(body) } catch { voiceError = error.localizedDescription }
+        voiceSending = false
+    }
+
+    /// A tap on the mic tab records, a second tap finishes and sends. A hold is guarded by
+    /// lastHold so the tab selection that follows a release cannot finish it twice.
+    func voiceTap() async {
+        guard !voiceSending, Date().timeIntervalSince(lastHold) > 0.6 else { return }
+        if dictation.active { await finishVoice() } else { voiceError = nil; await dictation.start() }
+    }
+
+    func voiceHoldStart() { guard !voiceSending, !dictation.active else { return }; voiceError = nil; Task { await dictation.start() } }
+
+    func voiceHoldEnd() {
+        lastHold = Date()
+        if dictation.active { Task { await finishVoice() } }
+    }
+
+    func cancelVoice() { dictation.cancel(); voiceError = nil }
+
     func member(_ handle: String) -> Member? { people.first { $0.handle == handle } }
 
     private func save() {
@@ -196,17 +234,18 @@ struct RootView: View {
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
                 Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
-                // The mic is the default way to search: tap or hold to speak a query, which
-                // searches the board and Kiwi's DM. The tab keeps the search role and selection
-                // value so the X still returns to the tab you came from.
-                Tab(value: "search", role: .search) {
-                    SearchView()
-                } label: {
-                    Label("Search", systemImage: "mic")
+                Tab(value: "voice") { EmptyView() } label: {
+                    VoiceTabMic(active: model.dictation.active || model.voiceSending,
+                                holdStart: { model.voiceHoldStart() }, holdEnd: { model.voiceHoldEnd() })
                 }
             }
             .tint(Slack.tabTint)
             .tabBarMinimizeBehavior(.never)
+            .onChange(of: model.tab) { _, now in
+                guard now == "voice" else { return }
+                model.tab = "home"
+                Task { await model.voiceTap() }
+            }
             .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
             .overlay {
                 if model.drawer {
@@ -225,6 +264,7 @@ struct RootView: View {
                     .zIndex(1)
             }
         }
+        .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
@@ -246,6 +286,63 @@ struct RootView: View {
         .sheet(isPresented: .constant(!model.connected)) {
             ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
         }
+    }
+}
+
+/// The listening bar at app root: Kiwi's mascot, the waves, and ✕ to drop the recording.
+struct VoiceBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.dictation.active || model.voiceSending {
+            HStack(spacing: 10) {
+                Text(model.mascot(Slackish.voiceAgent) ?? "🥝").font(.title3)
+                if model.voiceSending {
+                    ProgressView()
+                } else if case .failed(let message) = model.dictation.phase {
+                    Text(message).font(.footnote).foregroundStyle(Slack.muted).lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    DotWave(history: model.dictation.history, phase: model.dictation.phase, color: Slack.strong)
+                        .frame(maxWidth: .infinity).frame(height: 28)
+                }
+                Button { model.cancelVoice() } label: {
+                    Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Slack.strong)
+                        .frame(width: 36, height: 36).background(Slack.line, in: .circle)
+                }
+                .buttonStyle(.plain).accessibilityLabel("Cancel voice message")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+/// The bottom-bar mic: a tap is handled by tab selection; only hold and release need a gesture.
+struct VoiceTabMic: View {
+    let active: Bool
+    let holdStart: () -> Void
+    let holdEnd: () -> Void
+
+    var body: some View {
+        Label {
+            Text("Voice")
+        } icon: {
+            Image(systemName: active ? "mic.fill" : "mic")
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 30, height: 34)
+                .contentShape(.rect)
+        }
+        .accessibilityLabel(active ? "Done recording" : "Talk to Kiwi")
+        .gesture(
+            LongPressGesture(minimumDuration: 0.35)
+                .onEnded { _ in holdStart() }
+                .sequenced(before: DragGesture(minimumDistance: 0))
+                .onEnded { value in
+                    if case .second(true, _) = value { holdEnd() }
+                }
+        )
     }
 }
 
