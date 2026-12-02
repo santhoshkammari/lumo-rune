@@ -273,6 +273,15 @@ enum Slackish {
         return Array(([q] + list.filter { $0.lowercased() != q.lowercased() }).prefix(limit))
     }
 
+    /// Messages from one agent's DM that match a voice search, newest first. Voice search
+    /// listens for the words, then looks for them in the DM it is bound to.
+    static func voiceSearch(_ items: [Item], inDM handle: String, query: String) -> [Item] {
+        let dm = "dm-\(handle.lowercased())"
+        return items.filter { $0.dm && $0.channelName.lowercased() == dm }
+            .filter { matches(query, $0.body, $0.author) }
+            .sorted { $0.at > $1.at }
+    }
+
     // MARK: Composer formatting
 
     enum Format: String, CaseIterable, Sendable { case bold, italic, strike, code, codeBlock, quote }

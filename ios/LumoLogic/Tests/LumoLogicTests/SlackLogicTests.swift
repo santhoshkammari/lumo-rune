@@ -253,4 +253,20 @@ struct SearchTests {
         let many = (0..<20).reduce([String]()) { Slackish.pushRecent($0, "q\($1)", limit: 8) }
         #expect(many.count == 8 && many.first == "q19")
     }
+
+    @Test func voiceSearchScopedToKiwiDM() {
+        func item(_ channel: String, _ dm: Bool, _ body: String, _ at: Double) -> Slackish.Item {
+            Slackish.Item(channelID: channel.hashValue, channelName: channel, dm: dm, unread: false,
+                          messageID: at.hashValue, author: "kiwi", body: body, at: at, replies: 0)
+        }
+        let items = [
+            item("general", false, "voice search release", 1),
+            item("dm-rbi", true, "voice search numbers", 2),
+            item("dm-kiwi", true, "voice search board", 4),
+            item("dm-kiwi", true, "unrelated note", 3),
+        ]
+        let hits = Slackish.voiceSearch(items, inDM: "kiwi", query: "VOICE search")
+        #expect(hits.map(\.body) == ["voice search board"])
+        #expect(Slackish.voiceSearch(items, inDM: "kiwi", query: "nothing").isEmpty)
+    }
 }

@@ -196,7 +196,14 @@ struct RootView: View {
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
                 Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
-                Tab(value: "search", role: .search) { SearchView() }
+                // The mic is the default way to search: tap or hold to speak a query, which
+                // searches the board and Kiwi's DM. The tab keeps the search role and selection
+                // value so the X still returns to the tab you came from.
+                Tab(value: "search", role: .search) {
+                    SearchView()
+                } label: {
+                    Label("Search", systemImage: "mic")
+                }
             }
             .tint(Slack.tabTint)
             .tabBarMinimizeBehavior(.never)
