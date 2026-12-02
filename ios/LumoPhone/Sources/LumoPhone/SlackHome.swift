@@ -89,7 +89,7 @@ struct SlackHome: View {
         }
     }
 
-    /// The glass capsule stays put when the header scrolls away. The workspace switcher is a tab.
+    /// The glass capsule stays put when the header scrolls away. The workspace switcher is the sidebar.
     private var floatingBar: some View {
         HStack {
             Spacer(minLength: 0)
@@ -140,7 +140,7 @@ struct SlackHome: View {
             TagBanner(tag: "LUMO", text: "Connected to \(model.active?.host ?? "your laptop")") { withAnimation { bannerHidden = true } }
         } else {
             TagBanner(tag: "OFFLINE", text: "Can't reach Lumo on \(model.active?.host ?? "your laptop")",
-                      link: "Check the connection", linkAction: { withAnimation(.snappy) { model.tab = "more" } }) { withAnimation { bannerHidden = true } }
+                      link: "Check the connection", linkAction: { withAnimation { bannerHidden = true } }) { withAnimation { bannerHidden = true } }
         }
     }
 
