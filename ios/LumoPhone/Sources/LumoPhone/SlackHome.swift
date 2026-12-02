@@ -5,6 +5,7 @@ extension Channel: Conversation {}
 /// Home, Slack-style: aubergine header, tiles, collapsible Unreads / Channels / Agents sections, floating "+".
 struct SlackHome: View {
     @Environment(AppModel.self) private var model
+    @Binding var column: NavigationSplitViewColumn
     @State private var path = NavigationPath()
     @AppStorage("home.sort") private var sort = SortMode.sections
     @AppStorage("home.filter") private var filter = HomeFilter.all
@@ -93,7 +94,8 @@ struct SlackHome: View {
     private var floatingBar: some View {
         HStack {
             Spacer(minLength: 0)
-            HStack(spacing: 22) {
+            HStack(spacing: 18) {
+                SidebarToggleButton(column: $column)
                 Menu {
                     Button("Create Channel", systemImage: "plus.bubble") { then { creatingChannel = true } }
                     Button("Browse Channels", systemImage: "number") { then { browsingChannels = true } }
