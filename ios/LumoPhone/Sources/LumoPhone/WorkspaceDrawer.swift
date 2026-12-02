@@ -8,7 +8,7 @@ struct WorkspaceDrawer: View {
     @State private var preferences = false
     @State private var help = false
 
-    /// The screens you open every day; only setup screens (agents, skills, workspaces) stay in More.
+    /// The screens you open every day; setup screens live in Preferences.
     private let shortcuts: [(Route, String, String)] = [
         (.chat, "sparkles", "Lumo chat"),
         (.code, "chevron.left.forwardslash.chevron.right", "Code"),
@@ -138,7 +138,7 @@ struct WorkspaceDrawer: View {
     }
 }
 
-/// You, the connection, and the look of Home.
+/// You, your workspace, every screen that used to live in More, and the look of Home.
 struct PreferencesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -146,9 +146,11 @@ struct PreferencesView: View {
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("channel.tipHidden") private var tipHidden = false
     @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
+    @State private var path = NavigationPath()
+    @State private var composing = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 Section {
                     HStack(spacing: 14) {
@@ -164,8 +166,25 @@ struct PreferencesView: View {
                     LabeledContent("Connected to", value: model.active?.host ?? "—")
                     LabeledContent("Status", value: model.reachable ? "Online" : "Offline")
                     LabeledContent("Repository", value: model.repoName)
+                    NavigationLink(value: Route.connections) { Label("Workspaces", systemImage: "server.rack") }
                 }
-                Section {
+                Section("Messages") {
+                    NavigationLink(value: Route.dms) { Label("Direct messages", systemImage: "bubble.left.and.bubble.right") }
+                    Button { composing = true } label: { Label("New message", systemImage: "square.and.pencil") }
+                }
+                Section("Agents") {
+                    NavigationLink(value: Route.agents) { Label("Agents & teammates", systemImage: "person.2") }
+                }
+                Section("Assistant") {
+                    NavigationLink(value: Route.chat) { Label("Lumo chat", systemImage: "sparkles") }
+                    NavigationLink(value: Route.skills) { Label("Skills", systemImage: "bookmark") }
+                    NavigationLink(value: Route.automations) { Label("Automations", systemImage: "clock.arrow.2.circlepath") }
+                }
+                Section("Usage") {
+                    NavigationLink(value: Route.usage) { Label("AI usage", systemImage: "gauge.with.needle") }
+                    NavigationLink(value: Route.fuel) { Label("Fuel", systemImage: "fuelpump") }
+                }
+                Section("Controls") {
                     NavigationLink { NotificationSettings() } label: { Label("Notifications", systemImage: "bell.badge") }
                     NavigationLink { DictationSettings() } label: { Label("Dictation", systemImage: "mic") }
                     NavigationLink { RewriteSettingsView() } label: { Label("Rewrite", systemImage: "sparkles") }
@@ -193,9 +212,11 @@ struct PreferencesView: View {
                     Toggle("Show channel tips", isOn: Binding(get: { !tipHidden }, set: { tipHidden = !$0 }))
                 }
             }
+            .slackRoutes()
             .navigationTitle("Preferences")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
+            .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
         }
     }
 }

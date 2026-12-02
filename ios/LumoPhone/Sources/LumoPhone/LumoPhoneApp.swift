@@ -62,7 +62,7 @@ final class AppModel {
     /// The selected tab, and the last screen tab (the bottom mic is an action, not a screen).
     var tab = "home" { didSet { if tab != "search" && tab != "voice" { lastTab = tab } } }
     var lastTab = "home"
-    /// A screen the sidebar asked for; More pushes it and clears this.
+    /// A screen the sidebar or a notification asked for; Home pushes it and clears this.
     var go: Route?
     /// The channel on screen; no banners for it.
     var viewing: Int?
@@ -233,7 +233,6 @@ struct RootView: View {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
-                Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
                 Tab(value: "voice") { EmptyView() } label: {
                     VoiceTabMic(active: model.dictation.active || model.voiceSending,
                                 holdStart: { model.voiceHoldStart() }, holdEnd: { model.voiceHoldEnd() })
