@@ -159,10 +159,10 @@ struct SlackHome: View {
             TileCard(route: .dash, symbol: "checkmark.circle", title: "To-dos", subtitle: counts.tasks.map { Slackish.plural($0, "item") }),
             TileCard(route: .prs, symbol: "arrow.triangle.pull", title: "PRs", subtitle: counts.prs.map { "\($0) open" }),
             TileCard(route: .code, symbol: "chevron.left.forwardslash.chevron.right", title: "Code", subtitle: counts.changes.map { Slackish.plural($0, "change") }),
-            TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: counts.fuel.map(compact)),
-            TileCard(route: .fuel, symbol: "fuelpump", title: "Fuel", subtitle: "Today"),
+            TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: "Limits"),
+            TileCard(route: .fuel, symbol: "fuelpump", title: "Fuel", subtitle: counts.fuel.map(compact)),
             TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: counts.skills.map { Slackish.plural($0, "skill") }),
-            TileCard(route: .skills, symbol: "arrow.triangle.branch", title: "Workflows", subtitle: counts.workflows.map { Slackish.plural($0, "workflow") }),
+            TileCard(route: .skills, symbol: "arrow.triangle.branch", title: "Flows", subtitle: counts.workflows.map { Slackish.plural($0, "flow") }),
         ]
         let rows = stride(from: 0, to: cards.count, by: 4).map { Array(cards[$0..<min($0 + 4, cards.count)]) }
         return VStack(spacing: 10) {
