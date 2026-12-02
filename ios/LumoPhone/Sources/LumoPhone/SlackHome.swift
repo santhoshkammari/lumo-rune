@@ -47,12 +47,6 @@ struct SlackHome: View {
                 instant.disablesAnimations = true
                 withTransaction(instant) { path = NavigationPath([route]) }
             }
-            // Slack: a right swipe anywhere on Home opens the workspace sidebar. Home is the stack's
-            // root, so there is no swipe-back here to fight.
-            .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { g in
-                let dx = g.translation.width, dy = g.translation.height
-                if dx > 70 && abs(dy) < dx * 0.5 { withAnimation(.snappy(duration: 0.25)) { model.drawer = true } }
-            })
             .refreshable { await reload(force: true) }
             .task {
                 while !Task.isCancelled {
@@ -88,7 +82,6 @@ struct SlackHome: View {
     private var header: some View {
         SlackHeader {
             HStack(spacing: 14) {
-                Color.clear.frame(width: 52, height: 52)
                 Text(model.active?.name ?? "Lumo")
                     .font(.system(size: 30, weight: .heavy)).foregroundStyle(Slack.strong).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer(minLength: 120)
@@ -96,13 +89,10 @@ struct SlackHome: View {
         }
     }
 
-    /// Logo and the filter/avatar capsule stay put when the header scrolls away.
+    /// The glass capsule stays put when the header scrolls away. The workspace switcher is a tab.
     private var floatingBar: some View {
         HStack {
-            Button { withAnimation(.snappy) { model.drawer = true } } label: { WorkspaceLogo() }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Workspaces")
-            Spacer()
+            Spacer(minLength: 0)
             HStack(spacing: 22) {
                 Menu {
                     Button("Create Channel", systemImage: "plus.bubble") { then { creatingChannel = true } }
@@ -150,7 +140,7 @@ struct SlackHome: View {
             TagBanner(tag: "LUMO", text: "Connected to \(model.active?.host ?? "your laptop")") { withAnimation { bannerHidden = true } }
         } else {
             TagBanner(tag: "OFFLINE", text: "Can't reach Lumo on \(model.active?.host ?? "your laptop")",
-                      link: "Check the connection", linkAction: { model.drawer = true }) { withAnimation { bannerHidden = true } }
+                      link: "Check the connection", linkAction: { withAnimation(.snappy) { model.tab = "more" } }) { withAnimation { bannerHidden = true } }
         }
     }
 

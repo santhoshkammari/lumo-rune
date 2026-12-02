@@ -58,8 +58,7 @@ final class AppModel {
     var mascots: [String: String] = [:]
     func mascot(_ handle: String) -> String? { handle == "lumo" ? "🦉" : mascots[handle] }
     var reachable = false
-    /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
-    var drawer = false
+    /// Slack shell: the system tab bar, shared channels and the message feed behind Activity, DMs and Search.
     /// The selected tab. The voice action is an action, not a screen, so it is never a tab.
     var tab = "home"
     /// A screen the sidebar or a notification asked for; Home pushes it and clears this.
@@ -223,46 +222,27 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
-        // The drawer's close drag lives on the drawer and the dimmed app only. A drag on the whole
-        // app would fight the system swipe-back and every horizontal scroll.
-        let close = DragGesture(minimumDistance: 20).onEnded { g in
-            if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
-        }
-        ZStack(alignment: .leading) {
-            // The system TabView tab bar is the app's bottom bar. It floats over the content,
-            // and shifts/dims with the drawer exactly as the app's own bar did.
-            TabView(selection: $model.tab) {
-                Tab("Home", systemImage: "house", value: "home") { SlackHome() }
-                Tab("Activity", systemImage: "bell", value: "activity") {
-                    NavigationStack {
-                        ActivityView(pushed: true)
-                            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
-                            .slackRoutes()
-                    }
-                }
-                Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
-                    NavigationStack { DashView().slackRoutes() }
+        // One system TabView, not a hand-drawn bar or split view. sidebarAdaptable draws the
+        // controls the way the platform prefers at each size: a bottom tab bar on iPhone, a
+        // sidebar on iPad, one toolbar per tab — and every tab pushes Route screens via its own stack.
+        return TabView(selection: $model.tab) {
+            Tab("Home", systemImage: "house", value: "home") { SlackHome() }
+            Tab("Activity", systemImage: "bell", value: "activity") {
+                NavigationStack {
+                    ActivityView(pushed: true)
+                        .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
+                        .slackRoutes()
                 }
             }
-            .tint(Slack.tabTint)
-            .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
-            .overlay {
-                if model.drawer {
-                    Color.black.opacity(0.45).ignoresSafeArea()
-                        .offset(x: Slack.drawerWidth * 0.86)
-                        .onTapGesture { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
-                        .gesture(close)
-                        .transition(.opacity)
-                }
+            Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
+                NavigationStack { DashView().slackRoutes() }
             }
-            if model.drawer {
-                WorkspaceDrawer()
-                    .frame(width: Slack.drawerWidth)
-                    .gesture(close)
-                    .transition(.move(edge: .leading))
-                    .zIndex(1)
+            Tab("More", systemImage: "ellipsis", value: "more") {
+                NavigationStack { MoreTabView() }
             }
         }
+        .tabViewStyle(.sidebarAdaptable)
+        .tint(Slack.tabTint)
         .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
         .background(Slack.background)
         .id(model.activeID)
