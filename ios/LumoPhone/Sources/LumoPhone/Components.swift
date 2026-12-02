@@ -651,7 +651,6 @@ struct ConversationView<Header: View>: View {
         }
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.interactively)
-        .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 6) {
                 if let error { ErrorPill(text: error) }

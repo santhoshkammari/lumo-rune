@@ -16,7 +16,6 @@ struct DashView: View {
     @State private var undo: DashTask?
     @State private var capturing = false
     @FocusState private var searching: Bool
-    @ScaledMetric(relativeTo: .caption2) private var barScale: CGFloat = 1
 
     static let kinds = [("today", "Today", "sun.max"), ("quick", "Quick", "bolt"), ("anytime", "Anytime", "tray")]
 
@@ -71,17 +70,16 @@ struct DashView: View {
                     Task { await load() }
                 }
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                VoiceButton()
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 if let undo { undoToast(undo) }
-                if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { bottomBar }
+                if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { filtersBar }
             }
-            // Leave the tab bar's strip free; it floats under these filters.
-            .padding(.bottom, model.typing ? 0 : BottomTabBar.room(scale: barScale))
         }
-        .overlay(alignment: .bottom) { BottomTabBar() }
-        // Like a chat: the bar stays until you start typing, then the box takes its place.
         .animation(.snappy, value: searching)
         .scrollDismissesKeyboard(.interactively)
         .animation(.snappy, value: capturing)
@@ -93,7 +91,7 @@ struct DashView: View {
     }
 
     /// Search and filters at the bottom, where the message composer sits: two drop-downs and a search field.
-    private var bottomBar: some View {
+    private var filtersBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 filterMenu(group == "all" ? "Group" : group.capitalized, "person.2", group != "all") {

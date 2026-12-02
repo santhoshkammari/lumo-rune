@@ -60,11 +60,8 @@ final class AppModel {
     var reachable = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
-    /// A keyboard is on screen: the bottom bar steps aside and the room reserved for it collapses.
-    var typing = false
-    /// The selected tab, and the last screen tab (the bottom mic is an action, not a screen).
-    var tab = "home" { didSet { if tab != "search" && tab != "voice" { lastTab = tab } } }
-    var lastTab = "home"
+    /// The selected tab. The voice action is an action, not a screen, so it is never a tab.
+    var tab = "home"
     /// A screen the sidebar or a notification asked for; Home pushes it and clears this.
     var go: Route?
     /// The channel on screen; no banners for it.
@@ -74,7 +71,7 @@ final class AppModel {
     var feed: [Slackish.Item] = []
     var feedLoaded = false
     var boardError: String?
-    /// The bottom-bar mic listens here; the listening bar is drawn at app root.
+    /// The mic listens here; the listening bar is drawn at app root.
     var dictation = Dictation()
     var voiceSending = false
     var voiceError: String?
@@ -196,8 +193,8 @@ final class AppModel {
         voiceSending = false
     }
 
-    /// A tap on the mic tab records, a second tap finishes and sends. A hold is guarded by
-    /// lastHold so the tab selection that follows a release cannot finish it twice.
+    /// A tap on the mic records, a second tap finishes and sends. A hold is guarded by lastHold
+    /// so the release that follows a hold cannot finish it twice.
     func voiceTap() async {
         guard !voiceSending, Date().timeIntervalSince(lastHold) > 0.6 else { return }
         if dictation.active { await finishVoice() } else { voiceError = nil; await dictation.start() }
@@ -232,21 +229,18 @@ struct RootView: View {
             if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
         }
         ZStack(alignment: .leading) {
-            // The system tab bar cannot be resized, so every tab hides it and the app draws
-            // BottomTabBar as the tab root's bottom inset instead. Home puts its own bar inside
-            // SlackHome's NavigationStack, where its stack is created.
+            // The system TabView tab bar is the app's bottom bar. It floats over the content,
+            // and shifts/dims with the drawer exactly as the app's own bar did.
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") {
                     NavigationStack {
-                        ActivityView(pushed: true, tabBar: true)
-                            .bottomBar()
-                            .toolbar(.hidden, for: .tabBar)
+                        ActivityView(pushed: true)
+                            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
                             .slackRoutes()
                     }
                 }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
-                    // Dash has its own bottom bar, so it places the tab bar itself (below the filters).
                     NavigationStack { DashView().slackRoutes() }
                 }
             }
@@ -270,8 +264,6 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in model.typing = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in model.typing = false }
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
@@ -326,77 +318,23 @@ struct VoiceBar: View {
     }
 }
 
-/// The app's own bottom bar: Home, Activity, Dash and the mic in a glass capsule. There is no
-/// public way to resize the system tab bar, so the tab contents hide it and this takes its place.
-/// It sits as a bottom safe-area inset on each tab's root, so a pushed screen covers it just like
-/// the system bar, and the drawer's offset carries it with the tab content.
-struct BottomTabBar: View {
-    /// Share of the screen the bar spans. The four destinations split it evenly.
-    static let widthFraction: CGFloat = 0.80
-    /// The capsule's shape, taken from its own width: 19% of it (59pt at 80% of a 390pt screen),
-    /// held between 52 and 64pt so small and large phones stay sane, then grown by Dynamic Type.
-    private static let heightFraction: CGFloat = 0.19
-    private static let minHeight: CGFloat = 52
-    private static let maxHeight: CGFloat = 64
-    /// The gap the capsule keeps above the bottom safe area, and the room a screen reserves for it.
-    static let gap: CGFloat = 8
-    static func room(scale: CGFloat) -> CGFloat { maxHeight * scale + gap }
-    private static let tabs = [
-        BarTab(id: "home", title: "Home", symbol: "house", solid: "house.fill"),
-        BarTab(id: "activity", title: "Activity", symbol: "bell", solid: "bell.fill"),
-        BarTab(id: "dash", title: "Dash", symbol: "checkmark.circle", solid: "checkmark.circle.fill"),
-    ]
-
+/// The voice action: a glass circle that records speech to Kiwi's DM and sends it on the second
+/// tap or hold-release. It is a control, not a destination, so it lives in the toolbar or the
+/// floating header capsule — never in the tab bar.
+struct VoiceButton: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    /// Dynamic Type multiplier for the capsule; the room reserved for it grows with the text.
-    @ScaledMetric(relativeTo: .caption2) private var textScale: CGFloat = 1
+    /// Glass circle drawn on its own, or plain when it sits inside another glass shape (Home's capsule).
+    var glass = true
 
     private var micOn: Bool { model.dictation.active || model.voiceSending }
 
     var body: some View {
-        Group {
-            if model.typing {
-                Color.clear.frame(height: 0)
-            } else {
-                GeometryReader { proxy in
-                    let width = proxy.size.width * Self.widthFraction
-                    // One container keeps the tab bar's own glass shapes sampling together.
-                    GlassEffectContainer {
-                        HStack(spacing: 0) {
-                            ForEach(Self.tabs) { tab in
-                                let on = model.tab == tab.id
-                                Button { model.tab = tab.id } label: {
-                                    BarLabel(title: tab.title, symbol: on ? tab.solid : tab.symbol, on: on)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(tab.title)
-                                .accessibilityAddTraits(on ? .isSelected : [])
-                            }
-                            mic
-                        }
-                        .frame(width: width, height: height(for: width))
-                        .modifier(BarSurface(reduced: reduceTransparency))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                }
-                .frame(height: Self.maxHeight * textScale)
-                .padding(.bottom, Self.gap)
-            }
-        }
-    }
-
-    /// The capsule's height comes from its own width, never a fixed pt value, so it keeps the
-    /// phone's proportions; the clamped result is then grown by Dynamic Type.
-    private func height(for width: CGFloat) -> CGFloat {
-        min(max(width * Self.heightFraction, Self.minHeight), Self.maxHeight) * textScale
-    }
-
-    /// A tap records and a second tap sends; holding records from 0.35 s and releasing sends.
-    /// The model's lastHold guard keeps a hold's release from being counted as a tap too.
-    private var mic: some View {
         Button { Task { await model.voiceTap() } } label: {
-            BarLabel(title: micOn ? "Done" : "Voice", symbol: micOn ? "mic.fill" : "mic", on: micOn)
+            Image(systemName: micOn ? "mic.fill" : "mic")
+                .font(.system(size: 18, weight: micOn ? .semibold : .regular))
+                .foregroundStyle(micOn ? Slack.strong : Slack.muted)
+                .frame(width: 40, height: 40)
+                .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .simultaneousGesture(
@@ -408,73 +346,16 @@ struct BottomTabBar: View {
                 }
         )
         .accessibilityLabel(micOn ? "Done recording" : "Talk to Kiwi")
+        .modifier(VoiceSurface(glass: glass))
     }
 }
 
-/// A destination in the bar: the value it selects and the symbol for each state.
-private struct BarTab: Identifiable {
-    let id: String
-    let title: String
-    let symbol: String
-    let solid: String
-}
-
-/// One destination: symbol over its caption, tinted while it is the screen on show.
-private struct BarLabel: View {
-    let title: String
-    let symbol: String
-    let on: Bool
-
-    var body: some View {
-        VStack(spacing: 2) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: on ? .semibold : .regular))
-                .frame(height: 20)
-            Text(title)
-                .font(.caption2.weight(on ? .semibold : .regular))
-                .lineLimit(1).minimumScaleFactor(0.6)
-        }
-        .foregroundStyle(on ? Slack.tabTint : Slack.muted)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(.rect)
-    }
-}
-
-/// Liquid Glass, or a solid card for anyone who turned transparency down.
-private struct BarSurface: ViewModifier {
-    let reduced: Bool
+/// Liquid Glass ring when the button stands alone; nothing when it sits inside another glass shape.
+struct VoiceSurface: ViewModifier {
+    let glass: Bool
 
     func body(content: Content) -> some View {
-        if reduced {
-            // Fewer transparency: an opaque plane that still reads as chrome above the content.
-            content
-                .background(Slack.raised, in: .capsule)
-                .overlay(Capsule().strokeBorder(
-                    LinearGradient(colors: [.white.opacity(0.16), .white.opacity(0.03)],
-                                   startPoint: .top, endPoint: .bottom), lineWidth: 1))
-                .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
-        } else {
-            content.glassEffect(.regular.interactive(), in: .capsule)
-        }
-    }
-}
-
-extension View {
-    /// Floats the app's bottom bar over this screen. Only the scroll content's bottom margin moves,
-    /// so the screen keeps its full frame and rows scroll *under* the glass, which is what the
-    /// material samples. A safe area inset would reserve an empty strip instead, and the glass
-    /// would sample nothing but the flat app background.
-    func bottomBar() -> some View { modifier(BottomBarHost()) }
-}
-
-private struct BottomBarHost: ViewModifier {
-    @Environment(AppModel.self) private var model
-    @ScaledMetric(relativeTo: .caption2) private var textScale: CGFloat = 1
-
-    func body(content: Content) -> some View {
-        content
-            .contentMargins(.bottom, model.typing ? 0 : BottomTabBar.room(scale: textScale), for: .scrollContent)
-            .overlay(alignment: .bottom) { BottomTabBar() }
+        if glass { content.glassEffect(.regular.interactive(), in: .circle) } else { content }
     }
 }
 

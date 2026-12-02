@@ -149,7 +149,6 @@ struct ChannelScreen: View {
         } header: {
             welcome
         }
-        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -297,7 +296,6 @@ struct LumoChatScreen: View {
             }
             .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
         }
-        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

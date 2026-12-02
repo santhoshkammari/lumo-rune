@@ -118,9 +118,6 @@ struct ActivityView: View {
     @State private var unreadsOnly = false
     /// Opened inside a parent stack: it owns navigation, so no stack of our own and a normal back bar.
     var pushed = false
-    /// A tab root: the app's bottom bar floats under this list, so the Unreads pill sits above it.
-    var tabBar = false
-    @ScaledMetric(relativeTo: .caption2) private var barScale: CGFloat = 1
 
     var body: some View {
         if pushed {
@@ -154,7 +151,7 @@ struct ActivityView: View {
                         .font(.body.weight(.semibold)).padding(.horizontal, 18).frame(height: 44)
                 }
                 .buttonStyle(.glass)
-                .padding(.bottom, 14 + (tabBar ? BottomTabBar.room(scale: barScale) : 0))
+                .padding(.bottom, 14)
             }
             .slackCanvas()
             .refreshable { await model.loadFeed() }

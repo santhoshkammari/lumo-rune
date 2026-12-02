@@ -66,7 +66,6 @@ struct PatchFilesView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .slackCanvas()
-        .toolbar(.hidden, for: .tabBar)
         .navigationTitle(title)
         .navigationSubtitle("\(Slackish.plural(files.count, "file")) · +\(added) −\(removed)")
         .navigationBarTitleDisplayMode(.inline)
@@ -125,7 +124,6 @@ struct FilePatchView: View {
     var body: some View {
         DiffText(lines: file.lines)
             .slackCanvas()
-            .toolbar(.hidden, for: .tabBar)
             .navigationTitle(file.name)
             .navigationBarTitleDisplayMode(.inline)
     }

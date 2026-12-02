@@ -1,7 +1,7 @@
 # Liquid Glass — the rules this app follows
 
 Source of truth for anything wearing Apple's Liquid Glass in the iPhone app. Read this before
-touching the bottom bar, toolbar items, floating buttons, sheets or any other chrome. It is a
+touching the system tab bar, toolbar items, floating buttons, sheets or any other chrome. It is a
 summary of Apple's own material, quoted and linked; when this file and a guess disagree, this file
 and Apple win.
 
@@ -76,7 +76,7 @@ over an empty, flat strip is a grey slab with a rim — it samples nothing, so n
   screen or the bar's own width, and Dynamic Type scales what holds text. Never hardcode a pt width
   for a bar.
 - Keep floating chrome proportional: a bar's height should follow its width and its text, within a
-  sane clamp (see `BottomTabBar.height(for:)`).
+  sane clamp.
 
 ### Composing it
 
@@ -92,24 +92,16 @@ over an empty, flat strip is a grey slab with a rim — it samples nothing, so n
 - **Don't** create a container per control; "Creating too many Liquid Glass effect containers and
   applying too many effects to views outside of containers can degrade performance."
 
-### Glass and safe areas (the bar case)
-
-This is where the app got it wrong once, so it is a rule now:
+### Glass and safe areas (the system tab bar case)
 
 - Glass floats **over** scrolling content. Content passes behind it, gets blurred, and the bar
-  reads as glass. That is the whole effect.
-- **Don't** host a glass bar in `.safeAreaInset(edge: .bottom)`. `safeAreaInset` insets the modified
-  view by the bar's height ("The modified view is inset by the height of `content`, from `edge`,
-  with its safe area increased by the same amount", [safeAreaInset](https://developer.apple.com/documentation/SwiftUI/View/safeAreaInset(edge:alignment:spacing:content:))),
-  so the bar sits in a strip where no content can render. A glass bar there has only the flat app
-  background to sample: it looks like a solid slab.
-- **Do** draw the bar as `.overlay(alignment: .bottom)` and make room with content margins
-  (`.contentMargins(.bottom, …, for: .scrollContent)` on the scroll view, or `safeAreaPadding` for a
-  container). Rows then still scroll *under* the glass, and at rest the last row sits above it.
-- **Do** keep the bar clear of the home indicator: it sits above the bottom safe area with a small
-  gap, and the room reserved for it includes that gap (`BottomTabBar.room(scale:)`).
-- **Do** hide the bar for the keyboard and collapse its reserved room at the same time; otherwise
-  the content keeps a dead 70pt strip above the keyboard. State: `AppModel.typing`.
+  reads as glass. That is the whole effect — it is the system's job to draw that for the tab bar,
+  not a custom one.
+- **Don't** host a glass bar in `.safeAreaInset(edge: .bottom)` or draw one with `.overlay(alignment: .bottom)`
+  as a replacement for the system tab bar. The system tab bar is the control/navigation layer:
+  it floats over content, reserves its own room and handles Dynamic Type, VoiceOver, keyboard and
+  reduce transparency. Hosting a glass bar in a `safeAreaInset` strips content out of the safe area —
+  the bar would have only the flat app background to sample: a solid slab.
 - System bars get a scroll edge effect for free — "a subtle blur and fade effect applied to content
   under system toolbars" (WWDC25 · 323). Tune it with
   [`scrollEdgeEffectStyle(_:for:)`](https://developer.apple.com/documentation/SwiftUI/View/scrollEdgeEffectStyle(_:for:))
@@ -118,9 +110,8 @@ This is where the app got it wrong once, so it is a rule now:
 ### Accessibility
 
 - **Reduce Transparency** (Settings → Accessibility → Display & Text Size): the system flattens
-  glass. Honour it — never fake translucency. This app draws the same capsule as an opaque
-  `Slack.raised` plane with a light rim and a shadow (`BarSurface`), so it still reads as chrome
-  above the content. It will not look like glass while that setting is on, and that is correct.
+  glass. Honour it — never fake translucency. The system tab bar is flattened by the system, so
+  it keeps its shape and separation while that setting is on, and reads as chrome above the content.
   See [`accessibilityReduceTransparency`](https://developer.apple.com/documentation/SwiftUI/EnvironmentValues/accessibilityReduceTransparency).
 - **Increase Contrast** makes system materials more opaque and outlines stronger; use semantic
   colours (this app's `Slack.*`) so it follows, and keep at least one visible edge.
@@ -129,27 +120,18 @@ This is where the app got it wrong once, so it is a rule now:
   selected items and muted for the rest, and never a low-contrast grey label on glass. Test the bar
   over a light photo, a dark chat and a bright document.
 - **VoiceOver**: the glass is decoration. Every control in it needs its own label, and a selected
-  tab needs `.isSelected`. Custom bars are not announced as a tab bar unless you add the trait —
-  say "Home, tab, 1 of 4" style hints if a future bar needs it.
+  tab needs `.isSelected`. The system tab bar announces itself as a tab bar ("Home, tab, 1 of 3");
+  a future custom bar would not.
 - **Dark/light**: glass adapts; never hardcode white/black text on it.
 
-## The app's own bar, as the worked example
+## The tab bar is the system bar
 
-`BottomTabBar` (`LumoPhone/Sources/LumoPhone/LumoPhoneApp.swift`) is the reference implementation:
-
-- width: `0.80 × proxy.size.width` from a `GeometryReader`, centred;
-- height: `min(max(width × 0.19, 52), 64) × textScale` — width-proportional, clamped, grown by
-  Dynamic Type (`@ScaledMetric(relativeTo: .caption2)`);
-- surface: `GlassEffectContainer { … .glassEffect(.regular.interactive(), in: .capsule) }`, with the
-  reduce-transparency plane as the fallback;
-- placement: `View.bottomBar()` → `contentMargins(.bottom, room)` + `.overlay(alignment: .bottom)`,
-  applied to a tab root *inside* its `NavigationStack` so a pushed screen covers the bar exactly
-  like the system bar. Dash places it itself, under its own filter bar;
-- keyboard: `AppModel.typing` collapses both the bar and the reserved room.
-
-If a future iOS changes the system tab bar again, this bar is independent of it: the only
-assumptions are `.toolbar(.hidden, for: .tabBar)` still hides the native bar and
-`.overlay` still draws above scroll content. Fix those, not the capsule.
+The app uses the **system** `TabView` tab bar — one control/navigation layer, three tabs (Home,
+Activity, Dash), system-drawn glass, Dynamic Type, VoiceOver, keyboard and reduce-transparency
+handling included. The voice action (tap to record, hold and release) is an action, not a screen:
+it lives as a toolbar/floating control (`VoiceButton` in the Activity and Dash toolbars, and
+inside Home's floating header capsule), never in the tab bar. New chrome work: use the system
+bar and put custom glass on toolbars, floating buttons and filter pills — not as a replacement bar.
 
 ## Checklist before shipping chrome
 
