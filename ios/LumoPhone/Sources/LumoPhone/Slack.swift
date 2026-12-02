@@ -4,11 +4,14 @@ import UIKit
 /// The app's colour themes. Every Slack colour below reads the current one, and the app root
 /// re-renders on change (`.id(theme)`), so a switch repaints every screen at once.
 enum AppTheme: String, CaseIterable, Identifiable {
-    case slate, midnight, dracula, nord, githubLight, solarized
+    case slate, midnight, dracula, nord, githubLight, solarizedDark, solarizedLight
 
     var id: String { rawValue }
     static let key = "app.theme"
-    static var current: AppTheme { AppTheme(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .slate }
+    static var current: AppTheme {
+        let saved = UserDefaults.standard.string(forKey: key) ?? ""
+        return AppTheme(rawValue: saved) ?? (saved == "solarized" ? .solarizedLight : .slate)
+    }
 
     var title: String {
         switch self {
@@ -17,7 +20,8 @@ enum AppTheme: String, CaseIterable, Identifiable {
         case .dracula: "Dracula"
         case .nord: "Nord"
         case .githubLight: "GitHub Light"
-        case .solarized: "Solarized Light"
+        case .solarizedDark: "Solarized Dark"
+        case .solarizedLight: "Solarized Light"
         }
     }
 
@@ -28,11 +32,12 @@ enum AppTheme: String, CaseIterable, Identifiable {
         case .dracula: "The classic developer dark theme"
         case .nord: "Cool, low-contrast arctic blues"
         case .githubLight: "Clean and bright, like GitHub"
-        case .solarized: "Warm paper tones, soft on the eyes"
+        case .solarizedDark: "Deep navy with Solarized blue"
+        case .solarizedLight: "Warm paper tones, soft on the eyes"
         }
     }
 
-    var dark: Bool { self != .githubLight && self != .solarized }
+    var dark: Bool { self != .githubLight && self != .solarizedLight }
 
     /// background, raised, bubble, text, strong, muted, link
     var hex: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) {
@@ -42,7 +47,8 @@ enum AppTheme: String, CaseIterable, Identifiable {
         case .dracula: (0x282A36, 0x2F3241, 0x44475A, 0xF8F8F2, 0xFFFFFF, 0x9AA2C8, 0xBD93F9)
         case .nord: (0x2E3440, 0x3B4252, 0x434C5E, 0xE5E9F0, 0xECEFF4, 0x9AA5B8, 0x88C0D0)
         case .githubLight: (0xFFFFFF, 0xF6F8FA, 0xEAEEF2, 0x1F2328, 0x0D1117, 0x59636E, 0x0969DA)
-        case .solarized: (0xFDF6E3, 0xF5EEDB, 0xEEE8D5, 0x3B4A50, 0x073642, 0x6F7F80, 0x268BD2)
+        case .solarizedDark: (0x002B36, 0x073642, 0x0A4250, 0x839496, 0xEEE8D5, 0x586E75, 0x268BD2)
+        case .solarizedLight: (0xFDF6E3, 0xF5EEDB, 0xEEE8D5, 0x3B4A50, 0x073642, 0x6F7F80, 0x268BD2)
         }
     }
 }

@@ -174,7 +174,7 @@ struct PreferencesView: View {
                                     Text(t.blurb).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if theme == t.rawValue { Image(systemName: "checkmark").font(.body.weight(.bold)).foregroundStyle(.primary) }
+                                if theme == t.rawValue || (theme == "solarized" && t == .solarizedLight) { Image(systemName: "checkmark").font(.body.weight(.bold)).foregroundStyle(.primary) }
                             }
                             .contentShape(.rect)
                         }
