@@ -281,6 +281,13 @@ struct FileOpenView: View {
 }
 
 /// Shrinks a photo to a sensible size and uploads it; returns the laptop path.
+/// Any file from the phone (PDF, text, a zip...) lands in the laptop's uploads folder; the path goes in
+/// the message and the laptop hands that file to the agent's session.
+@MainActor func uploadFile(_ data: Data, name: String, with lumo: Lumo) async throws -> String {
+    let up: Uploaded = try await lumo.post("/api/uploads", ["name": name, "data": data.base64EncodedString()])
+    return up.path
+}
+
 @MainActor func uploadImage(_ image: UIImage, with lumo: Lumo) async throws -> String {
     let maxSide: CGFloat = 1800
     let scale = min(1, maxSide / max(image.size.width, image.size.height))

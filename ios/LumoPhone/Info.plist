@@ -19,6 +19,8 @@
     <array>
         <string>com.santhosh.LumoPhone.refresh</string>
     </array>
+    <key>NSCameraUsageDescription</key>
+    <string>Take a photo and send it to your agents.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Lumo listens only while you dictate a message. Speech is transcribed on this iPhone and never leaves it.</string>
     <key>NSSpeechRecognitionUsageDescription</key>

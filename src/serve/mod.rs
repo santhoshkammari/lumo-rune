@@ -24,7 +24,7 @@ use crate::projects;
 
 const DEFAULT_PORT: u16 = 7744;
 /// Big enough for a photo attached from the phone (base64).
-const MAX_BODY_BYTES: usize = 16 << 20;
+const MAX_BODY_BYTES: usize = 64 << 20; // base64 files from the phone (PDFs, photos)
 const MAX_CONNECTIONS: usize = 16;
 /// Shared with OpenCode's own OpenTunnel client, so its identity and certificate are reused.
 const TUNNEL_PROFILE: &str = "default";

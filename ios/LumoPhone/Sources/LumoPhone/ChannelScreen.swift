@@ -1,4 +1,5 @@
 import PhotosUI
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// What every Slack-style conversation shares: the header, day separators, grouped rows, a
@@ -372,6 +373,9 @@ struct SlackComposer: View {
     @State private var images: [UIImage] = []
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
+    @State private var docs: [PickedFile] = []
+    @State private var importing = false
+    @State private var shooting = false
     @State private var uploading = false
     @State private var dictation = Dictation()
     @AppStorage(DictationModel.enabledKey) private var micEnabled = true
@@ -431,7 +435,7 @@ struct SlackComposer: View {
                         .accessibilityLabel("Dictate")
                     }
                 }
-                if !images.isEmpty { attachments }
+                if !images.isEmpty || !docs.isEmpty { attachments }
                 if dictation.active {
                     if livePreview && !dictation.live.isEmpty {
                         Text(dictation.live).font(.callout).foregroundStyle(Slack.muted)
@@ -462,6 +466,22 @@ struct SlackComposer: View {
         }
         .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { tray = nil } }
         .photosPicker(isPresented: $picking, selection: $picked, maxSelectionCount: 6, matching: .images)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else { continue }
+                if let img = UIImage(data: data), ["jpg", "jpeg", "png", "heic", "gif", "webp"].contains(url.pathExtension.lowercased()) {
+                    images.append(img)
+                } else {
+                    docs.append(PickedFile(name: url.lastPathComponent, data: data))
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $shooting) {
+            CameraPicker { img in images.append(img) }.ignoresSafeArea()
+        }
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             Task {
@@ -490,6 +510,25 @@ struct SlackComposer: View {
                             .accessibilityLabel("Remove image")
                         }
                 }
+                ForEach(docs) { doc in
+                    HStack(spacing: 6) {
+                        Image(systemName: doc.symbol).foregroundStyle(Slack.muted)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(doc.name).font(.caption.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
+                            Text(doc.size).font(.caption2).foregroundStyle(Slack.muted)
+                        }
+                    }
+                    .padding(.horizontal, 10).frame(maxWidth: 180, minHeight: 56)
+                    .background(Slack.line.opacity(0.5), in: .rect(cornerRadius: 10, style: .continuous))
+                    .overlay(alignment: .topTrailing) {
+                        Button { docs.removeAll { $0.id == doc.id } } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 18))
+                                .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
+                        }
+                        .buttonStyle(.plain).offset(x: 5, y: -5)
+                        .accessibilityLabel("Remove \(doc.name)")
+                    }
+                }
                 if uploading { ProgressView().padding(.horizontal, 8) }
             }
             .padding(.top, 6).padding(.trailing, 6)
@@ -497,12 +536,16 @@ struct SlackComposer: View {
         .scrollIndicators(.hidden)
     }
 
-    private var canSubmit: Bool { !uploading && (Slackish.canSend(draft) || !images.isEmpty) }
+    private var canSubmit: Bool { !uploading && (Slackish.canSend(draft) || !images.isEmpty || !docs.isEmpty) }
 
     private var tools: some View {
         HStack(spacing: 18) {
             Menu {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button("Camera", systemImage: "camera") { shooting = true }
+                }
                 Button("Photo library", systemImage: "photo.on.rectangle") { picking = true }
+                Button("Files", systemImage: "folder") { importing = true }
                 Button("Paste image", systemImage: "doc.on.clipboard") {
                     if let img = UIPasteboard.general.image { images.append(img) }
                 }
@@ -627,8 +670,9 @@ struct SlackComposer: View {
     private func submit() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
-        if !images.isEmpty {
+        if !images.isEmpty || !docs.isEmpty {
             let pending = images
+            let pendingDocs = docs
             uploading = true
             Task { @MainActor in
                 defer { uploading = false }
@@ -637,11 +681,17 @@ struct SlackComposer: View {
                     guard let p = try? await uploadImage(img, with: model.lumo) else { return }  // keep draft + images on failure
                     paths.append(p)
                 }
+                var filePaths: [String] = []
+                for doc in pendingDocs {
+                    guard let p = try? await uploadFile(doc.data, name: doc.name, with: model.lumo) else { return }
+                    filePaths.append(p)
+                }
                 images = []
+                docs = []
                 tray = nil
                 draft = ""
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                send(([text] + paths.map { "![image](\($0))" }).filter { !$0.isEmpty }.joined(separator: "\n\n"))
+                send(([text] + paths.map { "![image](\($0))" } + filePaths.map { "📎 \($0)" }).filter { !$0.isEmpty }.joined(separator: "\n\n"))
             }
             return
         }
@@ -923,5 +973,51 @@ struct RewriteCard: View {
         if suggestion.loading { return "Polishing your message…" }
         if suggestion.text != nil { return "Suggested" }
         return "Rewrite"
+    }
+}
+
+
+/// A non-image file waiting to go with the next message.
+struct PickedFile: Identifiable {
+    let id = UUID()
+    let name: String
+    let data: Data
+
+    var size: String { ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file) }
+    var symbol: String {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "pdf": "doc.richtext"
+        case "txt", "md", "csv", "json", "log", "yaml", "yml": "doc.plaintext"
+        case "zip", "gz", "tar": "doc.zipper"
+        default: "doc"
+        }
+    }
+}
+
+/// The system camera; hands back the photo and closes.
+struct CameraPicker: UIViewControllerRepresentable {
+    let done: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let c = UIImagePickerController()
+        c.sourceType = .camera
+        c.delegate = context.coordinator
+        return c
+    }
+
+    func updateUIViewController(_ c: UIImagePickerController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: CameraPicker
+        init(_ parent: CameraPicker) { self.parent = parent }
+
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let img = info[.originalImage] as? UIImage { parent.done(img) }
+            parent.dismiss()
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
     }
 }
