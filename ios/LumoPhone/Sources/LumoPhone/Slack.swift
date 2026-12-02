@@ -458,14 +458,18 @@ struct SlackMessageRow: View {
                     }
                     let parts = Linkify.images(in: message.body)
                     let shown = parts.images + Linkify.mentionedImages(in: parts.text).filter { !parts.images.contains($0) }
-                    MarkdownText(text: parts.text).foregroundStyle(Slack.text)
+                    ForEach(Array(Artifacts.segments(parts.text).enumerated()), id: \.offset) { _, seg in
+                        switch seg {
+                        case .text(let t): MarkdownText(text: t).foregroundStyle(Slack.text)
+                        case .page(let p): ArtifactEmbed(path: p)
+                        }
+                    }
                     if !shown.isEmpty {
                         ScrollView(.horizontal) {
                             HStack(spacing: 6) { ForEach(shown, id: \.self) { AttachmentThumb(path: $0, size: 96) } }
                         }
                         .scrollIndicators(.hidden)
                     }
-                    ForEach(Artifacts.mentioned(in: parts.text), id: \.self) { ArtifactCard(path: $0) }
                     if message.replies > 0 {
                         Label(Slackish.replies(message.replies), systemImage: "bubble.left")
                             .font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
