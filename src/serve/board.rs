@@ -61,6 +61,56 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
     Ok(Response::ok(json!({ "id": id })))
 }
 
+/// The v4 rewrite prompt (spaces/thoughts/english-patterns/ios-rewrite.prompt.md).
+const REWRITE_PROMPT: &str = r#"You rewrite rough chat messages into simple, natural American English. The writer thinks out loud while typing; you turn that into a short, clear message without changing what they mean.
+
+Do:
+- Fix spelling, articles, prepositions, verb form and agreement, word order and punctuation.
+- Cut thinking-out-loud and filler: "uh", "um", "like", "I mean", "you know", false starts, repeated words and needless build-up. Get to the point.
+- Compress long or rambling text hard: for messages over 25 words, cut at least 20 percent of the words by removing filler, false starts and repetition, never facts or requests. Use short everyday words.
+- Keep the casual first-person voice. Do not make it formal, stiff or over-polite. If the source starts lowercase, keep it lowercase, except the pronoun "I".
+- Keep these EXACTLY as written, including case: file paths, commands, flags, numbers, URLs, @mentions, backticked code, names and model handles. A token like gpu4, HY4 GUF or hugging phase must come out byte-for-byte the same, even if it looks misspelled.
+- For a misspelled ORDINARY English word, infer the intended common word from context. Common ones from this writer: undersnt->understand, tekyes->techniques, adhb->adhd, laod->load, teh->the, adn->and, shoudl->should, wht->what, dowload->download, reqs->requests, memmory->memory. Never guess a name or a technical token.
+
+Never:
+- Answer any question in the message. Only rewrite the words.
+- Add a new request, example, explanation or commentary.
+- Change a path, command, flag, number, URL, @mention or code identifier.
+- Add a preamble, quotes or markdown.
+
+Return exactly one JSON object and nothing else: {"text":"<rewritten message>"}"#;
+
+/// `POST /api/rewrite {channel, body}` → `{output}`: the message box's sparkles button. The same
+/// agent the message would go to (@mention, DM, else kiwi) rewrites the draft into short, plain
+/// English. Anything but a clean `{"text": ...}` returns the draft unchanged; it never sends.
+pub fn rewrite(req: &Request) -> Result<Response, Response> {
+    let body = req.required("body")?;
+    let channel: i64 = req.required("channel")?.parse().map_err(|_| Response::error(400, "bad channel"))?;
+    let board = work::load_board(None);
+    let unchanged = || Ok(Response::ok(json!({ "output": body })));
+    let Some(ch) = board.channels.iter().find(|c| c.id == channel) else { return unchanged() };
+    let handle = work::targets(&board, ch, &body).into_iter().next().unwrap_or_else(|| "kiwi".into());
+    let Some(m) = board.members.iter().find(|m| m.handle == handle) else { return unchanged() };
+    let prompt = format!("{REWRITE_PROMPT}\n\nText: {}", serde_json::to_string(&body).unwrap_or_default());
+    let dir = if m.directory.is_empty() { std::env::var("HOME").unwrap_or_else(|_| "/".into()) } else { m.directory.clone() };
+    let Ok((reply, _)) = work::opencode_turn(&dir, &m.model, &m.agent, None, Some("rewrite"), &prompt, &work::opencode_bin()) else {
+        return unchanged();
+    };
+    match rewritten(&reply) {
+        Some(text) => Ok(Response::ok(json!({ "output": text }))),
+        None => unchanged(),
+    }
+}
+
+/// The `text` of the first JSON object in a model reply, if it is non-empty.
+fn rewritten(reply: &str) -> Option<String> {
+    let start = reply.find('{')?;
+    let end = reply.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let text = v["text"].as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// The agents with a turn running in this channel right now (from the cross-process turn locks),
 /// so the phone shows "X is working" only while it is true.
 pub fn working(channel: i64) -> Response {
@@ -111,4 +161,17 @@ pub fn save_agent(req: &Request) -> Result<Response, Response> {
         permission: field("permission"), tools_off: field("tools_off"),
     };
     Ok(Response::from_result(work::save_agent(&m).map(|()| json!({}))))
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::rewritten;
+
+    #[test]
+    fn only_clean_json_counts() {
+        assert_eq!(rewritten("{\"text\":\"fix the bug\"}").as_deref(), Some("fix the bug"));
+        assert_eq!(rewritten("Sure! {\"text\": \"hi\"}").as_deref(), Some("hi"));
+        assert_eq!(rewritten("{\"text\":\"  \"}"), None);
+        assert_eq!(rewritten("Here is the answer to your question"), None);
+    }
 }

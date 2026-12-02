@@ -692,6 +692,16 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
 }
 
 /// Runs `opencode run` in `dir` and returns the reply text and the session id.
+/// Absolute image paths under Lumo's uploads folder that a message mentions.
+fn attached_images(prompt: &str) -> Vec<String> {
+    let dir = std::env::var("HOME").unwrap_or_default() + "/.local/share/lumo/uploads/";
+    prompt
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '`'))
+        .filter(|w| w.starts_with(&dir) && Path::new(w).is_file())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn opencode_turn(
     dir: &str, model: &str, agent: &str, session: Option<&str>, title: Option<&str>, prompt: &str, bin: &Path,
 ) -> Result<(String, String), String> {
@@ -709,7 +719,12 @@ pub fn opencode_turn(
     if let Some(t) = title {
         cmd.arg("--title").arg(t);
     }
-    let out = cmd.arg(prompt).stdin(Stdio::null()).output().map_err(|e| format!("opencode: {e}"))?;
+    cmd.arg(prompt);
+    // Images attached from the phone travel as paths in the message; give them to the model too.
+    for file in attached_images(prompt) {
+        cmd.arg("--file").arg(file);
+    }
+    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("opencode: {e}"))?;
     let (text, sid, err) = parse_run(&String::from_utf8_lossy(&out.stdout));
     if text.is_empty() {
         if let Some(e) = err {

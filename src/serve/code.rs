@@ -79,6 +79,21 @@ fn walk_repos(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Takes a repo off Lumo's list (desktop and phone). The folder itself is left alone.
+pub fn remove_repo(req: &Request) -> Result<Response, Response> {
+    let path = PathBuf::from(req.required("path")?);
+    let file = projects::config_path();
+    let mut list = projects::load(&file);
+    let before = list.len();
+    list.retain(|p| *p != path);
+    if list.len() == before {
+        return Err(Response::error(404, "not one of Lumo's repos"));
+    }
+    projects::try_save(&file, &list).map_err(fail)?;
+    remote::forget(&path);
+    Ok(Response::done())
+}
+
 /// Adds a folder to Lumo's repo list (the same list the desktop app shows), making it a git repo
 /// first when it is not one yet.
 pub fn add_repo(req: &Request) -> Result<Response, Response> {

@@ -4,9 +4,12 @@
 //! startup. Routes are listed in `route`.
 
 mod agents;
+mod automations;
 mod board;
 mod code;
 mod home;
+mod media;
+mod notify;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,7 +23,8 @@ use serde_json::{Value, json};
 use crate::projects;
 
 const DEFAULT_PORT: u16 = 7744;
-const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Big enough for a photo attached from the phone (base64).
+const MAX_BODY_BYTES: usize = 16 << 20;
 const MAX_CONNECTIONS: usize = 16;
 /// Shared with OpenCode's own OpenTunnel client, so its identity and certificate are reused.
 const TUNNEL_PROFILE: &str = "default";
@@ -389,6 +393,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("POST", ["api", "channels", c, "delete"]) => board::delete_channel(id(c)?),
         ("POST", ["api", "members", h, "delete"]) => board::delete_agent(h),
         ("GET", ["api", "channels", c, "working"]) => board::working(id(c)?),
+        ("POST", ["api", "rewrite"]) => board::rewrite(req)?,
         ("GET", ["api", "members"]) => board::members(),
         ("POST", ["api", "dms"]) => board::open_dm(req)?,
         ("POST", ["api", "members"]) => board::save_agent(req)?,
@@ -397,6 +402,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         // Code: repos, worktrees, changes, diffs, commits
         ("GET", ["api", "repos"]) => code::repos(),
         ("POST", ["api", "repos"]) => code::add_repo(req)?,
+        ("POST", ["api", "repos", "remove"]) => code::remove_repo(req)?,
         ("GET", ["api", "repos", "discover"]) => code::discover_repos(req),
         ("GET", ["api", "worktrees"]) => code::worktrees(req)?,
         ("GET", ["api", "branches"]) => code::branches(req)?,
@@ -450,6 +456,12 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "skills"]) => home::skills(),
         ("GET", ["api", "usage"]) => home::usage(),
         ("GET", ["api", "fuel"]) => home::fuel(req),
+        ("GET", ["api", "notify"]) => notify::events(req),
+        ("GET", ["api", "automations"]) => automations::list()?,
+        ("POST", ["api", "automations"]) => automations::create(req)?,
+        ("POST", ["api", "automations", a, op]) => automations::act(a, op)?,
+        ("GET", ["api", "open"]) => media::open(req)?,
+        ("POST", ["api", "uploads"]) => media::upload(req)?,
 
         _ => Response::error(404, "not found"),
     })
