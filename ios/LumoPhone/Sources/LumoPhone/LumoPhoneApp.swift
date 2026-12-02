@@ -239,7 +239,6 @@ struct RootView: View {
                 }
             }
             .tint(Slack.tabTint)
-            .tabBarMinimizeBehavior(.never)
             .onChange(of: model.tab) { _, now in
                 guard now == "voice" else { return }
                 model.tab = "home"
