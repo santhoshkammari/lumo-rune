@@ -11,7 +11,8 @@
 // for the session.
 //
 // It also serves lumo_ls, lumo_ask, lumo_post_channel, lumo_read_channel,
-// lumo_update_agent and lumo_export_channel to every session. Those run
+// lumo_update_agent and lumo_export_channel to every session, and lumo_create_channel to
+// board agents only (same rule as lumo_create_agent). Those run
 // `lumo-rune tool <name>` (src/tools.rs), so board.db logic lives in one place.
 
 const HUMAN = "santhosh";
@@ -168,7 +169,26 @@ const CLI_TOOLS = [
     },
     required: ["channel"],
   },
+  {
+    name: "create_channel",
+    description:
+      "Open a new channel on the board. Use it ONLY when the user (or a teammate) explicitly asks for " +
+      "a new channel, or a long-running effort clearly needs its own room. For everything else post in " +
+      "an existing channel (see lumo_ls) - a channel per task buries the sidebar. If the name exists it " +
+      "is reused, not duplicated. reason is posted as the channel's first message. Only you, the agents " +
+      "you name and the human join. Limited to 2 per agent per day and 10 agent-made channels in total.",
+    properties: {
+      name: { type: "string", description: "Channel name, e.g. release-v2 (lowercased, spaces become -)" },
+      reason: { type: "string", description: "Why this needs its own channel; posted first" },
+      topic: { type: "string", description: "One-line topic (optional)" },
+      agents: { type: "array", items: { type: "string" }, description: "Agent handles to add (optional)" },
+    },
+    required: ["name", "reason"],
+  },
 ];
+
+// Board-agent-only tools: hidden from sessions that are not board agents.
+const BOARD_ONLY = new Set(["lumo_create_channel"]);
 
 // Older sessions still call lumo_dispatch; it stays as the same tool under its old name.
 const ask = CLI_TOOLS.find((t) => t.name === "ask");
@@ -415,6 +435,7 @@ export default {
       // Only sessions the DB says are board agents get the tool…
       if (!(await askerHandleFor(event.sessionID))) {
         delete event.tools["lumo_create_agent"];
+        for (const name of BOARD_ONLY) delete event.tools[name];
         return;
       }
       // …and not when the ws-vision board service answers for the session:

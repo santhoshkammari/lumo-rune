@@ -1,4 +1,5 @@
-//! Board tools for agents: `ls`, `dispatch`, `read_channel`, `update_agent` and `export_channel`.
+//! Board tools for agents: `ls`, `dispatch`, `read_channel`, `update_agent`, `export_channel` and
+//! `create_channel`.
 //! The board-tools OpenCode plugin calls them via `lumo-rune tool <name>` with the input as JSON
 //! on stdin, and the app calls `export_channel` directly. board.db is the only source of truth.
 
@@ -110,8 +111,95 @@ pub fn run_cli(name: &str, input: &str) -> Result<String, String> {
             export_channel(&deps.board_db, &channel, &format, path.as_deref()).map(|p| p.display().to_string())
         }
         "dash" => dash_tool(&input),
-        other => Err(format!("unknown tool {other}; tools: ls, dispatch, read_channel, update_agent, export_channel, dash")),
+        "create_channel" => create_channel(&deps.board_db, &NewChannel::from_json(&input)),
+        other => Err(format!("unknown tool {other}; tools: ls, dispatch, read_channel, update_agent, export_channel, create_channel, dash")),
     }
+}
+
+/// Channels one agent may open in a day, and agent-made channels that may be open at once.
+/// Past either, the agent is told to ask the human: channels are for the human to read, and an
+/// agent that opens one per task buries the sidebar.
+const CHANNELS_PER_AGENT_PER_DAY: i64 = 2;
+const MAX_AGENT_CHANNELS: i64 = 10;
+
+/// `create_channel` input: the name, why a new channel (posted as its first message) and who joins.
+pub struct NewChannel {
+    pub name: String,
+    pub reason: String,
+    pub topic: String,
+    pub agents: Vec<String>,
+    pub from: String,
+}
+
+impl NewChannel {
+    fn from_json(v: &Value) -> Self {
+        let agents = match &v["agents"] {
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            Value::String(s) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(str::to_string).collect(),
+            _ => vec![],
+        };
+        Self {
+            name: str_field(v, "name").unwrap_or_default(),
+            reason: str_field(v, "reason").unwrap_or_default(),
+            topic: str_field(v, "topic").unwrap_or_default(),
+            agents,
+            from: str_field(v, "from").unwrap_or_default(),
+        }
+    }
+}
+
+/// Opens a channel for agents, with guard rails: a channel of that name is reused rather than
+/// duplicated, the reason is required and posted first, only the creator, the named agents and
+/// the human join, and the per-agent and board-wide limits above hold.
+pub fn create_channel(db: &Path, n: &NewChannel) -> Result<String, String> {
+    let name = work::channel_slug(&n.name);
+    if name.is_empty() || name.starts_with("dm-") {
+        return Err("give the channel a name (not dm-…)".into());
+    }
+    let reason = n.reason.trim();
+    if reason.len() < 10 {
+        return Err("reason is required: say why this needs its own channel rather than an existing one".into());
+    }
+    let from = n.from.trim();
+    if from.is_empty() || from == "opencode" {
+        return Err("only board agents can create channels".into());
+    }
+    let c = work::open_at(db).map_err(|e| e.to_string())?;
+    if let Ok(ch) = find_channel(&c, &name) {
+        return Ok(format!("#{} already exists (id {}); post there with lumo_post_channel instead of a new one.", ch.name, ch.id));
+    }
+    let archived: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = ?1", [&name], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    if archived.is_some() {
+        return Err(format!("#{name} was archived; ask @{} to restore it, or pick another name", work::HUMAN));
+    }
+    let today: i64 = c.query_row(
+        "SELECT count(*) FROM channels WHERE created_by = ?1 AND kind = 'channel' AND created_at > ?2",
+        params![from, work::now() - 86400.0], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if today >= CHANNELS_PER_AGENT_PER_DAY {
+        return Err(format!("you already opened {today} channels today; use an existing one or ask @{}", work::HUMAN));
+    }
+    let open: i64 = c.query_row(
+        "SELECT count(*) FROM channels WHERE kind = 'channel' AND archived_at IS NULL AND created_by != ?1 AND created_by != ''",
+        [work::HUMAN], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if open >= MAX_AGENT_CHANNELS {
+        return Err(format!("agents already have {open} open channels; use one of them or ask @{} to archive some", work::HUMAN));
+    }
+    let mut members = vec![from.to_string(), work::HUMAN.to_string()];
+    for a in &n.agents {
+        members.push(find_agent(&c, a)?.handle);
+    }
+    c.execute("INSERT INTO channels (name, topic, kind, created_by, created_at) VALUES (?1, ?2, 'channel', ?3, ?4)",
+        params![name, n.topic.trim(), from, work::now()]).map_err(|e| e.to_string())?;
+    let id = c.last_insert_rowid();
+    for m in &members {
+        c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) VALUES (?1, ?2)", params![id, m]).map_err(|e| e.to_string())?;
+    }
+    drop(c);
+    work::post_at(db, id, from, &format!("📌 Opened by @{from}: {reason}"))?;
+    members.sort();
+    members.dedup();
+    Ok(format!("✓ created #{name} (id {id}) with {}. Post there with lumo_post_channel.",
+        members.iter().map(|m| format!("@{m}")).collect::<Vec<_>>().join(", ")))
 }
 
 /// `lumo-rune turn <handle> <channel>` and `lumo-rune turn --session <sid> <message>`:
@@ -793,6 +881,24 @@ mod tests {
         assert_eq!(card["channels"], json!(["general"]));
         assert!(update_agent(&db, "pr", &json!({"handle": "z"})).unwrap_err().contains("unknown field"));
         assert!(update_agent(&db, "santhosh", &json!({})).unwrap_err().contains("no agent"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_channel_reuses_and_limits() {
+        let (dir, db) = scratch("newch");
+        let nc = |name: &str, from: &str, reason: &str| NewChannel { name: name.into(), reason: reason.into(), topic: String::new(), agents: vec!["pr".into()], from: from.into() };
+        let why = "release work needs its own thread";
+        assert!(create_channel(&db, &nc("x", "kiwi", "short")).unwrap_err().contains("reason"));
+        assert!(create_channel(&db, &nc("x", "opencode", why)).unwrap_err().contains("board agents"));
+        assert!(create_channel(&db, &nc("General", "kiwi", why)).unwrap().contains("already exists"));
+        let made = create_channel(&db, &nc("Release v2", "kiwi", why)).unwrap();
+        assert!(made.contains("#release-v2") && made.contains("@pr") && made.contains("@santhosh"), "{made}");
+        let ch: Value = serde_json::from_str(&ls(&db, Some("release-v2"), None).unwrap()).unwrap();
+        assert_eq!(ch["agents"].as_array().unwrap().len(), 2);
+        assert!(read_channel(&db, "release-v2", 0, 5).unwrap().contains("Opened by @kiwi"));
+        create_channel(&db, &nc("second", "kiwi", why)).unwrap();
+        assert!(create_channel(&db, &nc("third", "kiwi", why)).unwrap_err().contains("today"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
