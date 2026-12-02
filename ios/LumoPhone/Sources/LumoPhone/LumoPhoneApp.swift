@@ -39,8 +39,6 @@ struct Connection: Codable, Identifiable, Hashable, Sendable {
     var server: String
     var token: String
 
-    static let defaultToken = "123"
-
     var host: String { server.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "") }
 }
 
@@ -82,12 +80,7 @@ final class AppModel {
         let d = UserDefaults.standard
         var list = (d.data(forKey: "connections")).flatMap { try? JSONDecoder().decode([Connection].self, from: $0) } ?? []
         if list.isEmpty, let token = d.string(forKey: "token"), !token.isEmpty {
-            list = [Connection(name: "Laptop", server: d.string(forKey: "server") ?? "http://192.168.1.52:7744", token: token)]
-        }
-        // The laptop's password is 123 by default; move saved workspaces over once.
-        if !d.bool(forKey: "token123") {
-            list = list.map { var c = $0; c.token = Connection.defaultToken; return c }
-            d.set(true, forKey: "token123")
+            list = [Connection(name: "Laptop", server: d.string(forKey: "server") ?? "http://", token: token)]
         }
         connections = list
         activeID = d.string(forKey: "activeConnection").flatMap(UUID.init) ?? list.first?.id
@@ -257,7 +250,7 @@ struct ConnectionEditor: View {
     var first = false
     @State private var name = ""
     @State private var server = "http://"
-    @State private var token = Connection.defaultToken
+    @State private var token = ""
 
     var body: some View {
         NavigationStack {
@@ -277,12 +270,12 @@ struct ConnectionEditor: View {
                 }
                 Section {
                     TextField("Name", text: $name)
-                    TextField("http://192.168.1.52:7744", text: $server)
+                    TextField("https://lumo-….opentunnel… or http://laptop-ip:7744", text: $server)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    SecureField("Password (default 123)", text: $token)
+                    SecureField("Token", text: $token)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 } footer: {
-                    Text("Paste the URL `lumo-rune serve` prints. The password is 123 unless you changed ~/.config/lumo/serve.token.")
+                    Text("Paste the URL `lumo-rune serve --remote` prints, and the token from ~/.config/lumo/serve.token on the laptop.")
                 }
             }
             .navigationTitle(first ? "" : connection == nil ? "New Connection" : "Edit Connection")
@@ -293,7 +286,7 @@ struct ConnectionEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(first ? "Connect" : "Save", systemImage: "checkmark") { save() }
-                        .disabled(server.count < 10)
+                        .disabled(server.count < 10 || token.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .onAppear {
@@ -301,7 +294,6 @@ struct ConnectionEditor: View {
                     name = connection.name; server = connection.server; token = connection.token
                 } else if name.isEmpty {
                     name = model.connections.isEmpty ? "Laptop" : "Laptop \(model.connections.count + 1)"
-                    server = "http://192.168.1.52:7744"
                 }
             }
         }
@@ -310,8 +302,7 @@ struct ConnectionEditor: View {
     private func save() {
         let clean = Connection(id: connection?.id ?? UUID(), name: name.isEmpty ? "Laptop" : name,
                                server: server.trimmingCharacters(in: .whitespaces),
-                               token: token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Connection.defaultToken
-                                   : token.trimmingCharacters(in: .whitespacesAndNewlines))
+                               token: token.trimmingCharacters(in: .whitespacesAndNewlines))
         if let i = model.connections.firstIndex(where: { $0.id == clean.id }) {
             model.connections[i] = clean
         } else {

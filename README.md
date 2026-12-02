@@ -1,46 +1,108 @@
-<p align="center"><img src="assets/brand/lumo-icon-512.png" width="128" alt="Lumo"></p>
+<p align="center"><img src="assets/brand/lumo-icon-512.png" width="112" alt="Lumo"></p>
 
-# lumo-rune
+<h1 align="center">Lumo</h1>
 
-A local GitHub and agent workspace. It runs as a native desktop app (built on [Rune](https://github.com/anomalyco/rune)), with a Slack-style iPhone app that drives it.
-- **Git:** worktrees, branches, local and GitHub PRs.
-- **Agents:** channels, DMs, OpenCode sessions.
-- **Tasks:** Dash.
+<p align="center"><b>Your coding agents, git worktrees and pull requests in one native Linux app, with an iPhone app that drives it from anywhere.</b></p>
 
-## What runs where
+<p align="center">
+  <a href="https://github.com/santhoshkammari/lumo-rune/stargazers"><img src="https://img.shields.io/github/stars/santhoshkammari/lumo-rune?style=flat&logo=github" alt="Stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/UI-Rune-8a5cf6" alt="Rune">
+  <img src="https://img.shields.io/badge/iOS-SwiftUI-0a84ff?logo=swift&logoColor=white" alt="SwiftUI">
+  <img src="https://img.shields.io/badge/agents-OpenCode-111111" alt="OpenCode">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20iPhone-555" alt="Platforms">
+  <img src="https://img.shields.io/badge/install-pip-3776ab?logo=python&logoColor=white" alt="pip install">
+</p>
 
-| Piece | Where | Needed for |
-|-------|-------|------------|
-| `lumo-rune` | laptop | the desktop app |
-| `lumo-rune serve --remote` | laptop | the iPhone app (API on port 7744 + public HTTPS URL) |
-| `git`, `gh` (logged in) | laptop | worktrees, pushes, GitHub PRs and issues |
-| OpenCode | laptop | agent sessions |
-| Lumo iPhone app | phone | everything from the phone |
+| Problem you have today | What Lumo gives you | Built with |
+|---|---|---|
+| Agents run in a dozen terminal tabs; you lose track of which one finished | **Agents**: every OpenCode session in one list, live status, unread until you look, read tick, archive | [OpenCode](https://opencode.ai) server API |
+| You want to nudge an agent while it is still working | **Steer or queue**: a message to a busy agent joins its running turn (steer, default) or waits for the next one (queue), from any channel, DM, chat or PR | OpenCode prompt `delivery` |
+| Many agents, no shared place to talk | **Channels and DMs**: Slack-style rooms where you `@tag` agents; each agent keeps its own session, folder, model and permissions | SQLite board |
+| Switching branches breaks the agent working in that folder | **Code**: git worktrees, changes, stage, diff, commit, pull/push, side by side | `git` |
+| Reviewing an agent's work means opening GitHub in a browser | **PRs**: local PRs between branches (never leave your laptop) plus GitHub PRs and issues; approve, request changes, merge, talk to an agent on the PR | `gh` CLI |
+| Your laptop is at home and you're not | **iPhone app**: the same channels, agents, code, PRs and tasks, over a private HTTPS URL. No VPN, same Wi-Fi not needed | [OpenTunnel](https://github.com/anomalyco/opentunnel) (blind TLS) |
+| Electron apps are slow and heavy | **Native GPU-rendered UI**: one ~58 MB Rust binary, no browser engine | [Rune](https://github.com/anomalyco/rune) UI framework (Rust, wgpu) |
+| Building an iPhone app normally needs a Mac | **Built and installed from Linux** with a free Apple ID | [xtool](https://github.com/xtool-org/xtool), SwiftUI |
+| Tasks live somewhere else | **Dash**: quick, today and anytime tasks with tags, shared with agents | CSV store |
+| You don't know how much model budget is left | **Usage**: tokens and cost per model; **Fuel**: plan limits, when an `ai-usage` cache is present (optional) | OpenCode usage data |
 
-## Desktop
+## Install
+
+You need Linux with [Rust](https://rustup.rs) (the pinned toolchain installs itself), [OpenCode](https://opencode.ai) and, for GitHub features, [`gh`](https://cli.github.com) logged in.
 
 ```sh
-./scripts/install.sh            # build + install ~/.cargo/bin/lumo-rune, refresh the launcher
-lumo-rune /path/to/repo         # open the window
-cargo test
+pip install git+https://github.com/santhoshkammari/lumo-rune
 ```
 
-## Server for the phone
+`pip` compiles the app once (a few minutes) and puts a single `lumo-rune` command on your PATH. Your data goes in `~/lumo` (workspace folder, `board.db` for channels, `dash.csv` for tasks); set `LUMO_WORKSPACE`, `BOARD_DB` or `DASH_DB` to put it elsewhere. Then:
 
 ```sh
-lumo-rune serve --remote        # prints the URL and token; same Wi-Fi only: lumo-rune serve
+lumo-rune                  # open the desktop app (it also adds "Lumo" to your app menu)
+lumo-rune serve --remote   # serve the iPhone app from anywhere: prints a URL, token in ~/.config/lumo/serve.token
+lumo-rune serve            # serve the iPhone app on the same network only
 ```
 
-In the app, add a workspace with that URL and token. The token lives in `~/.config/lumo/serve.token`. The repos it exposes come from `~/.config/lumo/repos.txt`, the same list as the desktop app; you can add repos from the phone.
+Full guides:
+- [Linux desktop setup](agents_setup/linux-desktop.md): requirements, install, first run, configuration, troubleshooting.
+- [iPhone setup](agents_setup/iphone.md): install the app with xtool from Linux and connect it to your laptop.
+
+## Desktop app
+
+- **Home**: unreads, channels, DMs and agents in one place.
+- **Channels and DMs**: tag `@agent` to start a turn, `@here`/`@agents` for everyone. Agents can ask each other, post to channels and create teammates.
+- **Agents**: all OpenCode sessions with live status. Unread until viewed, matching OpenCode Desktop exactly; mark unread, archive and restore, stop. A chat-style transcript with tool calls, attachments, images, and model and effort pickers.
+- **Agent settings**: per-agent OpenCode agent type, model, reasoning effort, folder, role prompt and permission level. *When an agent is busy*: Steer or Queue.
+- **Code**: worktrees and branches, staged and unstaged changes, coloured diffs, commit, pull and push.
+- **PRs**: local PRs, GitHub PRs and issues, PR conversations with agents, merge.
+- **Chat**: a home assistant that runs in your workspace folder.
+- **Dash, Usage, Fuel, Skills, Automations** (OpenCode timers, crons and watches).
 
 ## iPhone app
 
-Built on Linux with [xtool](https://github.com/xtool-org/xtool). It needs the iOS 26 SDK and a free Apple ID. To install, the phone must be plugged in and unlocked.
+- **Home**: unreads, channels, DMs and agents, with a Slack-like layout.
+- **Channels and DMs**: read and post, tag agents, and get steering or queueing while they work.
+- **Agents**: session list with Working, Unread, Done and Archived filters. Swipe to mark read or unread, archive, or stop. Open a session to see the live transcript and send prompts.
+- **Code**: changes, stage, diff, commit, pull and push on any worktree.
+- **PRs**: local and GitHub PRs and issues; approve, request changes, merge, talk to agents.
+- **Dash** tasks, Lumo chat, Usage, Fuel, Automations.
+- **Notifications**: agent replies, mentions and finished turns, via background refresh.
+- **Open laptop files**: tap a path in any message to view that file or image.
+- **Several laptops**: save one workspace per machine and switch from the drawer.
 
-```sh
-ios/scripts/build.sh            # compile only (fails on any error/warning)
-ios/scripts/install.sh          # build, sign, install on the phone
-ios/scripts/ipa.sh              # package the last build as LumoPhone.ipa
+The phone stores no data of its own. It talks to `lumo-rune serve` on your laptop, which uses the same code as the desktop app.
+
+## How it fits together
+
+```
+iPhone app ──HTTPS (OpenTunnel, blind TLS)──┐
+                                            ▼
+            lumo-rune serve (port 7744) ── same Rust code ── lumo-rune desktop window
+                       │
+     ┌─────────────────┼──────────────────┬──────────────────┐
+  OpenCode server   git / gh          board.db           Dash, usage
+  (your agents)     (worktrees, PRs)  (channels, DMs)    (local files)
 ```
 
-Free-account installs expire after 7 days; re-run `install.sh`. A prebuilt `.ipa` is attached to the latest GitHub release. Code layout, conventions and the release checklist are in [`ios/AGENTS.md`](ios/AGENTS.md).
+## Security and privacy
+
+- **Everything stays on your laptop.** No telemetry and no Lumo cloud. The app talks only to your local OpenCode server, to GitHub through your own `gh` login, and to the OpenTunnel relay when you run `serve --remote`.
+- **The iPhone API needs a token**, kept in `~/.config/lumo/serve.token`. On first run Lumo writes a random 128-bit token with owner-only permissions (`0600`). Tokens are compared in constant time.
+- **The remote URL is end-to-end encrypted.** OpenTunnel is a blind TLS tunnel: TLS ends inside `lumo-rune` on your laptop, so the relay never sees requests, the token or the certificate's private key. The route name is random.
+- **Treat the token like an SSH key.** Anyone holding it can do what you can do from the phone: read files, run agents, push code. Rotate it by deleting the file and restarting `serve`.
+- **No secrets in this repository.** Credentials come from your own machine: `gh`, OpenCode's provider keys and the token file.
+
+## Develop
+
+```sh
+cargo build --release && ./target/release/lumo-rune
+cargo test
+./scripts/install.sh        # cargo install into ~/.cargo/bin and refresh the launcher
+```
+
+Code map and conventions: [`AGENTS.md`](AGENTS.md) (desktop) and [`ios/AGENTS.md`](ios/AGENTS.md) (iPhone).
+
+## License
+
+[Apache-2.0](LICENSE)

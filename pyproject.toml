@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lumo-rune"
+version = "0.1.0"
+description = "Channels, OpenCode agents, git worktrees and PRs on your laptop: a native Linux app with an iPhone companion."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.8"
+keywords = ["opencode", "agents", "git", "worktrees", "desktop", "iphone", "rust"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: X11 Applications",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Repository = "https://github.com/santhoshkammari/lumo-rune"
+
+# Ships the compiled `lumo-rune` binary as the package's command, the way ruff and uv do.
+[tool.maturin]
+bindings = "bin"
+strip = true

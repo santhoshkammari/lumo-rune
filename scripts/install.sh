@@ -12,7 +12,7 @@ if [ ! -x "$binary" ]; then
     exit 1
 fi
 
-# build.rs rewrote the desktop entry and icon; refresh the desktop database too.
+# The app registers its own launcher on start; refresh the desktop database for it.
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 fi

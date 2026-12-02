@@ -7,13 +7,13 @@ Use `./scripts/dev.sh` for edits. It does an incremental debug build (no LTO) an
 
 Use `./scripts/install.sh` only for the final install, then again after every accepted change. The
 release profile has `lto = "thin"` and `codegen-units = 1`, so a full release build takes 4-7 minutes.
-The desktop entry runs `~/.cargo/bin/lumo-rune`; a stale binary there is the usual reason the UI
+The desktop entry runs whichever `lumo-rune` binary was launched last (it re-points itself on start); a stale binary there is the usual reason the UI
 keeps showing old data.
 
 Run the debug build from a terminal with:
 
 ```bash
-cd /home/ntlpt24/Master/Projects/lumo-rune
+cd lumo-rune   # the repo root
 pkill -x lumo-rune 2>/dev/null
 ./target/debug/lumo-rune
 ```

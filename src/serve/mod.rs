@@ -135,7 +135,25 @@ fn route_name() -> String {
             ^ (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15);
         bytes = n.to_le_bytes();
     }
-    format!("lumo-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!("lumo-{}", hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A new server token: 128 random bits. There is no fallback; a guessable token would hand
+/// the laptop to anyone who can reach the port.
+fn new_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|e| format!("no randomness for a token: {e}"))?;
+    Ok(hex(&bytes))
+}
+
+/// Compares in time independent of where the strings differ.
+fn same_token(given: Option<&str>, token: &str) -> bool {
+    let Some(given) = given else { return false };
+    given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 fn public_url(route: &str, hostname: &str) -> String {
@@ -235,7 +253,6 @@ pub fn run(remote: bool) {
     }
 }
 
-const DEFAULT_TOKEN: &str = "123";
 
 fn token_path() -> PathBuf {
     projects::config_path().with_file_name("serve.token")
@@ -249,12 +266,14 @@ fn load_or_create_token() -> Result<String, String> {
             return Ok(t);
         }
     }
-    // A short default so the phone only needs the URL; put your own in serve.token to change it.
-    let token = DEFAULT_TOKEN.to_string();
+    let token = new_token()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, &token).map_err(|e| e.to_string())?;
+    // Owner-only: the token is the key to every repo, file and agent on this laptop.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
+    f.write_all(token.as_bytes()).map_err(|e| e.to_string())?;
     Ok(token)
 }
 
@@ -265,7 +284,7 @@ fn handle(stream: TcpStream, token: &str) {
     let response = match read_head(&stream) {
         // Authenticate after headers but before reading the body: an unauthenticated caller
         // cannot make us allocate or block on up to 256 KB of untrusted data.
-        Ok((head, _)) if head.token.as_deref() != Some(token) => Response::error(401, "bad token"),
+        Ok((head, _)) if !same_token(head.token.as_deref(), token) => Response::error(401, "bad token"),
         Ok((head, reader)) => match read_body(reader, head.length) {
             Ok(body) => {
                 let req = Request { method: head.method, path: head.path, query: head.query, body };
@@ -484,6 +503,13 @@ mod tests {
         assert_eq!(route.len(), 21);
         assert!(route[5..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
         assert!(valid_route(&route) && !valid_route("lumo-xyz") && !valid_route(""));
+        assert!(same_token(Some("abc"), "abc"));
+        assert!(!same_token(Some("abd"), "abc"));
+        assert!(!same_token(Some("ab"), "abc"));
+        assert!(!same_token(None, "abc"));
+        let t = new_token().unwrap();
+        assert!(t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t, new_token().unwrap());
         assert_eq!(public_url(&route, "abc.opentunnel.xyz"), format!("https://{route}.abc.opentunnel.xyz"));
     }
 

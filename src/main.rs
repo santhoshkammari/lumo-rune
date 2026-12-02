@@ -5,6 +5,7 @@
 mod access;
 mod agents;
 mod chat;
+mod launcher;
 mod uploads;
 mod composer_mode;
 mod chat_keys;
@@ -1173,6 +1174,16 @@ fn finish(result: Result<String, String>) -> ! {
     }
 }
 
+const HELP: &str = "lumo-rune: channels, agents, code and PRs on your laptop, with an iPhone app.
+
+usage:
+  lumo-rune [repo]          open the desktop app
+  lumo-rune serve           API for the iPhone on port 7744 (same network)
+  lumo-rune serve --remote  the same, plus a public HTTPS URL for the iPhone from anywhere
+  lumo-rune --version
+
+The iPhone token is in ~/.config/lumo/serve.token.";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -1187,8 +1198,17 @@ fn main() {
             finish(tools::run_cli(args.get(2).map(String::as_str).unwrap_or(""), &input));
         }
         Some("turn") => finish(tools::run_turn_cli(&args[2..])),
+        Some("--version" | "-V") => {
+            println!("lumo-rune {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{HELP}");
+            return;
+        }
         _ => {}
     }
+    launcher::register();
     rune::run(AppSpec::<State> {
         on_key: Some(on_key),
         setup: Some(setup),

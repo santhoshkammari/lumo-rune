@@ -46,9 +46,19 @@ impl TurnDeps {
     }
 }
 
-/// The workspace root: `LUMO_WORKSPACE`, else `$HOME/Master/Projects/workspace`.
+/// The workspace root (default agent folder, Dash file, board): `LUMO_WORKSPACE`, else the
+/// original `$HOME/Master/Projects/workspace` when it exists, else `$HOME/lumo`.
 pub fn workspace() -> PathBuf {
-    env_path("LUMO_WORKSPACE", dirs_home().join("Master/Projects/workspace"))
+    if let Some(p) = std::env::var_os("LUMO_WORKSPACE") {
+        return PathBuf::from(p);
+    }
+    let legacy = dirs_home().join("Master/Projects/workspace");
+    if legacy.is_dir() {
+        return legacy;
+    }
+    let fresh = dirs_home().join("lumo");
+    let _ = std::fs::create_dir_all(&fresh);
+    fresh
 }
 
 static WORKSPACE_STR: OnceLock<String> = OnceLock::new();
@@ -76,8 +86,51 @@ impl From<WorkspaceRoot> for String {
     fn from(_: WorkspaceRoot) -> Self { workspace_str().to_string() }
 }
 
+/// The channels/DMs database: `BOARD_DB`, else the ws-vision board when that service set one
+/// up, else `board.db` in the workspace (created with its schema on first open).
 pub fn board_db() -> PathBuf {
-    std::env::var_os("BOARD_DB").map(PathBuf::from).unwrap_or_else(|| workspace().join("ws-vision/.run/board.db"))
+    if let Some(p) = std::env::var_os("BOARD_DB") {
+        return PathBuf::from(p);
+    }
+    let ws = workspace();
+    let vision = ws.join("ws-vision/.run");
+    if vision.is_dir() { vision.join("board.db") } else { ws.join("board.db") }
+}
+
+/// The board schema, as ws-vision creates it. Every statement is a no-op on an existing board.
+const BOARD_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS members (
+  handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '',
+  model TEXT DEFAULT '', directory TEXT DEFAULT '', session_id TEXT DEFAULT '',
+  created_by TEXT DEFAULT '', hidden INTEGER DEFAULT 0, color TEXT DEFAULT '', created_at REAL,
+  role TEXT DEFAULT 'worker', agent TEXT DEFAULT '', effort TEXT DEFAULT '', permission TEXT DEFAULT '', tools_off TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, topic TEXT DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'channel', created_by TEXT DEFAULT '', created_at REAL, archived_at REAL);
+CREATE TABLE IF NOT EXISTS channel_members (channel_id INTEGER, handle TEXT, PRIMARY KEY (channel_id, handle));
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL,
+  body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT,
+  created_at REAL, UNIQUE (author, request_id));
+CREATE INDEX IF NOT EXISTS messages_channel ON messages (channel_id, id);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, id);
+CREATE TABLE IF NOT EXISTS reactions (message_id INTEGER, handle TEXT, emoji TEXT, PRIMARY KEY (message_id, handle, emoji));
+CREATE TABLE IF NOT EXISTS reads (handle TEXT, channel_id INTEGER, last_read INTEGER, PRIMARY KEY (handle, channel_id));
+CREATE TABLE IF NOT EXISTS agent_sessions (handle TEXT, channel_id INTEGER, session_id TEXT NOT NULL, PRIMARY KEY (handle, channel_id));
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// A brand-new board: the schema, the human, and a #general channel to start in.
+fn create_board(db: &Path) -> rusqlite::Result<()> {
+    if let Some(dir) = db.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let c = Connection::open(db)?;
+    c.execute_batch(BOARD_SCHEMA)?;
+    c.execute("INSERT OR IGNORE INTO members (handle, kind, display, created_at) VALUES (?1, 'human', 'You', ?2)", params![HUMAN, now()])?;
+    c.execute("INSERT OR IGNORE INTO channels (name, topic, created_by, created_at) VALUES ('general', 'Talk to your agents here', ?1, ?2)", params![HUMAN, now()])?;
+    c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) SELECT id, ?1 FROM channels WHERE name = 'general'", params![HUMAN])?;
+    Ok(())
 }
 
 pub(crate) fn opencode_db() -> PathBuf {
@@ -154,6 +207,10 @@ pub struct Board {
 }
 
 pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
+    // Only a board that does not exist yet is created; tests and ws-vision bring their own.
+    if !db.exists() {
+        create_board(db)?;
+    }
     let c = Connection::open(db)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     // Per-agent OpenCode agent and effort arrived after the board schema; add them in place.
@@ -1039,6 +1096,23 @@ pub fn compact(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_missing_board_is_created_ready_to_use() {
+        let dir = std::env::temp_dir().join(format!("lumo-newboard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("nested/board.db");
+        let c = open_at(&db).unwrap();
+        let general: i64 = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).unwrap();
+        let human: String = c.query_row("SELECT kind FROM members WHERE handle = ?1", [HUMAN], |r| r.get(0)).unwrap();
+        assert_eq!(human, "human");
+        drop(c);
+        post_at(&db, general, HUMAN, "hello").unwrap();
+        // Opening again keeps what is there.
+        let n: i64 = open_at(&db).unwrap().query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn follow_up_defaults_to_steer() {
         use opencode_kit::model::Delivery;
         assert_eq!(follow_up_of(None), Delivery::Steer);
@@ -1450,26 +1524,26 @@ mod more_tests {
              CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, thread_id INTEGER, author TEXT NOT NULL, body TEXT NOT NULL, mentions TEXT DEFAULT '[]', meta TEXT DEFAULT '{}', request_id TEXT, created_at REAL);
              CREATE TABLE members (handle TEXT PRIMARY KEY, kind TEXT NOT NULL, display TEXT NOT NULL, persona TEXT DEFAULT '', model TEXT DEFAULT '', directory TEXT DEFAULT '', hidden INTEGER DEFAULT 0);
-             INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('kiwi', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
+             INSERT INTO members (handle, kind, display) VALUES ('santhosh', 'human', 'S'), ('zz-kiwi-test', 'agent', 'Kiwi'), ('joker', 'agent', 'Joker');").unwrap();
         let empty = std::collections::HashMap::new();
         post_at(&db, 1, HUMAN, "good morning").unwrap();
         // Naming a colleague in prose is text, not a handoff: no turn starts for joker.
-        post_at(&db, 1, "joker", "@kiwi your take?").unwrap();
+        post_at(&db, 1, "joker", "@zz-kiwi-test your take?").unwrap();
         assert!(pending_wakes(&db, &empty, &[]).is_empty(), "agent messages never wake agents");
-        assert!(pending_wakes(&db, &empty, &[("kiwi".into(), 1)]).is_empty());
-        let human = post_at(&db, 1, HUMAN, "@kiwi get joker talking").unwrap();
-        assert_eq!(pending_wakes(&db, &empty, &[]), vec![("kiwi".to_string(), 1)]);
-        assert!(pending_wakes(&db, &empty, &[("kiwi".into(), 1)]).is_empty(), "a running agent is not woken twice");
+        assert!(pending_wakes(&db, &empty, &[("zz-kiwi-test".into(), 1)]).is_empty());
+        let human = post_at(&db, 1, HUMAN, "@zz-kiwi-test get joker talking").unwrap();
+        assert_eq!(pending_wakes(&db, &empty, &[]), vec![("zz-kiwi-test".to_string(), 1)]);
+        assert!(pending_wakes(&db, &empty, &[("zz-kiwi-test".into(), 1)]).is_empty(), "a running agent is not woken twice");
         let mut started = std::collections::HashMap::new();
-        started.insert(("kiwi".to_string(), 1), human);
+        started.insert(("zz-kiwi-test".to_string(), 1), human);
         assert!(pending_wakes(&db, &started, &[]).is_empty(), "a turn that began after the message has seen it");
         // An ask already ran the agents it names.
         assert!(pending_wakes(&db, &empty, &[]).len() == 1, "no turn on record: the human message is still owed an answer");
-        post_meta(&db, 1, HUMAN, "@kiwi run joker", r#"{"woken":["kiwi"]}"#).unwrap();
+        post_meta(&db, 1, HUMAN, "@zz-kiwi-test run joker", r#"{"woken":["zz-kiwi-test"]}"#).unwrap();
         assert!(pending_wakes(&db, &empty, &[]).is_empty(), "an ask already ran the agents it names");
         // No hop cap: a long agent thread cannot start one either.
         for i in 0..20 {
-            post_at(&db, 1, "joker", &format!("@kiwi {i}")).unwrap();
+            post_at(&db, 1, "joker", &format!("@zz-kiwi-test {i}")).unwrap();
         }
         assert!(pending_wakes(&db, &empty, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
