@@ -164,7 +164,7 @@ struct SlackHome: View {
             TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: "Limits"),
             TileCard(route: .fuel, symbol: "fuelpump", title: "Fuel", subtitle: counts.fuel.map(compact)),
             TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: counts.skills.map { Slackish.plural($0, "skill") }),
-            TileCard(route: .skills, symbol: "arrow.triangle.branch", title: "Flows", subtitle: counts.workflows.map { Slackish.plural($0, "flow") }),
+            TileCard(route: .automations, symbol: "clock.arrow.2.circlepath", title: "Auto", subtitle: counts.automations.map { "\($0) running" }),
         ]
         let rows = stride(from: 0, to: cards.count, by: 4).map { Array(cards[$0..<min($0 + 4, cards.count)]) }
         return VStack(spacing: 10) {
@@ -300,10 +300,10 @@ struct HomeCounts: Equatable, Sendable {
     var tasks: Int?
     var prs: Int?
     var changes: Int?
-    /// Last 24 hours of tokens, for the Usage tile.
+    /// Last 24 hours of tokens, for the Fuel tile.
     var fuel: Int?
     var skills: Int?
-    var workflows: Int?
+    var automations: Int?
 
     @MainActor static func load(_ model: AppModel) async -> HomeCounts {
         let lumo = model.lumo, repo = model.repo
@@ -313,13 +313,14 @@ struct HomeCounts: Equatable, Sendable {
         async let changes: [Change]? = repo.isEmpty ? nil : try? lumo.get("/api/changes", ["repo": repo, "tree": repo])
         async let fuel: Fuel? = try? lumo.get("/api/fuel", ["hours": "24"])
         async let skills: [Skill]? = try? lumo.get("/api/skills")
+        async let automations: [Automation]? = try? lumo.get("/api/automations")
         return HomeCounts(working: await sessions?.count { $0.status == "working" },
                           tasks: await tasks?.count,
                           prs: await prs?.count { $0.status == "open" },
                           changes: await changes?.count,
                           fuel: await fuel?.tokens,
-                          skills: await skills?.filter { !$0.workflow }.count,
-                          workflows: await skills?.filter { $0.workflow }.count)
+                          skills: await skills?.count,
+                          automations: await automations?.filter { $0.status == "active" }.count)
     }
 }
 
