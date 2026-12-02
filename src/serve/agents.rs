@@ -32,21 +32,33 @@ fn working(s: &SessionInfo) -> bool {
     s.busy.is_some_and(|b| s.idle.is_none_or(|i| b > i))
 }
 
-fn status(s: &SessionInfo) -> &'static str {
+fn status(s: &SessionInfo, manual: &std::collections::HashSet<String>) -> &'static str {
     // NeedsInput wins even when the session is not busy: a permission/form prompt blocks it.
     if crate::agents::pending_has(&s.id) {
         "needs input"
     } else if working(s) {
         "working"
-    } else if s.idle.is_some_and(|i| s.viewed.is_none_or(|v| i > v)) {
+    } else if crate::seen::unread(s, manual) {
         "unread"
     } else {
         "idle"
     }
 }
 
-pub fn sessions() -> Response {
+pub fn sessions(req: &Request) -> Response {
     let server = server();
+    let archived = req.param("archived").is_some_and(|a| a == "1" || a == "true");
+    if archived {
+        let v = match server.read("/api/session?archived=true&limit=60") {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let out: Vec<Value> = parse_sessions(&v).into_iter()
+            .filter(|s| s.parent.is_none() && s.archived.is_some())
+            .map(|s| json!({ "id": s.id, "title": s.title, "directory": s.directory, "updated": s.updated, "status": "archived", "model": s.model.id, "agent": s.agent }))
+            .collect();
+        return Response::ok(json!(out));
+    }
     let v = match server.read("/api/session?limit=120") {
         Ok(v) => v,
         Err(e) => return err(e),
@@ -58,8 +70,9 @@ pub fn sessions() -> Response {
     // newest session stands in for the active one, so its prompts show NeedsInput too.
     let active = list.first().map(|s| s.id.as_str());
     crate::agents::refresh_pending(&server, &list, active);
+    let manual = crate::seen::manual();
     let out: Vec<Value> = list.iter()
-        .map(|s| json!({ "id": s.id, "title": s.title, "directory": s.directory, "updated": s.updated, "status": status(s), "model": s.model.id, "agent": s.agent }))
+        .map(|s| json!({ "id": s.id, "title": s.title, "directory": s.directory, "updated": s.updated, "status": status(s, &manual), "model": s.model.id, "agent": s.agent }))
         .collect();
     Response::ok(json!(out))
 }
@@ -114,7 +127,9 @@ pub fn messages(session: &str) -> Response {
 }
 
 pub fn prompt(session: &str, req: &Request) -> Result<Response, Response> {
-    server().send_prompt(session, &req.required("text")?).map_err(err)?;
+    // Mid-turn, the follow-up setting decides steer or queue, as in OpenCode Desktop.
+    let prompt = opencode_kit::prompt::Prompt { text: req.required("text")?, delivery: Some(crate::work::follow_up()), ..Default::default() };
+    server().send(session, &prompt).map_err(err)?;
     Ok(Response::done())
 }
 
@@ -137,4 +152,60 @@ pub fn catalog() -> Response {
         json!({ "id": id, "name": name, "provider": m.provider, "efforts": c.efforts.get(&id).cloned().unwrap_or_default() })
     }).collect();
     Response::ok(json!({ "agents": agents, "models": models }))
+}
+
+/// `GET /api/session/:id` answers `{"data": {...}}`; older servers sent the bare object.
+fn session_of(v: &Value) -> SessionInfo {
+    opencode_kit::model::parse_session(if v["data"].is_object() { &v["data"] } else { v })
+}
+
+fn info(id: &str) -> Result<(Server, SessionInfo), Response> {
+    let server = server();
+    let v = server.read(&format!("/api/session/{id}")).map_err(err)?;
+    let s = session_of(&v);
+    if s.id.is_empty() { return Err(Response::error(404, "no such session")) }
+    Ok((server, s))
+}
+
+/// Settings > Follow-up behavior for the phone: `{"followUp": "steer" | "queue"}`.
+pub fn follow_up() -> Response {
+    Response::ok(json!({ "followUp": crate::work::follow_up().as_str() }))
+}
+
+pub fn set_follow_up(req: &Request) -> Result<Response, Response> {
+    let d = crate::work::follow_up_of(Some(req.required("followUp")?.as_str()));
+    crate::work::set_follow_up(d).map_err(|e| Response::error(500, e))?;
+    Ok(follow_up())
+}
+
+/// The phone opened (or tapped "Mark as read" on) a session: OpenCode records the view.
+pub fn read(id: &str) -> Result<Response, Response> {
+    let (server, s) = info(id)?;
+    crate::seen::mark_read(&server, &s).map_err(|e| Response::error(502, e))?;
+    Ok(Response::ok(json!({ "ok": true })))
+}
+
+pub fn unread(id: &str) -> Result<Response, Response> {
+    // Only a session OpenCode knows can be flagged.
+    info(id)?;
+    crate::seen::set_manual(id, true).map_err(|e| Response::error(500, e))?;
+    Ok(Response::ok(json!({ "ok": true })))
+}
+
+pub fn archive(id: &str, on: bool) -> Result<Response, Response> {
+    crate::seen::archive(&server(), id, on).map_err(|e| { forget(); Response::error(502, e) })?;
+    Ok(Response::ok(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_session_reads_through_the_data_envelope() {
+        let wrapped = json!({ "data": { "id": "ses_1", "time": { "idle": 20, "viewed": 10 } } });
+        let s = session_of(&wrapped);
+        assert_eq!((s.id.as_str(), s.idle, s.viewed), ("ses_1", Some(20), Some(10)));
+        assert_eq!(session_of(&json!({ "id": "ses_2" })).id, "ses_2");
+    }
 }

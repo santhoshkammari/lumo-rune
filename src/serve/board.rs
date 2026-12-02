@@ -56,7 +56,12 @@ pub fn send(channel: i64, req: &Request) -> Result<Response, Response> {
     if !work::board_service_up() {
         // Same chain as the desktop composer: wake the agents the message addresses, then the
         // agents their replies tag.
-        work::start_turns(&work::targets(&board, &ch, &body), channel, &work::TurnDeps::production());
+        let deps = work::TurnDeps::production();
+        // Agents mid-turn get the message in that turn (steer or queue); the rest start one.
+        let fresh: Vec<String> = work::targets(&board, &ch, &body).into_iter()
+            .filter(|h| !work::deliver_live(h, channel, id, &body, &deps))
+            .collect();
+        work::start_turns(&fresh, channel, &deps);
     }
     Ok(Response::ok(json!({ "id": id })))
 }

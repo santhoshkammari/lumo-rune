@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What a session's status looks like everywhere in the app.
 enum SessionKind: String, CaseIterable {
-    case all, needsInput = "needs input", working, unread
+    case all, needsInput = "needs input", working, unread, archived
 
     var label: String {
         switch self {
@@ -10,6 +10,7 @@ enum SessionKind: String, CaseIterable {
         case .needsInput: "Needs you"
         case .working: "Working"
         case .unread: "Unread"
+        case .archived: "Archived"
         }
     }
 
@@ -19,6 +20,7 @@ enum SessionKind: String, CaseIterable {
         case .needsInput: "hand.raised"
         case .working: "bolt"
         case .unread: "envelope.badge"
+        case .archived: "archivebox"
         }
     }
 
@@ -27,7 +29,7 @@ enum SessionKind: String, CaseIterable {
         case .needsInput: .orange
         case .working: Slack.presence
         case .unread: Slack.link
-        case .all: Slack.muted
+        case .all, .archived: Slack.muted
         }
     }
 }
@@ -37,6 +39,7 @@ enum SessionKind: String, CaseIterable {
 struct AgentsView: View {
     @Environment(AppModel.self) private var model
     @State private var sessions: [Session] = []
+    @State private var archived: [Session] = []
     @State private var loaded = false
     @State private var error: String?
     @State private var filter = SessionKind.all
@@ -44,12 +47,18 @@ struct AgentsView: View {
     @State private var opened: Session?
     @State private var starting = false
 
-    private func count(_ k: SessionKind) -> Int { k == .all ? sessions.count : sessions.count { $0.status == k.rawValue } }
+    private func count(_ k: SessionKind) -> Int {
+        switch k {
+        case .all: sessions.count
+        case .archived: 0
+        default: sessions.count { $0.status == k.rawValue }
+        }
+    }
 
     /// Sessions that need you come first, then the newest.
     private var shown: [Session] {
-        sessions
-            .filter { filter == .all || $0.status == filter.rawValue }
+        (filter == .archived ? archived : sessions)
+            .filter { filter == .all || filter == .archived || $0.status == filter.rawValue }
             .filter { Slackish.matches(query, $0.title, $0.directory, $0.agent, $0.model) }
             .sorted { ($0.status == "needs input" ? 1 : 0, $0.updated) > ($1.status == "needs input" ? 1 : 0, $1.updated) }
     }
@@ -64,18 +73,36 @@ struct AgentsView: View {
                     .listRowBackground(Slack.background)
                     .listRowSeparatorTint(Slack.line)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .swipeActions(edge: .leading) {
+                        if s.status == "unread" {
+                            Button("Read", systemImage: "checkmark") { Task { await mark(s, "read") } }.tint(Slack.presence)
+                        } else if s.status == "idle" {
+                            Button("Unread", systemImage: "envelope.badge") { Task { await mark(s, "unread") } }.tint(Slack.link)
+                        }
+                    }
                     .swipeActions(edge: .trailing) {
                         if s.status == "working" {
                             Button("Stop", systemImage: "stop.fill", role: .destructive) { Task { await stop(s) } }
+                        } else if s.status == "archived" {
+                            Button("Unarchive", systemImage: "tray.and.arrow.up") { Task { await mark(s, "unarchive") } }.tint(Slack.link)
+                        } else {
+                            Button("Archive", systemImage: "archivebox") { Task { await mark(s, "archive") } }.tint(.gray)
                         }
                     }
                     .contextMenu {
                         Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = s.title }
+                        if s.status == "unread" { Button("Mark as read", systemImage: "checkmark") { Task { await mark(s, "read") } } }
+                        if s.status == "idle" { Button("Mark as unread", systemImage: "envelope.badge") { Task { await mark(s, "unread") } } }
+                        if s.status == "archived" {
+                            Button("Unarchive", systemImage: "tray.and.arrow.up") { Task { await mark(s, "unarchive") } }
+                        } else if s.status != "working" {
+                            Button("Archive", systemImage: "archivebox") { Task { await mark(s, "archive") } }
+                        }
                         if s.status == "working" { Button("Stop", systemImage: "stop.fill", role: .destructive) { Task { await stop(s) } } }
                     }
             }
             if loaded && list.isEmpty {
-                ContentUnavailableView(filter == .needsInput ? "Nothing needs you" : "No sessions",
+                ContentUnavailableView(filter == .needsInput ? "Nothing needs you" : filter == .archived ? "Nothing archived" : "No sessions",
                                        systemImage: "bolt.horizontal.circle",
                                        description: Text(filter == .all ? "Tap + to start an agent on a repo." : "Try another filter."))
                     .listRowBackground(Slack.background).listRowSeparator(.hidden)
@@ -117,6 +144,7 @@ struct AgentsView: View {
                     let n = count(k)
                     SlackChip(title: k != .all && n > 0 ? "\(k.label) \(n)" : k.label, symbol: k.symbol, on: filter == k) {
                         withAnimation(.snappy) { filter = k }
+                        if k == .archived { Task { await load() } }
                     }
                 }
             }
@@ -131,10 +159,25 @@ struct AgentsView: View {
         do {
             let fresh: [Session] = try await model.lumo.get("/api/sessions")
             if fresh != sessions { sessions = fresh }
+            if filter == .archived {
+                let old: [Session] = try await model.lumo.get("/api/sessions", ["archived": "1"])
+                if old != archived { archived = old }
+            }
             loaded = true
             if error != nil { error = nil }
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    /// read / unread / archive / unarchive, all kept by OpenCode (and Lumo's shared unread flag),
+    /// so the desktop shows the same state.
+    private func mark(_ s: Session, _ op: String) async {
+        do { try await model.lumo.run("/api/sessions/\(s.id)/\(op)") } catch { self.error = error.localizedDescription }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        await load()
+        if op == "unarchive" || filter == .archived {
+            archived = (try? await model.lumo.get("/api/sessions", ["archived": "1"])) ?? archived
         }
     }
 
@@ -151,7 +194,7 @@ struct SessionRow: View {
 
     var body: some View {
         let repo = (session.directory as NSString).lastPathComponent
-        let kind = SessionKind(rawValue: session.status)
+        let kind = SessionKind(rawValue: session.status).flatMap { $0 == .archived ? nil : $0 }
         HStack(alignment: .top, spacing: 12) {
             Avatar(name: repo, size: 44)
                 .overlay(alignment: .bottomTrailing) {
@@ -178,6 +221,9 @@ struct SessionRow: View {
                         Text(kind == .needsInput ? "Waiting for your answer" : kind == .working ? "Working…" : "New reply")
                     }
                     .font(.footnote.weight(.semibold)).foregroundStyle(kind.color)
+                } else if session.status == "idle" {
+                    Label("Done · read", systemImage: "checkmark")
+                        .font(.footnote).foregroundStyle(Slack.muted)
                 }
             }
         }
@@ -195,7 +241,9 @@ struct SessionView: View {
     @State private var working = false
     @State private var error: String?
     @State private var draft = ""
+    @State private var reported = false
     @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var phase
 
     private var agent: String { session.agent.isEmpty ? "build" : session.agent }
     private var repo: String { (session.directory as NSString).lastPathComponent }
@@ -246,6 +294,11 @@ struct SessionView: View {
                                     body: body.isEmpty ? "…" : body, at: at, replies: 0)
             }
             if fresh != messages { messages = fresh }
+            // Seen, as OpenCode Desktop counts it: opened, and again each time a turn finishes
+            // while this screen is up and the app is in front.
+            if !t.working && (!reported || working) && phase == .active {
+                reported = (try? await model.lumo.run("/api/sessions/\(session.id)/read")) != nil
+            }
             if working != t.working { working = t.working }
             loaded = true
             if error != nil { error = nil }

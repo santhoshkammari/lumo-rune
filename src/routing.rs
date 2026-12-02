@@ -328,6 +328,15 @@ pub struct RoutingState {
     pub mode: Mode,
 }
 
+impl FollowUp {
+    pub fn of(d: opencode_kit::model::Delivery) -> Self {
+        match d {
+            opencode_kit::model::Delivery::Queue => FollowUp::Queue,
+            opencode_kit::model::Delivery::Steer => FollowUp::Steer,
+        }
+    }
+}
+
 impl RoutingState {
     pub fn new() -> Self { Self::default() }
 

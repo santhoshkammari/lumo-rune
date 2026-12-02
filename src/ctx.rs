@@ -8,6 +8,12 @@ use rune::{El, PointerPress, Tx};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, glyphs};
 use rune::TextEdit;
 
+static ARCHIVE: rune::Icon = rune::Icon {
+    name: "lumo-archive",
+    view: 16.0,
+    body: r#"<path d="M2.5 5.5V13.5H13.5V5.5M2.5 5.5H1.5V2.5H14.5V5.5H13.5M2.5 5.5H13.5M6.5 7.5H9.5" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
 use crate::space::{Space, Tab};
 use crate::{Pane, State, prs};
 
@@ -243,7 +249,8 @@ fn session_items(s: &State, id: &str, open_sub: Option<&'static str>) -> Vec<Men
     let export = id.to_string();
     let commit = id.to_string();
     let folder = info.directory.clone();
-    let mark_label = if s.oc.unread.contains(id) { "Mark as read" } else { "Mark as unread" };
+    let mark_label = if s.oc.is_unread(id) { "Mark as read" } else { "Mark as unread" };
+    let archive = id.to_string();
     let mut items = vec![
         act("Open", &glyphs::FOLDER_OPEN, move |s| {
             s.oc.open(&open);
@@ -261,6 +268,7 @@ fn session_items(s: &State, id: &str, open_sub: Option<&'static str>) -> Vec<Men
 
 
         act(mark_label, &glyphs::CHECK, move |s| s.oc.toggle_unread(&mark)),
+        act("Archive", &ARCHIVE, move |s| s.oc.act(&archive, crate::agents::SessionAction::Archive(archive.clone()))),
         sub(s, "Copy", copy_entries),
         act("Export…", &glyphs::FILE, move |s| {
             s.oc.act(&export, crate::agents::SessionAction::Export);

@@ -438,7 +438,13 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("POST", ["api", "github", kind, n, "comments"]) => code::github_comment(req, kind, id(n)? as u32)?,
 
         // OpenCode sessions
-        ("GET", ["api", "sessions"]) => agents::sessions(),
+        ("GET", ["api", "sessions"]) => agents::sessions(req),
+        ("GET", ["api", "settings", "follow-up"]) => agents::follow_up(),
+        ("POST", ["api", "settings", "follow-up"]) => agents::set_follow_up(req)?,
+        ("POST", ["api", "sessions", s, "read"]) => agents::read(s)?,
+        ("POST", ["api", "sessions", s, "unread"]) => agents::unread(s)?,
+        ("POST", ["api", "sessions", s, "archive"]) => agents::archive(s, true)?,
+        ("POST", ["api", "sessions", s, "unarchive"]) => agents::archive(s, false)?,
         ("POST", ["api", "sessions"]) => agents::create(req)?,
         ("GET", ["api", "sessions", s, "messages"]) => agents::messages(s),
         ("POST", ["api", "sessions", s, "prompt"]) => agents::prompt(s, req)?,

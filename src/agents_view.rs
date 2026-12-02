@@ -513,7 +513,12 @@ pub(super) fn sessions(s: &State, k: &Kit) -> El {
         let detail = format!("{}  ·  {}", folder(&info.directory), st.label());
         body = body.child(text(detail).font(k.ty.small).color(k.c.text_muted));
         let mut r = row().w_full().gap(8.0).px(10.0).py(7.0).center_y().radius(k.radius.md)
-            .child(dot(status_color(st, k)))
+            // A finished turn someone has seen gets a tick, so "done and read" is visible.
+            .child(if st == Status::Idle && info.idle.is_some() {
+                icon(&glyphs::CHECK, 12.0).color(green())
+            } else {
+                dot(status_color(st, k))
+            })
             .child(body)
             .on_press(move |s: &mut State| s.oc.open(&id))
             .key(format!("oc-{}", info.id));

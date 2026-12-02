@@ -336,11 +336,18 @@ pub fn send_talk(req: &Request) -> Result<Response, Response> {
     // Same in-flight guard as the desktop and the chat handler: a second send for an agent
     // already answering this conversation is rejected before any side effect (GitHub comment,
     // conversation append or model call).
+    // An agent already answering gets the message in that turn (steer or queue) instead.
     let mut locks = Vec::new();
+    let mut live = Vec::new();
     for agent in &agents {
         match crate::work::TalkLock::take(&store, &key, &agent.handle) {
-            Some(lock) => locks.push(lock),
-            None => return Err(Response::error(409, format!("@{} is already answering", agent.handle))),
+            Some(lock) => locks.push((agent.clone(), lock)),
+            None => live.push(agent.handle.clone()),
+        }
+    }
+    for handle in &live {
+        if !convo::deliver_live(&store, &key, handle, &body) {
+            return Err(Response::error(409, format!("@{handle} is already answering")));
         }
     }
     let github = match kind.as_str() {
@@ -353,7 +360,7 @@ pub fn send_talk(req: &Request) -> Result<Response, Response> {
     }
     let notes = convo::add(&store, &key, crate::work::HUMAN, &body).map_err(fail)?;
     let (context, dir) = talk_context(req, &repo, &kind, n);
-    for (agent, lock) in agents.into_iter().zip(locks) {
+    for (agent, lock) in locks {
         let (store, key, context, dir, github) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
         std::thread::spawn(move || {
             let _lock = lock;

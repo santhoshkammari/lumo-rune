@@ -138,7 +138,7 @@ fn tiles(s: &State, k: &Kit) -> El {
         .fold(None::<f64>, |a, p| Some(a.map_or(p, |a| a.max(p))));
     let today = ws.tasks.iter().filter(|t| t.kind == "today").count();
     row().w_full().gap(4.0).py(4.0).border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(tile("sessions", &ROBOT, 150.0, working.to_string(), "Sessions", format!("{} total", s.oc.list.len()), k, |s| go(s, Space::Agents)))
+        .child(tile("sessions", &ROBOT, 150.0, working.to_string(), "Agents", format!("{} total", s.oc.list.len()), k, |s| go(s, Space::Agents)))
         .child(tile("todos", &CHECKS, 250.0, ws.tasks.len().to_string(), "To-dos", format!("{today} due today"), k, |s| s.ws.go(Space::Dash)))
         .child(tile("prs", &BRANCH, 300.0, open_prs.to_string(), "Pull requests", "open".into(), k, |s| {
             s.ws.go(Space::Code);

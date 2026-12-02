@@ -71,11 +71,13 @@ struct MembersView: View {
     @State private var opened: Channel?
     @State private var opening: String?
     @State private var error: String?
+    @State private var followUp = "steer"
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let error { ErrorPill(text: error).padding(.horizontal) }
+                followUpPicker
                 ForEach(model.agents) { m in
                     HStack(spacing: 0) {
                         Button { Task { await open(m.handle) } } label: { AgentRow(member: m, busy: opening == m.handle) }
@@ -479,4 +481,32 @@ struct FuelBody: View {
 func compact(_ n: Int) -> String {
     // en_GB so big counts read 1.2M / 3.4B, never lakh or crore from an Indian phone locale.
     n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(Locale(identifier: "en_GB")))
+}
+
+
+/// What a message to a busy agent does, on every surface: OpenCode's steer (default) or queue.
+private struct FollowUp: Decodable { let followUp: String }
+
+extension MembersView {
+    var followUpPicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("When an agent is busy").font(.caption.weight(.semibold)).foregroundStyle(Slack.muted)
+            Picker("When an agent is busy", selection: Binding(get: { followUp }, set: { v in Task { await setFollowUp(v) } })) {
+                Text("Steer").tag("steer")
+                Text("Queue").tag("queue")
+            }
+            .pickerStyle(.segmented)
+            Text(followUp == "queue" ? "Your message waits and runs as the next turn." : "Your message joins the turn it is running, at its next step.")
+                .font(.caption).foregroundStyle(Slack.muted)
+        }
+        .padding(.horizontal).padding(.vertical, 10)
+        .task { if let f: FollowUp = try? await model.lumo.get("/api/settings/follow-up") { followUp = f.followUp } }
+    }
+
+    func setFollowUp(_ v: String) async {
+        do {
+            let f: FollowUp = try await model.lumo.post("/api/settings/follow-up", ["followUp": v])
+            followUp = f.followUp
+        } catch { self.error = error.localizedDescription }
+    }
 }

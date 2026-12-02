@@ -27,6 +27,7 @@ mod reply_image;
 mod rich;
 mod media;
 mod serve;
+mod seen;
 mod session;
 mod space;
 mod suggest;
@@ -856,6 +857,19 @@ impl State {
         }
         let key = self.talk_key.clone();
         self.talk_draft.clear();
+        // Every agent it tags is mid-turn here: hand it to their running turns (steer or queue)
+        // and record it; spawn_talk skips agents that are already answering.
+        let tagged: Vec<String> = work::mentions(&body).into_iter()
+            .filter(|h| self.ws.board.members.iter().any(|m| m.kind == "agent" && &m.handle == h)).collect();
+        let store = self.talk_store();
+        if !self.talk_stopping.contains(&key) && !tagged.is_empty()
+            && tagged.iter().all(|h| self.ws.talking.contains(&(key.clone(), h.clone())))
+            && tagged.iter().all(|h| convo::deliver_live(&store, &key, h, &body))
+        {
+            self.post_talk_body(pane, body);
+            self.status = "Sent to the running agent".into();
+            return;
+        }
         if self.talk_busy() || self.talk_stopping.contains(&key) {
             self.talk_queue.push((key, body));
             self.status = "Queued until the current reply finishes".into();

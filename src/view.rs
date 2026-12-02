@@ -1468,6 +1468,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .accepts_files(|path| !session_view::images::drag::is_own(path))
         .on_drop_hover(crate::dropzone::hover)
         .on_window_focus(|s: &mut State, focused, tx: &mut Tx| {
+            s.oc.window_focused = focused;
             if !focused {
                 crate::dropzone::cancel(s, tx);
             }

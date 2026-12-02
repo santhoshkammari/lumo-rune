@@ -146,7 +146,42 @@ pub fn ask_fresh(store: &Path, key: &str, agent: &work::Member, dir: &Path, cont
     turn(store, key, agent, dir, context, true)
 }
 
+/// Held while an agent's turn runs in a conversation, across the desktop and the phone server.
+fn turn_lock_path(store: &Path, key: &str, handle: &str) -> PathBuf {
+    store.join(format!("{key}|{handle}.turn"))
+}
+
+/// The human wrote `body` (already added to the notes) to `handle`, who is mid-turn in this
+/// conversation: send it into that turn's OpenCode session (steer or queue, Settings >
+/// Follow-up behavior). False when there is no running turn or session to take it; the caller
+/// then starts or queues a turn as before.
+pub fn deliver_live(store: &Path, key: &str, handle: &str, body: &str) -> bool {
+    let lock = turn_lock_path(store, key, handle);
+    if !work::lock_live(&lock) {
+        return false;
+    }
+    let Some(session) = sessions(store)[&format!("{key}|{handle}")].as_str().map(String::from) else { return false };
+    if !work::steer_into(&session, body) {
+        return false;
+    }
+    // The turn may have ended just before the send: follow the session here instead.
+    if !work::lock_live(&lock) {
+        let (store, key, handle) = (store.to_path_buf(), key.to_string(), handle.to_string());
+        std::thread::spawn(move || {
+            if let Some(_lock) = work::TurnLock::take_at(turn_lock_path(&store, &key, &handle)) {
+                work::follow_session(&session, None, |text| { let _ = add(&store, &key, &handle, text); });
+            }
+        });
+    }
+    true
+}
+
 fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str, fresh: bool) -> Result<String, String> {
+    let _ = std::fs::create_dir_all(store);
+    // A fresh thread session is its own conversation; only a kept session takes live messages.
+    let _turn = if fresh { None } else {
+        Some(work::TurnLock::take_at(turn_lock_path(store, key, &agent.handle)).ok_or_else(|| work::BUSY.to_string())?)
+    };
     let notes = load(store, key);
     let mut all = sessions(store);
     let skey = format!("{key}|{}", agent.handle);
@@ -176,7 +211,12 @@ fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str
         let _ = std::fs::write(store.join("sessions.json"), all.to_string());
     }
     let body = if reply.trim().is_empty() { "(no reply)".to_string() } else { reply.trim().to_string() };
+    let seen = (!fresh && !sid.is_empty()).then(|| work::newest_reply(&sid)).flatten();
     add(store, key, &agent.handle, &body)?;
+    // Messages steered in as the run ended, or queued behind it, answer after `run` returns.
+    if !fresh && !sid.is_empty() && seen.is_some() {
+        work::follow_session(&sid, seen, |text| { let _ = add(store, key, &agent.handle, text); });
+    }
     Ok(body)
 }
 

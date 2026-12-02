@@ -30,6 +30,9 @@ pub struct TurnDeps {
     pub board_db: PathBuf,
     pub opencode: PathBuf,
     pub workspace: PathBuf,
+    /// Follow the agent's OpenCode session after `opencode run` returns, so replies to messages
+    /// steered or queued into it reach the channel. Off in tests, which have no server.
+    pub follow: bool,
 }
 
 impl TurnDeps {
@@ -38,6 +41,7 @@ impl TurnDeps {
             board_db: board_db(),
             opencode: opencode_bin(),
             workspace: workspace(),
+            follow: true,
         }
     }
 }
@@ -429,10 +433,11 @@ pub fn addressed_since(db: &Path, handle: &str, channel: i64, since: i64) -> boo
     let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
         .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
     let agents: Vec<&str> = agents.iter().map(String::as_str).collect();
-    let bodies: Vec<String> = c.prepare("SELECT body FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3")
-        .and_then(|mut st| st.query_map(params![channel, HUMAN, since], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
+    let bodies: Vec<(String, String)> = c.prepare("SELECT body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3")
+        .and_then(|mut st| st.query_map(params![channel, HUMAN, since], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.filter_map(Result::ok).collect()))
         .unwrap_or_default();
-    bodies.iter().any(|b| b.trim() != "/clear" && addressed(&agents, dm, b).iter().any(|a| a == handle))
+    // A message steered or queued into the running turn is already with the agent.
+    bodies.iter().any(|(b, meta)| b.trim() != "/clear" && !woken_in(meta).iter().any(|w| w == handle) && addressed(&agents, dm, b).iter().any(|a| a == handle))
 }
 
 /// [`run_agent`]'s error when the agent is already answering in that channel.
@@ -475,9 +480,7 @@ pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64
     for ch in channels {
         let Some((id, body, meta)) = newest_human(ch) else { continue };
         // An ask already ran the agents it names; waking them again would double the turn.
-        let woken: Vec<String> = serde_json::from_str::<serde_json::Value>(&meta).ok()
-            .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
-            .unwrap_or_default();
+        let woken = woken_in(&meta);
         for t in mentions(&body) {
             if woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
                 continue;
@@ -494,6 +497,170 @@ pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64
         }
     }
     out
+}
+
+/// The handles a message's `meta.woken` lists: agents that already have it.
+fn woken_in(meta: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(meta).ok()
+        .and_then(|m| m["woken"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+        .unwrap_or_default()
+}
+
+/// Adds `handle` to a message's `meta.woken`, keeping whatever else the meta holds.
+fn mark_woken(db: &Path, message: i64, handle: &str) -> Result<(), String> {
+    let c = open_at(db).map_err(|e| e.to_string())?;
+    let meta: String = c.query_row("SELECT COALESCE(meta, '{}') FROM messages WHERE id = ?1", [message], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let mut v: Value = serde_json::from_str(&meta).unwrap_or_else(|_| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    let mut list = woken_in(&meta);
+    if !list.iter().any(|h| h == handle) {
+        list.push(handle.to_string());
+    }
+    v["woken"] = serde_json::json!(list);
+    c.execute("UPDATE messages SET meta = ?1 WHERE id = ?2", params![v.to_string(), message]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Settings > Follow-up behavior: what a message to an agent that is mid-turn does. Steer (the
+/// default, as in OpenCode) hands it to the running turn at its next step; Queue runs it as the
+/// next turn once this one ends. Shared by every composer: channels, DMs, chat and Agents.
+pub const FOLLOW_UP_KEY: &str = "follow_up";
+
+pub fn follow_up() -> opencode_kit::model::Delivery {
+    follow_up_of(setting(FOLLOW_UP_KEY).as_deref())
+}
+
+pub fn follow_up_of(value: Option<&str>) -> opencode_kit::model::Delivery {
+    use opencode_kit::model::Delivery;
+    if value == Some("queue") { Delivery::Queue } else { Delivery::Steer }
+}
+
+pub fn set_follow_up(d: opencode_kit::model::Delivery) -> Result<(), String> {
+    set_setting(FOLLOW_UP_KEY, d.as_str())
+}
+
+fn local_server() -> opencode_kit::client::Server {
+    use opencode_kit::client::{Server, default_server};
+    opencode_kit::local_service::discover_local_server(&Server::new(&default_server()))
+}
+
+/// The human's message `message` tags `handle`, who is mid-turn in `channel`: send it into that
+/// turn's OpenCode session the way OpenCode Desktop does (`POST /session/:id/prompt` with
+/// `delivery` steer or queue) instead of making it wait for a second turn. Returns false when
+/// the agent is not mid-turn or the session refused it; the caller then starts a turn as usual.
+pub fn deliver_live(handle: &str, channel: i64, message: i64, body: &str, deps: &TurnDeps) -> bool {
+    if !deps.follow || !turn_busy(handle, channel) {
+        return false;
+    }
+    let Ok(c) = open_at(&deps.board_db) else { return false };
+    let Some(session) = c.query_row("SELECT session_id FROM agent_sessions WHERE handle = ?1 AND channel_id = ?2", params![handle, channel], |r| r.get::<_, String>(0)).ok() else { return false };
+    drop(c);
+    if !steer_into(&session, body) {
+        return false;
+    }
+    let _ = mark_woken(&deps.board_db, message, handle);
+    // The turn may have ended between the check and the send: then nobody is following the
+    // session, so follow it here until it is quiet.
+    if !turn_busy(handle, channel) {
+        let (h, d) = (handle.to_string(), deps.clone());
+        std::thread::spawn(move || {
+            if let Some(_lock) = TurnLock::take(&h, channel) {
+                follow_session(&session, None, |text| { let _ = post_at(&d.board_db, channel, &h, text); });
+            }
+        });
+    }
+    true
+}
+
+/// Sends the human's words into a session that is mid-turn, as OpenCode Desktop's composer does:
+/// `delivery` steer (picked up at the turn's next step) or queue (its own turn after this one),
+/// from Settings > Follow-up behavior.
+pub fn steer_into(session: &str, body: &str) -> bool {
+    let prompt = opencode_kit::prompt::Prompt {
+        text: format!("@{HUMAN}: {body}"),
+        delivery: Some(follow_up()),
+        ..Default::default()
+    };
+    local_server().send(session, &prompt).is_ok()
+}
+
+/// The newest finished reply in `session`: where [`follow_session`] starts counting.
+pub fn newest_reply(session: &str) -> Option<String> {
+    replies_after(&local_server(), session, None).and_then(|(_, n)| n)
+}
+
+/// Session is mid-execution: busy since it last went idle.
+fn session_busy(server: &opencode_kit::client::Server, session: &str) -> Option<bool> {
+    let v = server.read(&format!("/api/session/{session}")).ok()?;
+    let p = if v["data"].is_object() { &v["data"] } else { &v };
+    let (busy, idle) = (p["time"]["busy"].as_i64(), p["time"]["idle"].as_i64());
+    Some(busy.is_some_and(|b| idle.is_none_or(|i| b > i)))
+}
+
+/// Text of the assistant messages after `after` (all of them when None), and the newest
+/// finished assistant message id.
+fn replies_after(server: &opencode_kit::client::Server, session: &str, after: Option<&str>) -> Option<(String, Option<String>)> {
+    use opencode_kit::model::{Message, Part, parse_messages};
+    let v = server.read(&format!("/api/session/{session}/message?limit=60&order=desc")).ok()?;
+    let list = parse_messages(&v);
+    let newest = list.iter().rev().find_map(|m| match m {
+        Message::Assistant(a) if a.completed.is_some() => Some(a.id.clone()),
+        _ => None,
+    });
+    // Only text after a reply we know was posted: an unknown or missing marker posts nothing,
+    // never the whole history again.
+    let start = match after.and_then(|id| list.iter().position(|m| matches!(m, Message::Assistant(a) if a.id == id))) {
+        Some(i) => i + 1,
+        None => return Some((String::new(), newest)),
+    };
+    let mut text = vec![];
+    for m in &list[start..] {
+        if let Message::Assistant(a) = m {
+            for p in &a.parts {
+                if let Part::Text { text: t } = p {
+                    if !t.trim().is_empty() {
+                        text.push(t.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some((text.join("\n\n"), newest))
+}
+
+/// After `opencode run` returns: a steer that arrived as the turn ended, or a queued message,
+/// runs on in the session with no `run` to report it. Wait for the session to be quiet (idle
+/// twice, a second apart, so a queued prompt has its moment to start), post what it said, and
+/// repeat until nothing new comes. The caller holds the turn lock throughout, so messages sent
+/// meanwhile keep going into the session rather than starting a second turn.
+pub fn follow_session(session: &str, mut seen: Option<String>, mut post: impl FnMut(&str)) {
+    let server = local_server();
+    if seen.is_none() {
+        seen = replies_after(&server, session, None).and_then(|(_, newest)| newest);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4 * 3600);
+    loop {
+        let mut quiet = 0;
+        while quiet < 2 {
+            if std::time::Instant::now() > deadline {
+                return;
+            }
+            match session_busy(&server, session) {
+                Some(false) => quiet += 1,
+                Some(true) => quiet = 0,
+                None => return,
+            }
+            std::thread::sleep(Duration::from_millis(if quiet == 0 { 1500 } else { 1000 }));
+        }
+        let Some((text, newest)) = replies_after(&server, session, seen.as_deref()) else { return };
+        if newest == seen || text.trim().is_empty() {
+            return;
+        }
+        post(&text);
+        seen = newest;
+    }
 }
 
 /// A turn in flight for one agent in one channel, held across processes (the app and the
@@ -522,7 +689,11 @@ impl TurnLock {
 
     /// None while another live process holds this agent's turn in this channel.
     pub fn take(handle: &str, channel: i64) -> Option<Self> {
-        let path = Self::path(handle, channel);
+        Self::take_at(Self::path(handle, channel))
+    }
+
+    /// The same lock at any path: a conversation's agent turn uses one beside its notes.
+    pub fn take_at(path: PathBuf) -> Option<Self> {
         for _ in 0..2 {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
@@ -532,7 +703,7 @@ impl TurnLock {
                     let _ = f.flush();
                     return Some(Self(path));
                 }
-                Err(_) if turn_busy(handle, channel) => return None,
+                Err(_) if lock_live(&path) => return None,
                 // Only a dead holder's old lock is safe to clear.
                 Err(_) if stale_lock(&path) => { let _ = std::fs::remove_file(&path); }
                 Err(_) => return None,
@@ -550,7 +721,12 @@ impl Drop for TurnLock {
 
 /// True while a live process is running `handle`'s turn in `channel`.
 pub fn turn_busy(handle: &str, channel: i64) -> bool {
-    let pid = std::fs::read_to_string(TurnLock::path(handle, channel)).unwrap_or_default();
+    lock_live(&TurnLock::path(handle, channel))
+}
+
+/// True while the process named in the lock file at `path` is alive.
+pub fn lock_live(path: &Path) -> bool {
+    let pid = std::fs::read_to_string(path).unwrap_or_default();
     let pid = pid.trim();
     !pid.is_empty() && Path::new("/proc").join(pid).exists()
 }
@@ -675,10 +851,14 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     if crate::access::sync(&m)? {
         crate::access::reload_opencode();
     }
-    let (reply, sid) = opencode_turn(
+    let ran = opencode_turn(
         &dir, &m.model_ref(), &crate::access::run_as(&m), session.as_deref().or(pre_session.as_deref()),
         title.as_deref(), &prompt, &deps.opencode,
-    )?;
+    );
+    let (reply, sid) = ran?;
+    // The finished reply the run printed is the newest one now; anything after it is a
+    // follow-up the run did not wait for.
+    let seen = if deps.follow { newest_reply(&sid) } else { None };
     if session.is_none() && !sid.is_empty() {
         let _ = c.execute(
             "INSERT OR REPLACE INTO agent_sessions (handle, channel_id, session_id) VALUES (?1, ?2, ?3)",
@@ -688,6 +868,9 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     drop(c);
     let body = if reply.trim().is_empty() { "(no reply)".to_string() } else { reply.trim().to_string() };
     post_at(&deps.board_db, channel, handle, &body)?;
+    if deps.follow && !sid.is_empty() {
+        follow_session(&sid, seen, |text| { let _ = post_at(&deps.board_db, channel, handle, text); });
+    }
     Ok(body)
 }
 
@@ -855,6 +1038,37 @@ pub fn compact(n: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_up_defaults_to_steer() {
+        use opencode_kit::model::Delivery;
+        assert_eq!(follow_up_of(None), Delivery::Steer);
+        assert_eq!(follow_up_of(Some("steer")), Delivery::Steer);
+        assert_eq!(follow_up_of(Some("junk")), Delivery::Steer);
+        assert_eq!(follow_up_of(Some("queue")), Delivery::Queue);
+    }
+
+    #[test]
+    fn woken_reads_handles_and_tolerates_bad_meta() {
+        assert_eq!(woken_in(r#"{"woken":["kiwi","pr"],"x":1}"#), vec!["kiwi".to_string(), "pr".to_string()]);
+        assert!(woken_in("").is_empty());
+        assert!(woken_in("{}").is_empty());
+    }
+
+    #[test]
+    fn lock_live_needs_a_living_pid() {
+        let dir = std::env::temp_dir().join(format!("lumo-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.turn");
+        assert!(!lock_live(&path));
+        {
+            let _held = TurnLock::take_at(path.clone()).expect("free lock");
+            assert!(lock_live(&path));
+            assert!(TurnLock::take_at(path.clone()).is_none());
+        }
+        assert!(!lock_live(&path));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -946,7 +1160,7 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
         conn.execute("INSERT INTO channel_members (channel_id, handle) VALUES (1, 'testbot')", []).unwrap();
         conn.close().unwrap();
 
-        let deps = TurnDeps { board_db: db.clone(), opencode: bin.clone(), workspace: dir.clone() };
+        let deps = TurnDeps { board_db: db.clone(), opencode: bin.clone(), workspace: dir.clone(), follow: false };
         (dir, deps)
     }
 

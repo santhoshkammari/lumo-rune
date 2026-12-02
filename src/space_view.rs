@@ -658,6 +658,7 @@ fn agents_view(s: &State, k: &Kit) -> El {
             .on_select(move |s: &mut State, _| { s.oc.ensure_catalog(); s.ws.edit_agent(Some(mm.clone())) }).build(k).key(format!("ag-{}", m.handle)), crate::ctx::Target::Agent(m.handle.clone())));
     }
     let left = col().w(300.0).h_full().padding(12.0).gap(10.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(follow_up_picker(s, k))
         .child(Button::new("New agent").icon(&glyphs::PLUS).variant(ButtonVariant::Neutral).on_press(|s: &mut State| { s.oc.ensure_catalog(); s.ws.edit_agent(None) }).build(k).key("ag-new"))
         .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0));
     let form = if ws.agent.is_some() {
@@ -685,6 +686,28 @@ fn agents_view(s: &State, k: &Kit) -> El {
         col().w_full().h_full().center().child(empty("Taggable agents", "Pick an agent to edit it, or make a new one.", k))
     };
     row().grow(1.0).w_full().min_h(0.0).child(left).child(form.scroll(ScrollSpec::default()).grow(1.0).min_w(0.0))
+}
+
+/// Settings > Agents: what a message to an agent that is mid-turn does, everywhere (channels,
+/// DMs, chat, PR talk, Agents, the phone). OpenCode's own choice: steer by default.
+fn follow_up_picker(s: &State, k: &Kit) -> El {
+    use crate::routing::FollowUp;
+    use opencode_kit::model::Delivery;
+    let on = s.oc.routing.follow_up;
+    let set = |d: Delivery| move |s: &mut State| match work::set_follow_up(d) {
+        Ok(()) => s.oc.routing.follow_up = FollowUp::of(d),
+        Err(e) => s.status = e,
+    };
+    col().w_full().gap(6.0).pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(picker_label("When an agent is busy", k))
+        .child(row().gap(6.0)
+            .child(chip("Steer", "fu-steer".into(), on == FollowUp::Steer, k, set(Delivery::Steer)))
+            .child(chip("Queue", "fu-queue".into(), on == FollowUp::Queue, k, set(Delivery::Queue))))
+        .child(caption(if on == FollowUp::Steer {
+            "Your message joins the turn it is running, at its next step."
+        } else {
+            "Your message waits and runs as the next turn."
+        }, k).wrap())
 }
 
 fn picker_label(label: &str, k: &Kit) -> El {

@@ -408,6 +408,10 @@ impl Ws {
         }
         let me = Member { handle: "lumo".into(), kind: "agent".into(), display: "Lumo".into(), directory: work::WORKSPACE.into(),
             persona: "You are the user's home assistant, running in their workspace folder.".into(), ..Member::default() };
+        // Lumo is mid-reply: the message goes into that reply (steer or queue).
+        if self.talking.contains(&(CHAT.to_string(), me.handle.clone())) && convo::deliver_live(&chat_dir(), CHAT, &me.handle, &body) {
+            return;
+        }
         self.spawn_talk(CHAT.into(), me.handle.clone(), move || convo::ask(&chat_dir(), CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo."));
     }
 
@@ -604,7 +608,10 @@ impl Ws {
         self.board.messages.push(work::Message { id, author: work::HUMAN.into(), body: body.clone(), at: work::now(), replies: 0 });
         if !work::board_service_up() {
             for handle in work::targets(&self.board, &ch, &body) {
-                self.start_agent(handle, ch.id);
+                // Mid-turn: the message goes into the running turn (steer or queue), not a new one.
+                if !work::deliver_live(&handle, ch.id, id, &body, &work::TurnDeps::production()) {
+                    self.start_agent(handle, ch.id);
+                }
             }
         }
         self.reload_board();

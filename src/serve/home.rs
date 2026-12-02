@@ -67,7 +67,12 @@ pub fn send_chat(req: &Request) -> Result<Response, Response> {
     let dir = chat_dir();
     // Mirror the desktop's talk dedup: one turn per (store, key, handle) at a time.
     let Some(lock) = work::TalkLock::take(&dir, CHAT, "lumo") else {
-        return Err(Response::error(409, "a chat turn is already running"));
+        // Lumo is mid-reply: the message goes into that reply (steer or queue), like OpenCode.
+        if !convo::deliver_live(&dir, CHAT, "lumo", &body) {
+            return Err(Response::error(409, "a chat turn is already running"));
+        }
+        let notes = convo::add(&dir, CHAT, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
+        return Ok(Response::ok(notes_json(&notes)));
     };
     let notes = convo::add(&dir, CHAT, work::HUMAN, &body).map_err(|e| Response::error(500, e))?;
     let me = work::Member {

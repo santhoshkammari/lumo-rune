@@ -50,7 +50,7 @@ impl Status {
             Status::NeedsInput => "Needs input",
             Status::Working => "Working",
             Status::Unread => "Unread",
-            Status::Idle => "Idle",
+            Status::Idle => "Done",
         }
     }
 }
@@ -239,7 +239,12 @@ pub struct Oc {
     pub session_files: Vec<String>,
     session_files_load: Latest<Result<Vec<String>, String>>,
     session_files_at: Instant,
+    /// Sessions marked unread by hand (`seen::manual`, shared with the phone).
     pub unread: std::collections::HashSet<String>,
+    /// Whether the Lumo window has focus: only a focused window reports what was seen.
+    pub window_focused: bool,
+    /// The session last opened in view, so opening it clears its hand-made unread flag once.
+    opened_seen: Option<String>,
     pub session_job: Latest<Result<(SessionAction, String), String>>,
     /// One-shot lookup of a session a chat chip names, when the list has not loaded it.
     lookup: Latest<Result<(String, SessionInfo), String>>,
@@ -264,7 +269,7 @@ impl Default for Oc {
             sent: Latest::default(),
             send_sent: Latest::default(),
             stop_sent: Latest::default(),
-            routing: routing::RoutingState::new(),
+            routing: routing::RoutingState { follow_up: routing::FollowUp::of(crate::work::follow_up()), ..Default::default() },
             echoes: echo::Echoes::new(),
             edit: TextEdit::new(""),
             search: TextEdit::new(""),
@@ -303,7 +308,9 @@ impl Default for Oc {
             session_files: Vec::new(),
             session_files_load: Latest::default(),
             session_files_at: long_ago,
-            unread: std::collections::HashSet::new(),
+            unread: crate::seen::manual(),
+            window_focused: true,
+            opened_seen: None,
             session_job: Latest::default(),
             lookup: Latest::default(),
         }
@@ -444,7 +451,7 @@ fn load_list((known, active): (Option<Server>, Option<String>)) -> Listing {
 }
 
 fn clear_deleted_session(oc: &mut Oc, action: &SessionAction) {
-    let SessionAction::Delete(id) = action else {
+    let (SessionAction::Delete(id) | SessionAction::Archive(id)) = action else {
         return;
     };
     if oc.active.as_deref() != Some(id.as_str()) {
@@ -460,6 +467,7 @@ fn clear_deleted_session(oc: &mut Oc, action: &SessionAction) {
 pub enum SessionAction {
     Rename(String),
     Delete(String),
+    Archive(String),
     Export,
 }
 
@@ -474,6 +482,10 @@ fn session_action(
         SessionAction::Delete(_) => {
             server.delete_session(&id).map_err(err)?;
             "Session deleted".into()
+        }
+        SessionAction::Archive(_) => {
+            crate::seen::archive(&server, &id, true)?;
+            "Session archived".into()
         }
         SessionAction::Export => {
             let (name, json) = server.export_session(&id).map_err(err)?;
@@ -968,7 +980,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
             Status::NeedsInput
         } else if working(s) {
             Status::Working
-        } else if self.unread.contains(&s.id) || s.idle.is_some_and(|i| s.viewed.is_none_or(|v| i > v)) {
+        } else if crate::seen::unread(s, &self.unread) {
             Status::Unread
         } else {
             Status::Idle
@@ -1131,9 +1143,59 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         }
     }
 
+    pub fn is_unread(&self, id: &str) -> bool {
+        self.list.iter().find(|s| s.id == id).is_some_and(|s| crate::seen::unread(s, &self.unread))
+    }
+
+    /// "Mark as read" reports the view to OpenCode; "Mark as unread" sets the shared hand flag.
     pub fn toggle_unread(&mut self, id: &str) {
-        if !self.unread.remove(id) {
-            self.unread.insert(id.to_string());
+        let Some(info) = self.list.iter().find(|s| s.id == id).cloned() else { return };
+        if crate::seen::unread(&info, &self.unread) {
+            self.mark_read(&info);
+        } else {
+            match crate::seen::set_manual(id, true) {
+                Ok(set) => self.unread = set,
+                Err(e) => self.note = format!("Could not mark unread: {e}"),
+            }
+        }
+    }
+
+    /// Clears the hand flag and, when the server still has it unread, reports the view in the
+    /// background; the row turns read at once.
+    fn mark_read(&mut self, info: &SessionInfo) {
+        if self.unread.remove(&info.id) {
+            if let Err(e) = crate::seen::set_manual(&info.id, false) { self.note = format!("Could not mark read: {e}") }
+        }
+        let Some(idle) = crate::seen::view_watermark(info) else { return };
+        if let Some(row) = self.list.iter_mut().find(|s| s.id == info.id) {
+            row.viewed = Some(idle);
+        }
+        let Some(server) = self.server.clone() else { return };
+        let id = info.id.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = server.view(&id, idle) {
+                eprintln!("lumo: session view {id}: {e:?}");
+            }
+        });
+    }
+
+    /// The open session counts as seen while the Agents page shows it in a focused window, as
+    /// OpenCode Desktop does: opening it clears its hand flag, and each turn that finishes while
+    /// it stays open is reported viewed.
+    fn see_open_session(&mut self, shown: bool) {
+        if !shown || !self.window_focused {
+            if !shown { self.opened_seen = None; }
+            return;
+        }
+        let Some(info) = self.current().cloned() else { return };
+        if self.opened_seen.as_deref() != Some(info.id.as_str()) {
+            self.opened_seen = Some(info.id.clone());
+            if self.unread.remove(&info.id) {
+                let _ = crate::seen::set_manual(&info.id, false);
+            }
+        }
+        if !working(&info) && info.unread() {
+            self.mark_read(&info);
         }
     }
 
@@ -1492,6 +1554,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             oc.list_at = Instant::now();
             oc.list_load.request((oc.server.clone(), oc.active.clone()), load_list);
         }
+    }
+    let shown = s.ws.space == crate::space::Space::Agents;
+    let before = s.oc.current().map(|c| (c.viewed, s.oc.unread.len()));
+    s.oc.see_open_session(shown);
+    if s.oc.current().map(|c| (c.viewed, s.oc.unread.len())) != before {
+        changed = true;
     }
     if s.ws.space == crate::space::Space::Agents {
         let oc = &mut s.oc;

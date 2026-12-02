@@ -136,7 +136,7 @@ struct SlackHome: View {
     private var tiles: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 10) {
-                tile(.sessions, "bolt.horizontal.circle", "Sessions", counts.working.map { "\($0) working" })
+                tile(.sessions, "bolt.horizontal.circle", "Agents", counts.working.map { "\($0) working" })
                 tile(.dash, "checkmark.circle", "To-dos", counts.tasks.map { Slackish.plural($0, "item") })
                 tile(.prs, "arrow.triangle.pull", "PRs", counts.prs.map { "\($0) open" })
                 tile(.code, "chevron.left.forwardslash.chevron.right", "Code", counts.changes.map { Slackish.plural($0, "change") })
