@@ -106,6 +106,10 @@ cargo test
 
 Code map and conventions: [`AGENTS.md`](AGENTS.md) (desktop) and [`ios/AGENTS.md`](ios/AGENTS.md) (iPhone).
 
+## Acknowledgements
+
+Built on [Rune](https://github.com/anomalyco/rune), [OpenCode](https://github.com/anomalyco/opencode) and [opencode-rune](https://github.com/anomalyco/opencode-rune), [OpenTunnel](https://github.com/anomalyco/opentunnel), [xtool](https://github.com/xtool-org/xtool), [wgpu](https://github.com/gfx-rs/wgpu), [rusqlite](https://github.com/rusqlite/rusqlite), [Tokio](https://github.com/tokio-rs/tokio) and [maturin](https://github.com/PyO3/maturin). The iPhone dictation follows [Hex](https://github.com/anomalyco/hex). Full list, licenses and notices: [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
+
 ## License
 
 [Apache-2.0](LICENSE)
