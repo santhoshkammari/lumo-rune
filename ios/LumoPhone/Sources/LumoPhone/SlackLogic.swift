@@ -273,13 +273,13 @@ enum Slackish {
         return Array(([q] + list.filter { $0.lowercased() != q.lowercased() }).prefix(limit))
     }
 
-    /// Messages from one agent's DM that match a voice search, newest first. Voice search
-    /// listens for the words, then looks for them in the DM it is bound to.
-    static func voiceSearch(_ items: [Item], inDM handle: String, query: String) -> [Item] {
-        let dm = "dm-\(handle.lowercased())"
-        return items.filter { $0.dm && $0.channelName.lowercased() == dm }
-            .filter { matches(query, $0.body, $0.author) }
-            .sorted { $0.at > $1.at }
+    /// The Home mic is a direct line to Kiwi: speech becomes a message in this agent's DM.
+    static let voiceAgent = "kiwi"
+
+    /// Speech-to-text before sending: trim once, and send nothing when it was silence.
+    static func voiceBody(_ said: String) -> String? {
+        let body = said.trimmingCharacters(in: .whitespacesAndNewlines)
+        return canSend(body) ? body : nil
     }
 
     // MARK: Composer formatting

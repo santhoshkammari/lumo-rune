@@ -89,7 +89,7 @@ This is a personal sideloaded app, not an App Store build.
 
 ## Design
 
-- Slack iOS layout, five tabs Home / Activity / Dash / More / Search (mic icon, voice first; keeps the search role). DMs live in More, Sessions in the sidebar. The Search mic uses the composer's on-device Dictation: tap to record, tap again or ✓ to finish, or hold and release. Spoken queries search the board and Kiwi's DM.
+- Slack iOS layout, five tabs Home / Activity / Dash / More / Voice (mic in the bottom bar). Search moved into Home's floating capsule. The mic is a direct voice agent: tap to record (tap again to finish) or hold and release; the words go at once as a message to Kiwi's DM, using the composer's on-device Dictation. ✕ cancels without sending.
 - Colours come from `AppTheme` (Slack.swift), picked in Preferences; every `Slack.*` colour reads it and the root re-renders on change. Never hard-code white/black text.
 - Each agent gets a unique animal (`Mascot.assign`, from `AppModel.agents`); past the cast it keeps its letter avatar.
 - Home: workspace logo (opens the drawer) and a glass capsule with the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Add channel" / "+ Start a new message" / "+ Add teammates"; a floating "+".

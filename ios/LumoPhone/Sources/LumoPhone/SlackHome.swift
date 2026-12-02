@@ -13,6 +13,7 @@ struct SlackHome: View {
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
     @AppStorage("home.open.dms") private var openDMs = true
+    @State private var searching = false
     @State private var composing = false
     @State private var addingAgent = false
     @State private var preferences = false
@@ -60,6 +61,7 @@ struct SlackHome: View {
                 }
             }
             .sheet(isPresented: $composing) { NewMessageSheet { open($0) } }
+            .sheet(isPresented: $searching) { SearchView() }
             .confirmationDialog(deleting.map { deleteTitle($0) } ?? "", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { c in
                 Button(c.dm && model.member(c.title)?.kind == "agent" ? "Remove @\(c.title)" : "Delete", role: .destructive) { Task { await confirmDelete(c) } }
                 Button("Cancel", role: .cancel) {}
@@ -92,6 +94,11 @@ struct SlackHome: View {
                 .accessibilityLabel("Workspaces")
             Spacer()
             HStack(spacing: 22) {
+                Button { searching = true } label: {
+                    Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Slack.strong.opacity(0.8)).frame(width: 30, height: 38)
+                }
+                .buttonStyle(.plain).accessibilityLabel("Search")
                 filterMenu
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
