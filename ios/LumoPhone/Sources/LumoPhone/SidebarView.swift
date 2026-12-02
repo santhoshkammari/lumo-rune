@@ -115,6 +115,8 @@ struct SidebarView: View {
 }
 
 /// You, your workspace, every screen the sidebar routes to, and the look of Home.
+/// Card-per-section chrome ported from the ChatGPT iOS UI recreation (GroupCard,
+/// SettingsRow, RowDivider): the system NavigationStack owns navigation, the cards own layout.
 struct PreferencesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -127,73 +129,146 @@ struct PreferencesView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            Form {
-                Section {
-                    HStack(spacing: 14) {
-                        MeAvatar(size: 52)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.meName).font(.title3.weight(.bold))
-                            Text("@\(model.meHandle) · Active").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                Section("Workspace") {
-                    LabeledContent("Connected to", value: model.active?.host ?? "—")
-                    LabeledContent("Status", value: model.reachable ? "Online" : "Offline")
-                    LabeledContent("Repository", value: model.repoName)
-                    NavigationLink(value: Route.connections) { Label("Workspaces", systemImage: "server.rack") }
-                }
-                Section("Messages") {
-                    NavigationLink(value: Route.dms) { Label("Direct messages", systemImage: "bubble.left.and.bubble.right") }
-                    Button { composing = true } label: { Label("New message", systemImage: "square.and.pencil") }
-                }
-                Section("Agents") {
-                    NavigationLink(value: Route.agents) { Label("Agents & teammates", systemImage: "person.2") }
-                }
-                Section("Assistant") {
-                    NavigationLink(value: Route.chat) { Label("Lumo chat", systemImage: "sparkles") }
-                    NavigationLink(value: Route.skills) { Label("Skills", systemImage: "bookmark") }
-                    NavigationLink(value: Route.automations) { Label("Automations", systemImage: "clock.arrow.2.circlepath") }
-                }
-                Section("Usage") {
-                    NavigationLink(value: Route.usage) { Label("AI usage", systemImage: "gauge.with.needle") }
-                    NavigationLink(value: Route.fuel) { Label("Fuel", systemImage: "fuelpump") }
-                }
-                Section("Controls") {
-                    NavigationLink { NotificationSettings() } label: { Label("Notifications", systemImage: "bell.badge") }
-                    NavigationLink { DictationSettings() } label: { Label("Dictation", systemImage: "mic") }
-                    NavigationLink { RewriteSettingsView() } label: { Label("Rewrite", systemImage: "sparkles") }
-                }
-                Section("Theme") {
-                    ForEach(AppTheme.allCases) { t in
-                        Button { withAnimation(.easeInOut(duration: 0.25)) { theme = t.rawValue } } label: {
-                            HStack(spacing: 12) {
-                                ThemeSwatch(theme: t)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
-                                    Text(t.blurb).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if theme == t.rawValue || (theme == "solarized" && t == .solarizedLight) { Image(systemName: "checkmark").font(.body.weight(.bold)).foregroundStyle(.primary) }
-                            }
-                            .contentShape(.rect)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    identityCard
+                    section("Workspace") {
+                        SettingsRow(title: "Connected to", detail: model.active?.host ?? "—", chevron: false)
+                        RowDivider()
+                        SettingsRow(title: "Status", detail: model.reachable ? "Online" : "Offline", detailDot: model.reachable ? Slack.presence : Slack.muted, chevron: false)
+                        RowDivider()
+                        SettingsRow(title: "Repository", detail: model.repoName, chevron: false)
+                        RowDivider()
+                        NavigationLink(value: Route.connections) {
+                            SettingsRow(title: "Workspaces", icon: "server.rack", detail: "\(model.connections.count)")
                         }
                         .buttonStyle(.plain)
                     }
+                    section("Messages") {
+                        NavigationLink(value: Route.dms) {
+                            SettingsRow(title: "Direct messages", icon: "bubble.left.and.bubble.right")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        Button { composing = true } label: {
+                            SettingsRow(title: "New message", icon: "square.and.pencil", chevron: false)
+                        }.buttonStyle(.plain)
+                    }
+                    section("Agents") {
+                        NavigationLink(value: Route.agents) {
+                            SettingsRow(title: "Agents & teammates", icon: "person.2")
+                        }.buttonStyle(.plain)
+                    }
+                    section("Assistant") {
+                        NavigationLink(value: Route.chat) {
+                            SettingsRow(title: "Lumo chat", icon: "sparkles")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        NavigationLink(value: Route.skills) {
+                            SettingsRow(title: "Skills", icon: "bookmark")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        NavigationLink(value: Route.automations) {
+                            SettingsRow(title: "Automations", icon: "clock.arrow.2.circlepath")
+                        }.buttonStyle(.plain)
+                    }
+                    section("Usage") {
+                        NavigationLink(value: Route.usage) {
+                            SettingsRow(title: "AI usage", icon: "gauge.with.needle")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        NavigationLink(value: Route.fuel) {
+                            SettingsRow(title: "Fuel", icon: "fuelpump")
+                        }.buttonStyle(.plain)
+                    }
+                    section("Controls") {
+                        NavigationLink { NotificationSettings() } label: {
+                            SettingsRow(title: "Notifications", icon: "bell.badge")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        NavigationLink { DictationSettings() } label: {
+                            SettingsRow(title: "Dictation", icon: "mic")
+                        }.buttonStyle(.plain)
+                        RowDivider()
+                        NavigationLink { RewriteSettingsView() } label: {
+                            SettingsRow(title: "Rewrite", icon: "sparkles")
+                        }.buttonStyle(.plain)
+                    }
+                    section("Theme") {
+                        ForEach(Array(AppTheme.allCases.enumerated()), id: \.element.id) { i, t in
+                            if i > 0 { RowDivider(leading: 74) }
+                            Button { withAnimation(.easeInOut(duration: 0.25)) { theme = t.rawValue } } label: {
+                                HStack(spacing: 12) {
+                                    ThemeSwatch(theme: t)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(t.title).font(.body.weight(.semibold)).foregroundStyle(.primary)
+                                        Text(t.blurb).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if theme == t.rawValue || (theme == "solarized" && t == .solarizedLight) {
+                                        Image(systemName: "checkmark").font(.body.weight(.bold)).foregroundStyle(.primary)
+                                    }
+                                }
+                                .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityValue(theme == t.rawValue ? "Selected" : "")
+                        }
+                    }
+                    section("Home") {
+                        ToggleRow(title: "Unreads on top", isOn: $unreadsOnTop)
+                        RowDivider()
+                        ToggleRow(title: "Show the Lumo banner", isOn: Binding(get: { !bannerHidden }, set: { bannerHidden = !$0 }))
+                        RowDivider()
+                        ToggleRow(title: "Show channel tips", isOn: Binding(get: { !tipHidden }, set: { tipHidden = !$0 }))
+                    }
+                    Color.clear.frame(height: 20)
                 }
-                Section("Home") {
-                    Toggle("Unreads on top", isOn: $unreadsOnTop)
-                    Toggle("Show the Lumo banner", isOn: Binding(get: { !bannerHidden }, set: { bannerHidden = !$0 }))
-                    Toggle("Show channel tips", isOn: Binding(get: { !tipHidden }, set: { tipHidden = !$0 }))
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 2)
             }
+            .scrollIndicators(.hidden)
+            .slackCanvas()
             .slackRoutes()
             .navigationTitle("Preferences")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
             .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
         }
+    }
+
+    private var identityCard: some View {
+        HStack(spacing: 14) {
+            MeAvatar(size: 52)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.meName).font(.title3.weight(.bold))
+                Text("@\(model.meHandle) · Active").font(.subheadline).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18).padding(.vertical, 8)
+        .background(Slack.raised, in: RoundedRectangle(cornerRadius: 26))
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle(title: title)
+            GroupCard { content() }
+        }
+    }
+}
+
+/// A title-and-toggle row inside a GroupCard.
+struct ToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack {
+            Text(title).font(.system(size: 17)).foregroundStyle(Slack.strong)
+            Spacer()
+            Toggle("", isOn: $isOn).labelsHidden()
+        }
+        .padding(.horizontal, 18).frame(minHeight: 52)
     }
 }
 
