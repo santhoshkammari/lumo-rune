@@ -1296,9 +1296,9 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
                 .child(text(r.title.clone()).font(k.ty.body_medium).color(k.c.text_base).shrink().min_w(0.0).truncate())
                 .child(text(format!("#{n}")).font(k.ty.body).color(k.c.text_faint)))
             .child(tags))
-        .child(Button::new("Open on GitHub").variant(ButtonVariant::Ghost).icon(&glyphs::ARROW_RIGHT).on_press(move |_: &mut State| {
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-        }).build(k).key("open-gh"));
+        .child(Button::new("Open on GitHub").variant(ButtonVariant::Ghost).icon(&glyphs::ARROW_RIGHT)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(&url); })
+            .build(k).key("open-gh"));
     let loading = s.detail.is_pending();
     let mut thread = col().w_full().padding(14.0).gap(10.0).child(bubble(&r.author, &r.body, format!("gh-{n}-body"), k));
     if let Some(d) = s.shown.as_ref().filter(|d| d.pane == Some(me)) {

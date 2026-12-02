@@ -258,7 +258,7 @@ fn export_buttons(s: &State, id: i64, k: &Kit) -> El {
         let open = path.clone();
         r = r.child(text(format!("Saved {name}")).font(k.ty.small).color(k.c.text_faint))
             .child(Button::new("Open").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
-                .on_press(move |_: &mut State| { let _ = std::process::Command::new("xdg-open").arg(&open).spawn(); }).build(k).key("export-open"));
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_path(&open); }).build(k).key("export-open"));
     }
     r.child(b("Export .md", "md")).child(b("Export .json", "json"))
 }
