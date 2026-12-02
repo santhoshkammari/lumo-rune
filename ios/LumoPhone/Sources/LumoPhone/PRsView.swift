@@ -119,8 +119,7 @@ struct PRsView: View {
         .navigationDestination(for: PRInfo.self) { PRDetailView(info: $0) }
         .navigationDestination(for: PRFiles.self) { PatchFilesView(title: $0.title, files: $0.files) }
         .navigationDestination(for: FilePatch.self) { FilePatchView(file: $0) }
-        .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
-        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .bottom, spacing: 0) { filtersBar }
         .sheet(isPresented: $creating) {
             NewPRView(github: remote?.github, onGitHub: source == "github") { onGitHub in
                 if onGitHub { source = "github" }
@@ -134,7 +133,7 @@ struct PRsView: View {
     }
 
     /// Like Dash: two drop-downs, then search and + where the message box sits.
-    private var bottomBar: some View {
+    private var filtersBar: some View {
         VStack(spacing: 8) {
             if !searching {
                 HStack(spacing: 8) {
@@ -304,7 +303,6 @@ struct PRDetailView: View {
         } header: {
             header
         }
-        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

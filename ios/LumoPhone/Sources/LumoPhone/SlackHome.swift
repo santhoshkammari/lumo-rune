@@ -37,10 +37,6 @@ struct SlackHome: View {
             .scrollIndicators(.hidden)
             .overlay(alignment: .top) { floatingBar }
             .slackCanvas()
-            // Inside the NavigationStack: a pushed channel covers the bar, as the system bar did.
-            // The bar floats over the scroll view so the glass has rows to sample.
-            .toolbar(.hidden, for: .tabBar)
-            .bottomBar()
             .toolbar(.hidden, for: .navigationBar)
             .slackRoutes()
             // The sidebar's Jump-to rows push here, so Back lands on Home.
@@ -117,6 +113,7 @@ struct SlackHome: View {
                 }
                 .accessibilityLabel("Add channel")
                 filterMenu
+                VoiceButton(glass: false)
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
             .padding(.leading, 20).padding(.trailing, 7).frame(height: 48)

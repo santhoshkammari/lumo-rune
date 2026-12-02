@@ -261,7 +261,6 @@ struct SessionView: View {
             }
             .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 8)
         }
-        .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

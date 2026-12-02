@@ -12,7 +12,7 @@ struct CodeView: View {
     @State private var toast: String?
     @State private var syncing = false
     @State private var message = ""
-    @FocusState private var typing: Bool
+    @FocusState private var commitFocus: Bool
 
     private var current: Worktree? { trees.first { $0.path == tree } }
     private var staged: [Change] { changes.filter(\.staged) }
@@ -82,7 +82,6 @@ struct CodeView: View {
                 if !staged.isEmpty { commitBox }
             }
         }
-        .toolbar(.hidden, for: .tabBar)
         .refreshable { await loadTrees() }
         .task(id: model.repo) { await loadTrees() }
         .onChange(of: tree) { Task { await loadChanges() } }
@@ -147,12 +146,12 @@ struct CodeView: View {
         let ready = !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return HStack(alignment: .bottom, spacing: 8) {
             TextField("Commit \(Slackish.plural(staged.count, "staged file"))", text: $message, axis: .vertical)
-                .lineLimit(1...5).focused($typing).foregroundStyle(Slack.strong)
+                .lineLimit(1...5).focused($commitFocus).foregroundStyle(Slack.strong)
                 .padding(.horizontal, 16).padding(.vertical, 11)
                 .glassEffect(.regular, in: .rect(cornerRadius: 22))
             Button {
                 let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-                message = ""; typing = false
+                message = ""; commitFocus = false
                 Task { await commit(text) }
             } label: {
                 Image(systemName: "arrow.up").font(.body.weight(.bold)).foregroundStyle(ready ? Slack.onSend : Slack.muted)
@@ -293,7 +292,6 @@ struct ChangeDiffView: View {
             DiffText(lines: patch.components(separatedBy: "\n"))
         }
         .slackCanvas()
-        .toolbar(.hidden, for: .tabBar)
         .navigationTitle((change.path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -336,7 +334,6 @@ struct CommitsView: View {
             .scrollContentBackground(.hidden)
         }
         .slackCanvas()
-        .toolbar(.hidden, for: .tabBar)
         .navigationTitle("Commits")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -370,7 +367,6 @@ struct CommitPatchView: View {
             .scrollContentBackground(.hidden)
         }
         .slackCanvas()
-        .toolbar(.hidden, for: .tabBar)
         .navigationTitle(String(commit.sha.prefix(7)))
         .navigationBarTitleDisplayMode(.inline)
     }

@@ -17,14 +17,14 @@ lumo-rune/
     xtool.yml       bundle id, extra Info.plist
     Info.plist      local-network + plain-HTTP permission
     Sources/LumoPhone/
-      LumoPhoneApp.swift  @main, AppModel (saved connections, repo, agents), tab bar, connection editor
+      LumoPhoneApp.swift  @main, AppModel (saved connections, repo, agents), system TabView tab bar, VoiceButton (mic), connection editor
       API.swift           Lumo client + every JSON model
       Components.swift    theme, avatars, tiles, composer, ConversationView, Loader
       Slack.swift         Slack theme (aubergine header, colours) + components (tiles, chips, section headers, rows, message row) + Route
       SlackLogic.swift    Foundation-only logic: Home sections/sort/filter, mentions, day labels, activity, search (tested in ios/LumoLogic)
       SlackHome.swift     Home tab: header, banner, tiles, Unreads/Channels/DMs/Agents sections, add-channel menu, new message
       ChannelScreen.swift SlackThread (shared conversation view) + ChannelScreen (channel/DM) + LumoChatScreen (/api/chat) + composer + details
-      SlackTabs.swift     DMs, Activity, More and Search tabs
+      SlackTabs.swift     DMs, Activity and Search views
       WorkspaceDrawer.swift  workspace (connection) switcher, Preferences, Help
       DashView.swift      Dash tab: filter pills, swipe to finish, quick capture bar for tasks and ideas
       CodeView.swift      worktree changes, stage, diff, commit, pull/push
@@ -89,12 +89,12 @@ This is a personal sideloaded app, not an App Store build.
 
 ## Design
 
-- Slack iOS layout, four tabs Home / Activity / Dash / Voice (mic in the bottom bar). The drawer holds workspaces, the repo, Preferences and Help only (no Jump-to list, no search row); `SearchView` stays in the tree with no entry point. More's screens live in Preferences (drawer gear or Home avatar). The mic is a direct voice agent: tap to record (tap again to finish) or hold and release; the words go at once as a message to Kiwi's DM, using the composer's on-device Dictation. ✕ cancels without sending.
+- Slack iOS layout, three tabs Home / Activity / Dash, using the system TabView tab bar. The mic is a voice action, not a screen: it lives as a glass `VoiceButton` in the Activity toolbar, in Dash's toolbar and inside Home's floating header capsule, and the listening overlay is drawn at app root. The drawer holds workspaces, the repo, Preferences and Help only (no Jump-to list, no search row); `SearchView` stays in the tree with no entry point. More's screens live in Preferences (drawer gear or Home avatar). The mic is a direct voice agent: tap to record (tap again to finish) or hold and release; the words go at once as a message to Kiwi's DM, using the composer's on-device Dictation. ✕ cancels without sending.
 - Colours come from `AppTheme` (Slack.swift), picked in Preferences; every `Slack.*` colour reads it and the root re-renders on change. Never hard-code white/black text.
 - Each agent gets a unique animal (`Mascot.assign`, from `AppModel.agents`); past the cast it keeps its letter avatar.
 - Home: workspace logo (opens the drawer) and a glass capsule with + (Create/Browse Channels), the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Start a new message".
-- Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
-- Liquid Glass belongs to the control/navigation layer only (bars, buttons, floating controls) — never content, cards or list rows; it must float over real content, not a reserved empty strip. Follow `ios/references/liquid-glass.md` for every chrome change. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
+- Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; the system tab bar stays visible under focus. Typing @ or / opens a glass suggestion list.
+- Liquid Glass belongs to the control/navigation layer only (the system tab bar, buttons, floating controls) — never content, cards or list rows; it must float over real content, not a reserved empty strip. Follow `ios/references/liquid-glass.md` for every chrome change. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
 - Every conversation (channel, DM, Lumo chat) is a `SlackThread`: sends show at once (faded) and scroll to the bottom, "X is working" shows while an agent owes a reply (`Slackish.awaitedReply`), no animation keyed on the draft.
 - Swipe-back must work everywhere: never `navigationBarBackButtonHidden()`, never a DragGesture on a whole screen or on RootView (the drawer's close drag lives on the dim overlay and the drawer only).
 - Polls only assign state when the value changed; Home counts refresh once a minute.
