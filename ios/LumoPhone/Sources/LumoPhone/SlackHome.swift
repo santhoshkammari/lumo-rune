@@ -113,6 +113,8 @@ struct SlackHome: View {
                 }
                 .accessibilityLabel("Add channel")
                 filterMenu
+                VoiceButton(active: model.dictation.active || model.voiceSending,
+                            holdStart: { model.voiceHoldStart() }, holdEnd: { model.voiceHoldEnd() })
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
             .padding(.leading, 20).padding(.trailing, 7).frame(height: 48)

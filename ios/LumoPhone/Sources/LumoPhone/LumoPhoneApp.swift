@@ -59,8 +59,8 @@ final class AppModel {
     var reachable = false
     /// Slack shell: workspace drawer, shared channels and the message feed behind Activity, DMs and Search.
     var drawer = false
-    /// The selected tab, and the last screen tab (the bottom mic is an action, not a screen).
-    var tab = "home" { didSet { if tab != "search" && tab != "voice" { lastTab = tab } } }
+    /// The selected tab, and the last screen tab (Home's voice button is an action, not a screen).
+    var tab = "home" { didSet { if tab != "search" { lastTab = tab } } }
     var lastTab = "home"
     /// A screen the sidebar or a notification asked for; Home pushes it and clears this.
     var go: Route?
@@ -71,7 +71,7 @@ final class AppModel {
     var feed: [Slackish.Item] = []
     var feedLoaded = false
     var boardError: String?
-    /// The bottom-bar mic listens here; the listening bar is drawn at app root.
+    /// Home's voice button listens here; the listening bar is drawn at app root.
     var dictation = Dictation()
     var voiceSending = false
     var voiceError: String?
@@ -193,8 +193,8 @@ final class AppModel {
         voiceSending = false
     }
 
-    /// A tap on the mic tab records, a second tap finishes and sends. A hold is guarded by
-    /// lastHold so the tab selection that follows a release cannot finish it twice.
+    /// A tap on the voice button starts recording, a second tap finishes and sends. A hold
+    /// is guarded by lastHold so the tap that follows a release cannot finish it twice.
     func voiceTap() async {
         guard !voiceSending, Date().timeIntervalSince(lastHold) > 0.6 else { return }
         if dictation.active { await finishVoice() } else { voiceError = nil; await dictation.start() }
@@ -233,17 +233,8 @@ struct RootView: View {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
-                Tab(value: "voice") { EmptyView() } label: {
-                    VoiceTabMic(active: model.dictation.active || model.voiceSending,
-                                holdStart: { model.voiceHoldStart() }, holdEnd: { model.voiceHoldEnd() })
-                }
             }
             .tint(Slack.tabTint)
-            .onChange(of: model.tab) { _, now in
-                guard now == "voice" else { return }
-                model.tab = "home"
-                Task { await model.voiceTap() }
-            }
             .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
             .overlay {
                 if model.drawer {
@@ -317,21 +308,26 @@ struct VoiceBar: View {
     }
 }
 
-/// The bottom-bar mic: a tap is handled by tab selection; only hold and release need a gesture.
-struct VoiceTabMic: View {
+/// The voice button in the top-right of Home: a tap starts/finishes recording; a hold starts it
+/// and a release finishes it (guarded by lastHold so the release can't finish it twice). The
+/// listening bar is drawn at app root. The icon is a waveform, not a mic, to fit the "talk to
+/// Kiwi" metaphor.
+struct VoiceButton: View {
+    @Environment(AppModel.self) private var model
     let active: Bool
     let holdStart: () -> Void
     let holdEnd: () -> Void
 
     var body: some View {
-        Label {
-            Text("Voice")
-        } icon: {
-            Image(systemName: active ? "mic.fill" : "mic")
+        Button { Task { await model.voiceTap() } } label: {
+            Image(systemName: "waveform")
                 .font(.system(size: 17, weight: .semibold))
-                .frame(width: 30, height: 34)
+                .symbolEffect(.pulse, isActive: active)
+                .foregroundStyle(active ? .red : Slack.strong.opacity(0.8))
+                .frame(width: 30, height: 38)
                 .contentShape(.rect)
         }
+        .buttonStyle(.plain)
         .accessibilityLabel(active ? "Done recording" : "Talk to Kiwi")
         .gesture(
             LongPressGesture(minimumDuration: 0.35)
