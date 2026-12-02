@@ -362,6 +362,7 @@ struct SlackComposer: View {
     var focused: FocusState<Bool>.Binding
     var inChannel: Set<String> = []
     var rewrite: (@MainActor (String) async throws -> String)? = nil
+    @AppStorage(RewriteSettingsView.enabledKey) private var rewriteOn = true
     let send: (String) -> Void
     @State private var rewriting = false
     /// The rewritten draft, waiting above the composer until it is tapped or dismissed.
@@ -517,7 +518,7 @@ struct SlackComposer: View {
             }
             toolButton("textformat", "Formatting", on: tray == .format) { toggle(.format) }
             toolButton("doc.text", "Changed files", on: tray == .files) { toggle(.files) }
-            if let rewrite {
+            if let rewrite, rewriteOn {
                 Button {
                     let before = draft
                     rewriting = true

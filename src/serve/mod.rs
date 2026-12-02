@@ -460,6 +460,8 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "sessions"]) => agents::sessions(req),
         ("GET", ["api", "settings", "follow-up"]) => agents::follow_up(),
         ("POST", ["api", "settings", "follow-up"]) => agents::set_follow_up(req)?,
+        ("GET", ["api", "settings", "rewrite"]) => board::rewrite_settings(),
+        ("POST", ["api", "settings", "rewrite"]) => board::set_rewrite_settings(req)?,
         ("POST", ["api", "sessions", s, "read"]) => agents::read(s)?,
         ("POST", ["api", "sessions", s, "unread"]) => agents::unread(s)?,
         ("POST", ["api", "sessions", s, "archive"]) => agents::archive(s, true)?,

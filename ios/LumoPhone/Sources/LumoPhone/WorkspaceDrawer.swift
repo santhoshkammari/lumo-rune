@@ -168,6 +168,7 @@ struct PreferencesView: View {
                 Section {
                     NavigationLink { NotificationSettings() } label: { Label("Notifications", systemImage: "bell.badge") }
                     NavigationLink { DictationSettings() } label: { Label("Dictation", systemImage: "mic") }
+                    NavigationLink { RewriteSettingsView() } label: { Label("Rewrite", systemImage: "sparkles") }
                 }
                 Section("Theme") {
                     ForEach(AppTheme.allCases) { t in
