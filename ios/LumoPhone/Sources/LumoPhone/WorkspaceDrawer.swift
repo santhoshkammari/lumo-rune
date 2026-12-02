@@ -6,7 +6,6 @@ struct WorkspaceDrawer: View {
     @State private var editing: Connection?
     @State private var adding = false
     @State private var preferences = false
-    @State private var help = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,30 +15,18 @@ struct WorkspaceDrawer: View {
                     VStack(spacing: 4) { ForEach(model.connections) { c in row(c) } }
                         .padding(.horizontal, 10)
                     footer("plus", "Add a workspace") { adding = true }
-
-                    title("Repo")
-                    RepoMenu {
-                        HStack(spacing: 14) {
-                            Image(systemName: "folder").font(.title3).frame(width: 28)
-                            Text(model.repoName).font(.body.weight(.semibold)).lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
-                        }
-                        .foregroundStyle(Slack.strong)
-                        .padding(.horizontal, 14).frame(height: 48)
-                        .background(Slack.bubble, in: .rect(cornerRadius: 14))
-                        .padding(.horizontal, 10)
-                    }
-                    footer("plus", "Add a repo") { model.addingRepo = true }
                 }
                 .padding(.top, 6)
             }
             .scrollIndicators(.hidden)
-            Rectangle().fill(Slack.line).frame(height: 1)
             HStack(spacing: 0) {
-                footer("gearshape", "Preferences") { preferences = true }
-                Button("Help", systemImage: "questionmark.circle") { help = true }
-                    .labelStyle(.iconOnly).font(.title3).foregroundStyle(Slack.strong).frame(width: 56, height: 50)
+                Spacer()
+                Button { preferences = true } label: {
+                    Image(systemName: "gearshape").font(.title3).foregroundStyle(Slack.strong)
+                        .frame(width: 56, height: 50)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Preferences")
             }
             .padding(.vertical, 4)
         }
@@ -49,7 +36,6 @@ struct WorkspaceDrawer: View {
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
-        .sheet(isPresented: $help) { HelpView() }
     }
 
     private func title(_ text: String) -> some View {
@@ -103,6 +89,7 @@ struct WorkspaceDrawer: View {
         }
         .buttonStyle(.plain)
     }
+
 
     private func delete(_ c: Connection) {
         model.connections.removeAll { $0.id == c.id }
@@ -218,34 +205,4 @@ struct ThemeSwatch: View {
     }
 }
 
-/// Short how-tos for the Slack-style app.
-struct HelpView: View {
-    @Environment(\.dismiss) private var dismiss
 
-    private let tips: [(String, String, String)] = [
-        ("at", "Ask an agent", "Type @ in any channel and pick an agent. It replies in the channel."),
-        ("bubble.left.and.bubble.right", "Direct messages", "Tap + then pick an agent to open a private DM."),
-        ("square.slash", "Clear a channel", "Send /clear to wipe the conversation's history."),
-        ("bell", "Activity", "Mentions, DMs and threads from agents land in Activity."),
-        ("line.3.horizontal.decrease", "Sort and filter", "The filter button on Home sorts sections and hides what you don't need."),
-        ("server.rack", "Workspaces", "Each workspace is one laptop running `lumo-rune serve`. Swipe right on Home to switch."),
-    ]
-
-    var body: some View {
-        NavigationStack {
-            List(tips, id: \.1) { symbol, title, text in
-                HStack(alignment: .top, spacing: 14) {
-                    Image(systemName: symbol).font(.title3).foregroundStyle(Slack.tabTint).frame(width: 30)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title).font(.body.weight(.semibold))
-                        Text(text).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            .navigationTitle("Help")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
-        }
-    }
-}
