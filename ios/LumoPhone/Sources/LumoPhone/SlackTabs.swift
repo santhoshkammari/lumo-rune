@@ -251,14 +251,24 @@ struct SearchView: View {
     @State private var query = ""
     @FocusState private var focused: Bool
     @AppStorage("search.recent") private var recentRaw = ""
+    /// The voice search uses the same on-device engine as the composer mic, bound to Kiwi's DM.
+    @State private var dictation = Dictation()
+    /// A long press ends with a release; ignore the tap that gesture may also report.
+    @State private var lastHold = Date.distantPast
+    private let voiceHandle = "kiwi"
 
     private var recent: [String] { recentRaw.split(separator: "\n").map(String.init) }
+    private var kiwiHits: [Slackish.Item] {
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
+        return Slackish.voiceSearch(model.feed, inDM: voiceHandle, query: query)
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     header
+                    if dictation.active { voiceBar.padding(.horizontal, 16).padding(.top, 10) }
                     if query.trimmingCharacters(in: .whitespaces).isEmpty { idle } else { results }
                     Color.clear.frame(height: 90)
                 }
@@ -276,14 +286,45 @@ struct SearchView: View {
     private func close() {
         focused = false
         query = ""
+        dictation.cancel()
         model.tab = model.lastTab
+    }
+
+    // MARK: Voice search
+
+    /// Tap the mic to record and tap it again (or ✓) to finish. Holding it records until release.
+    private func speak() { Task { await dictation.start() } }
+
+    private func finishVoice() {
+        Task { @MainActor in
+            let text = await dictation.finish()
+            guard !text.isEmpty else { return }
+            query = text
+            remember()
+            focused = false
+        }
+    }
+
+    private func voiceTap() {
+        guard Date().timeIntervalSince(lastHold) > 0.6 else { return }
+        if dictation.active { finishVoice() } else { speak() }
+    }
+
+    private func holdStart() {
+        guard !dictation.active else { return }
+        speak()
+    }
+
+    private func holdEnd() {
+        lastHold = Date()
+        if dictation.active { finishVoice() }
     }
 
     private var header: some View {
         SlackHeader {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Slack.strong.opacity(0.8))
+                    VoiceSearchMic(active: dictation.active, tap: voiceTap, holdStart: holdStart, holdEnd: holdEnd)
                     TextField("", text: $query, prompt: Text("Search").foregroundStyle(Slack.strong.opacity(0.7)))
                         .foregroundStyle(Slack.strong).focused($focused).submitLabel(.search)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -299,6 +340,36 @@ struct SearchView: View {
                 .accessibilityLabel("Close search")
             }
         }
+    }
+
+    /// While recording, Kiwi's mascot stands in for the mic and the waves follow the voice.
+    /// ✕ drops the recording, ✓ puts the words in the search field and runs the search.
+    private var voiceBar: some View {
+        HStack(spacing: 10) {
+            Text(model.mascot(voiceHandle) ?? "🥝").font(.title3)
+            if case .failed(let message) = dictation.phase {
+                Text(message).font(.footnote).foregroundStyle(Slack.muted).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                DotWave(history: dictation.history, phase: dictation.phase, color: Slack.strong)
+                    .frame(maxWidth: .infinity).frame(height: 28)
+            }
+            Button {
+                dictation.cancel()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Slack.strong)
+                    .frame(width: 36, height: 36).background(Slack.line, in: .circle)
+            }
+            .buttonStyle(.plain).accessibilityLabel("Cancel voice search")
+            Button(action: finishVoice) {
+                Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Slack.onSend)
+                    .frame(width: 36, height: 36).background(Slack.send, in: .circle)
+            }
+            .buttonStyle(.plain).accessibilityLabel("Search what I said")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .glassEffect(.regular, in: .capsule)
     }
 
     private func heading(_ title: String, _ tap: (() -> Void)? = nil) -> some View {
@@ -319,6 +390,8 @@ struct SearchView: View {
         if recent.isEmpty {
             Text("Searches you run show up here.").font(.subheadline).foregroundStyle(Slack.muted).padding(.horizontal, 16)
         }
+        Text("Tap or hold the mic to speak a search — Kiwi's DM is searched too.")
+            .font(.subheadline).foregroundStyle(Slack.muted).padding(.horizontal, 16).padding(.top, 4)
         ForEach(recent, id: \.self) { r in
             Button { query = r } label: {
                 SidebarRow(title: r) { Image(systemName: "clock.arrow.circlepath").foregroundStyle(Slack.muted) }
@@ -345,28 +418,34 @@ struct SearchView: View {
             heading("People & Agents")
             ForEach(agents) { agentRow($0) }
         }
+        if !kiwiHits.isEmpty {
+            heading("Kiwi · Voice Search")
+            ForEach(kiwiHits.prefix(20)) { messageRow($0) }
+        }
         if !messages.isEmpty {
             heading("Messages")
-            ForEach(messages.prefix(50)) { m in
-                let c = model.channels.first { $0.id == m.channelID } ?? Channel(id: m.channelID, name: m.channelName, topic: "", dm: m.dm, unread: 0)
-                Button { remember(); path.append(Route.channel(c)) } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        PersonAvatar(handle: m.author, size: 32)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(model.member(m.author)?.display ?? m.author).font(.subheadline.weight(.bold)).foregroundStyle(Slack.strong)
-                                Text(m.dm ? "Direct message" : "#\(m.channelName)").font(.caption).foregroundStyle(Slack.muted)
-                                Spacer()
-                                Text(Slackish.shortStamp(m.at)).font(.caption).foregroundStyle(Slack.muted)
-                            }
-                            Text(m.body).font(.subheadline).foregroundStyle(Slack.text).lineLimit(2)
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 8).contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-            }
+            ForEach(messages.prefix(50)) { messageRow($0) }
         }
+    }
+
+    private func messageRow(_ m: Slackish.Item) -> some View {
+        let c = model.channels.first { $0.id == m.channelID } ?? Channel(id: m.channelID, name: m.channelName, topic: "", dm: m.dm, unread: 0)
+        return Button { remember(); path.append(Route.channel(c)) } label: {
+            HStack(alignment: .top, spacing: 12) {
+                PersonAvatar(handle: m.author, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(model.member(m.author)?.display ?? m.author).font(.subheadline.weight(.bold)).foregroundStyle(Slack.strong)
+                        Text(m.dm ? "Direct message" : "#\(m.channelName)").font(.caption).foregroundStyle(Slack.muted)
+                        Spacer()
+                        Text(Slackish.shortStamp(m.at)).font(.caption).foregroundStyle(Slack.muted)
+                    }
+                    Text(m.body).font(.subheadline).foregroundStyle(Slack.text).lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
     }
 
     private func channelRow(_ c: Channel) -> some View {
@@ -388,5 +467,33 @@ struct SearchView: View {
 
     private func remember() {
         recentRaw = Slackish.pushRecent(recent, query).joined(separator: "\n")
+    }
+}
+
+/// The search field's mic: one tap starts dictation and a second tap finishes it; holding
+/// records until release. The long press is sequenced with the release so both gestures work
+/// on the same control without starting two recordings.
+struct VoiceSearchMic: View {
+    let active: Bool
+    let tap: () -> Void
+    let holdStart: () -> Void
+    let holdEnd: () -> Void
+
+    var body: some View {
+        Image(systemName: active ? "mic.fill" : "mic")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(active ? Slack.onSend : Slack.strong.opacity(0.8))
+            .frame(width: 30, height: 34)
+            .contentShape(.rect)
+            .accessibilityLabel(active ? "Done recording" : "Dictate search")
+            .gesture(
+                LongPressGesture(minimumDuration: 0.35)
+                    .onEnded { _ in holdStart() }
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onEnded { value in
+                        if case .second(true, _) = value { holdEnd() }
+                    }
+            )
+            .simultaneousGesture(TapGesture().onEnded { tap() })
     }
 }
