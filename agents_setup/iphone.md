@@ -53,6 +53,7 @@ The remote URL is a blind TLS tunnel (OpenTunnel): encryption ends on your lapto
 - **Agents**: OpenCode sessions with Working, Unread, Done and Archived filters. Swipe to mark read or unread, archive or stop. Open one for the live transcript and to send prompts.
 - **Code**: worktree changes, stage, diff, commit, pull and push.
 - **PRs**: local and GitHub PRs and issues; approve, request changes, merge, talk to agents.
+- **Dictation**: the mic left of Send records on the phone, shows live words and dot waves, and ✓ puts the text in the box. The first use asks for microphone access. Apple's speech model is shared by all apps, so if Hex or another app installed it nothing downloads; otherwise Preferences › Dictation shows its status and a Download button (iOS 26 or later).
 - **Dash** tasks, Lumo chat, Usage, Fuel, Automations.
 - **Notifications** for agent replies and mentions.
 - **Open laptop files**: tap a path in a message to view the file.

@@ -24,6 +24,7 @@
 | Reviewing an agent's work means opening GitHub in a browser | **PRs**: local PRs between branches (never leave your laptop) plus GitHub PRs and issues; approve, request changes, merge, talk to an agent on the PR | `gh` CLI |
 | Your laptop is at home and you're not | **iPhone app**: the same channels, agents, code, PRs and tasks, over a private HTTPS URL. No VPN, same Wi-Fi not needed | [OpenTunnel](https://github.com/anomalyco/opentunnel) (blind TLS) |
 | Electron apps are slow and heavy | **Native GPU-rendered UI**: one ~58 MB Rust binary, no browser engine | [Rune](https://github.com/anomalyco/rune) UI framework (Rust, wgpu) |
+| Typing long prompts on a phone is slow | **Dictation**: a mic in every message box; speak, watch the dot waves, tap ✓ and the words land in the box. On-device, audio never leaves the phone, and it reuses the speech model iOS already has (the one Hex uses) | Apple `SpeechAnalyzer`, after [Hex](https://github.com/anomalyco/hex) |
 | Building an iPhone app normally needs a Mac | **Built and installed from Linux** with a free Apple ID | [xtool](https://github.com/xtool-org/xtool), SwiftUI |
 | Tasks live somewhere else | **Dash**: quick, today and anytime tasks with tags, shared with agents | CSV store |
 | You don't know how much model budget is left | **Usage**: tokens and cost per model; **Fuel**: plan limits, when an `ai-usage` cache is present (optional) | OpenCode usage data |
@@ -66,6 +67,7 @@ Full guides:
 - **Agents**: session list with Working, Unread, Done and Archived filters. Swipe to mark read or unread, archive, or stop. Open a session to see the live transcript and send prompts.
 - **Code**: changes, stage, diff, commit, pull and push on any worktree.
 - **PRs**: local and GitHub PRs and issues; approve, request changes, merge, talk to agents.
+- **Dictation**: tap the mic left of Send, speak, tap ✓. Transcribed on the iPhone with Apple's speech model; iOS shares one copy across apps, so a model Hex already installed is reused. Preferences › Dictation turns the mic off, picks the language and shows or downloads the model.
 - **Dash** tasks, Lumo chat, Usage, Fuel, Automations.
 - **Notifications**: agent replies, mentions and finished turns, via background refresh.
 - **Open laptop files**: tap a path in any message to view that file or image.
@@ -88,6 +90,7 @@ iPhone app ──HTTPS (OpenTunnel, blind TLS)──┐
 ## Security and privacy
 
 - **Everything stays on your laptop.** No telemetry and no Lumo cloud. The app talks only to your local OpenCode server, to GitHub through your own `gh` login, and to the OpenTunnel relay when you run `serve --remote`.
+- **Dictation stays on the phone.** The mic listens only while you dictate; speech is transcribed on-device and no audio is stored or sent anywhere.
 - **The iPhone API needs a token**, kept in `~/.config/lumo/serve.token`. On first run Lumo writes a random 128-bit token with owner-only permissions (`0600`). Tokens are compared in constant time.
 - **The remote URL is end-to-end encrypted.** OpenTunnel is a blind TLS tunnel: TLS ends inside `lumo-rune` on your laptop, so the relay never sees requests, the token or the certificate's private key. The route name is random.
 - **Treat the token like an SSH key.** Anyone holding it can do what you can do from the phone: read files, run agents, push code. Rotate it by deleting the file and restarting `serve`.
