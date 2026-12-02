@@ -236,6 +236,9 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, rel
             .child(text(rel.to_string()).font(k.ty.small).color(k.c.text_faint)));
     }
     c = c.child(body);
+    if let Some(cards) = crate::rich::page_cards(&m.body, &format!("m-{}", m.id), k) {
+        c = c.child(cards);
+    }
     if m.replies > 0 {
         c = c.child(text(format!("{} repl{} in thread", m.replies, if m.replies == 1 { "y" } else { "ies" })).font(k.ty.small).color(k.c.text_faint));
     }

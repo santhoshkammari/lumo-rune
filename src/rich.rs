@@ -219,6 +219,7 @@ pub fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
         return s.ws.open_channel_named(name);
     }
     match local_path(url) {
+        Some(path) if crate::page::is_page(&path) => crate::page::open(&path),
         Some(path) => s.peek(path),
         None => {
             let _ = tx.open_url(url);
@@ -327,6 +328,40 @@ pub fn image_sources(body: &str) -> Vec<String> {
         rest = &rest[close + 1..];
     }
     out
+}
+
+/// Generated pages (`.html`) a message names, deduplicated.
+pub fn page_paths(body: &str) -> Vec<PathBuf> {
+    let body = linked(body);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for part in body.split("](").skip(1) {
+        let Some(end) = part.find(')') else { continue };
+        if let Some(path) = local_path(&part[..end]).filter(|p| crate::page::is_page(p)) {
+            if !out.contains(&path) { out.push(path); }
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// One "open live" card per page the message names; the page runs in its own window.
+pub fn page_cards(body: &str, key: &str, k: &Kit) -> Option<El> {
+    let pages = page_paths(body);
+    if pages.is_empty() { return None; }
+    let mut list = rune::col().gap(6.0);
+    for (i, path) in pages.into_iter().enumerate() {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let open = path.clone();
+        list = list.child(rune::row().key(format!("{key}-page-{i}")).gap(10.0).center_y().px(12.0).py(8.0)
+            .radius(10.0).fill(k.c.layer_02).border(1.0, k.c.border_weak)
+            .child(rune::text("▶").font(k.ty.small).color(k.c.text_muted))
+            .child(rune::col().grow(1.0).min_w(0.0).gap(1.0)
+                .child(rune::text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .child(rune::text("Live page · updates when the agent edits it").font(k.ty.small).color(k.c.text_faint)))
+            .child(rune_kit::Button::new("Open live").variant(rune_kit::ButtonVariant::Outline).control_size(rune_kit::ControlSize::Small)
+                .on_press(move |_: &mut State| crate::page::open(&open)).build(k).key(format!("{key}-page-{i}-open"))));
+    }
+    Some(list)
 }
 
 /// A copy button that shows while its `hover_group` ancestor is hovered.

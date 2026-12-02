@@ -17,6 +17,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 opentunnel = "0.7"
 tokio = { version = "1", features = ["rt", "net", "time"] }
+# Live generated pages (`lumo-rune page <file.html>`): a small WebKit window beside the app.
+wry = "0.57"
+tao = "0.37"
 
 # Keep opencode-rune's transitive rune crates on the same fork and rev as this app.
 [patch."https://github.com/anomalyco/rune"]
