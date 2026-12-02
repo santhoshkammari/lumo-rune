@@ -175,7 +175,7 @@ struct RootView: View {
         ZStack(alignment: .leading) {
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
-                Tab("Sessions", systemImage: "bolt.horizontal.circle", value: "sessions") { NavigationStack { AgentsView().slackRoutes() } }
+                Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
                 Tab("More", systemImage: "ellipsis", value: "more") { MoreView() }
                 Tab(value: "search", role: .search) { SearchView() }
