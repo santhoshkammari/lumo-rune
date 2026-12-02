@@ -57,7 +57,7 @@ ios/scripts/ipa.sh       # package xtool/LumoPhone.app as an .ipa (attach it to 
 Run them in the background: a build takes 1-3 minutes.
 
 - Swift 6 strict concurrency. Models are `Decodable & Sendable`; closures stored in views are `@MainActor`.
-- Liquid Glass needs the iOS 26 SDK: `.glassEffect`, `.buttonStyle(.glass/.glassProminent)`, `GlassEffectContainer`.
+- Liquid Glass needs the iOS 26 SDK: `.glassEffect`, `.buttonStyle(.glass/.glassProminent)`, `GlassEffectContainer`. Read `ios/references/liquid-glass.md` before touching any chrome — it is the source of truth.
 - If the type checker gives up ("unable to type-check" / "cannot infer type of closure"),
   split the view into a smaller `struct ...: View`.
 
@@ -94,7 +94,7 @@ This is a personal sideloaded app, not an App Store build.
 - Each agent gets a unique animal (`Mascot.assign`, from `AppModel.agents`); past the cast it keeps its letter avatar.
 - Home: workspace logo (opens the drawer) and a glass capsule with + (Create/Browse Channels), the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Start a new message".
 - Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
-- Liquid Glass for floating controls only. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
+- Liquid Glass belongs to the control/navigation layer only (bars, buttons, floating controls) — never content, cards or list rows; it must float over real content, not a reserved empty strip. Follow `ios/references/liquid-glass.md` for every chrome change. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
 - Every conversation (channel, DM, Lumo chat) is a `SlackThread`: sends show at once (faded) and scroll to the bottom, "X is working" shows while an agent owes a reply (`Slackish.awaitedReply`), no animation keyed on the draft.
 - Swipe-back must work everywhere: never `navigationBarBackButtonHidden()`, never a DragGesture on a whole screen or on RootView (the drawer's close drag lives on the dim overlay and the drawer only).
 - Polls only assign state when the value changed; Home counts refresh once a minute.
