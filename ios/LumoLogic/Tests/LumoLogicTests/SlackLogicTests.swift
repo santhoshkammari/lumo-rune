@@ -110,6 +110,12 @@ struct ComposerTests {
         #expect(Slackish.canSend("@"))
     }
 
+    @Test func channelNameTrimsAndRejectsBlank() {
+        #expect(Slackish.channelName("  plan-budget ") == "plan-budget")
+        #expect(Slackish.channelName("") == nil)
+        #expect(Slackish.channelName("   ") == nil)
+    }
+
     @Test func formatting() {
         #expect(Slackish.apply(.bold, to: "hi") == "hi **bold**")
         #expect(Slackish.apply(.code, to: "") == "`code`")

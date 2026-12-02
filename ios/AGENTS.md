@@ -22,7 +22,7 @@ lumo-rune/
       Components.swift    theme, avatars, tiles, composer, ConversationView, Loader
       Slack.swift         Slack theme (aubergine header, colours) + components (tiles, chips, section headers, rows, message row) + Route
       SlackLogic.swift    Foundation-only logic: Home sections/sort/filter, mentions, day labels, activity, search (tested in ios/LumoLogic)
-      SlackHome.swift     Home tab: header, banner, tiles, Unreads/Channels/DMs/Agents sections, add-channel popover, new message
+      SlackHome.swift     Home tab: header, banner, tiles, Unreads/Channels/DMs/Agents sections, add-channel menu, new message
       ChannelScreen.swift SlackThread (shared conversation view) + ChannelScreen (channel/DM) + LumoChatScreen (/api/chat) + composer + details
       SlackTabs.swift     DMs, Activity, More and Search tabs
       WorkspaceDrawer.swift  workspace (connection) switcher, Preferences, Help

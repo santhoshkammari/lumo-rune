@@ -12,7 +12,6 @@ struct SlackHome: View {
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
-    @State private var addingChannel = false
     @State private var creatingChannel = false
     @State private var browsingChannels = false
     @State private var channelName = ""
@@ -105,23 +104,14 @@ struct SlackHome: View {
                 .accessibilityLabel("Workspaces")
             Spacer()
             HStack(spacing: 22) {
-                Button { addingChannel = true } label: {
+                Menu {
+                    Button("Create Channel", systemImage: "plus.bubble") { then { creatingChannel = true } }
+                    Button("Browse Channels", systemImage: "number") { then { browsingChannels = true } }
+                } label: {
                     Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Slack.strong.opacity(0.8)).frame(width: 30, height: 38)
+                        .foregroundStyle(Slack.strong.opacity(0.8)).frame(width: 30, height: 38).contentShape(.rect)
                 }
-                .buttonStyle(.plain).accessibilityLabel("Add channel")
-                .popover(isPresented: $addingChannel, arrowEdge: .bottom) {
-                    VStack(spacing: 12) {
-                        Button { then { creatingChannel = true } } label: { Text("Create Channel").frame(maxWidth: .infinity, minHeight: 34) }
-                        Button { then { browsingChannels = true } } label: { Text("Browse Channels").frame(maxWidth: .infinity, minHeight: 34) }
-                    }
-                    .font(.title3.weight(.medium))
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
-                    .frame(width: 230)
-                    .padding(16)
-                    .presentationCompactAdaptation(.popover)
-                }
+                .accessibilityLabel("Add channel")
                 filterMenu
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
@@ -262,9 +252,8 @@ struct SlackHome: View {
 
     // MARK: Actions
 
-    /// Closes the popover first; presenting an alert or sheet while it is still closing does nothing.
+    /// Waits for the menu to close; presenting an alert or sheet while it is still dismissing does nothing.
     private func then(_ next: @escaping @MainActor () -> Void) {
-        addingChannel = false
         Task {
             try? await Task.sleep(for: .milliseconds(350))
             next()
@@ -272,9 +261,9 @@ struct SlackHome: View {
     }
 
     private func createChannel() async {
-        let n = channelName.trimmingCharacters(in: .whitespaces)
+        let n = Slackish.channelName(channelName)
         channelName = ""
-        guard !n.isEmpty else { return }
+        guard let n else { return }
         do {
             let made: OpenedDM = try await model.lumo.post("/api/channels", ["name": n])
             await model.loadChannels()

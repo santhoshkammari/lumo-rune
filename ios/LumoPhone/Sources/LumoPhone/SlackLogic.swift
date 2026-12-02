@@ -97,6 +97,12 @@ enum Slackish {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// The name to create a channel with, or nil when the field is blank.
+    static func channelName(_ typed: String) -> String? {
+        let name = typed.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : name
+    }
+
     // MARK: Dates
 
     /// Unix seconds or milliseconds to a Date.
