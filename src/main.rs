@@ -125,6 +125,8 @@ pub struct State {
     stat_job: Latest<(String, String)>,
     /// Repo duplication runs off the UI thread; reflink makes it near-instant.
     duplicate_job: Latest<Result<PathBuf, String>>,
+    /// One folder dialog at a time: a second request while one is open is rejected by Rune.
+    folder_pending: bool,
     stat_cache: HashMap<String, String>,
     /// Worktree dirty counts, requested only when the worktree picker opens.
     dirty_job: Latest<HashMap<PathBuf, usize>>,
@@ -354,6 +356,7 @@ impl State {
             pr_patch_key: None,
             stat_job: Latest::default(),
             duplicate_job: Latest::default(),
+            folder_pending: false,
             stat_cache: HashMap::new(),
             dirty_job: Latest::default(),
             code_mode: CodeMode::Files,
@@ -528,15 +531,26 @@ impl State {
     }
 
     fn add_folder(&mut self, tx: &mut Tx) {
+        if self.folder_pending {
+            return;
+        }
+        self.folder_pending = true;
         self.status = "Choosing folder…".into();
         projects::pick_folder(tx, |s: &mut State, picked| {
+            s.folder_pending = false;
             match picked {
                 Ok(Some(p)) => match projects::ensure_repo(&p) {
                     Ok(()) => s.register(p),
-                    Err(e) => s.status = e,
+                    Err(e) => {
+                        s.toast("Add folder", &e);
+                        s.status = e;
+                    }
                 },
                 Ok(None) => {},
-                Err(e) => s.status = e,
+                Err(e) => {
+                    s.toast("Add folder", &e);
+                    s.status = e;
+                }
             }
         });
     }

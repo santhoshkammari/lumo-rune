@@ -27,7 +27,7 @@ can implement the feature ourselves:
 - `src/fuel.rs` reads `~/.cache/ai-usage/cache.json`; the refresh script is optional and
   best-effort (only when the cache is older than 5 minutes, on a background job, never blocking
   the UI). Missing script or failed call leaves the last cached values on screen.
-- `src/projects.rs` uses Rune's native folder dialog — no `zenity`.
+- `src/projects.rs` uses Rune's native folder dialog — no `zenity`. That dialog is opt-in: `rune` must be declared with `features = ["native-file-dialog"]` in `Cargo.toml`, or `Tx::open_folder` returns an error and "+ Add folder" silently does nothing on Linux. Keep the feature on.
 - `git`, `gh`, `cp` and `xdg-open` are ordinary system tools and are fine to call.
 
 Paths are env-overridable and never hardcoded: `LUMO_WORKSPACE` (default
