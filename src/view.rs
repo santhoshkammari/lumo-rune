@@ -20,7 +20,7 @@ use rune_kit::diff::{DiffView, FileDiff};
 use rune_kit::shell::{self, PaneMotion, Sidebar, SidebarRow, SidebarSection, SplitView, TabItem, TabOrientation, TabStrip};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Dd, Item, Pane, Side, State, composer_chrome, git, projects, prs, remote};
+use crate::{CodeMode, Dd, Item, Pane, Side, State, composer_chrome, git, projects, prs, remote};
 
 static DOTS: Icon = Icon {
     name: "lumo-dots",
@@ -764,8 +764,12 @@ fn code_view(s: &State, k: &Kit) -> El {
     let picker = dropdown(s, k, Dd::Tree, &BRANCH, current, &s.cache.tree_items, |s, v| {
         s.active = PathBuf::from(v);
         s.selected = None;
+        s.code_file = None;
+        s.commit_sel = None;
+        s.open_dirs.clear();
         s.refresh();
     });
+    let picker_el = picker.clone();
     let add_wt = row().w_full().gap(6.0).center_y()
         .child(col().grow(1.0).min_w(0.0).child(field(&s.branch_name, "New worktree branch", |s| &mut s.branch_name).build(k).key("branch")))
         .child(Button::new("Add").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(|s: &mut State| {
@@ -892,12 +896,135 @@ fn code_view(s: &State, k: &Kit) -> El {
 
             .child(row().w_full().gap(6.0).child(stage_all).child(el().grow(1.0)).child(submit))
     };
-    let left = panel(k).w(320.0).h_full()
-        .child(header)
-        .child(top)
-        .child(col().w_full().pt(10.0).child(files).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
-        .child(commit);
-    row().w_full().grow(1.0).min_h(0.0).min_w(0.0).gap(8.0).child(left).child(diff_pane(s, k))
+    let modes = code_modes(s, k);
+    let left = match s.code_mode {
+        CodeMode::Changes => panel(k).w(320.0).h_full()
+            .child(modes)
+            .child(header)
+            .child(top)
+            .child(col().w_full().pt(10.0).child(files).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+            .child(commit),
+        CodeMode::Files => panel(k).w(320.0).h_full()
+            .child(modes)
+            .child(col().w_full().px(10.0).pt(10.0).gap(8.0).child(picker_el)
+                .child(search(&s.file_filter, "file-filter", "Filter files", k, |s| &mut s.file_filter)))
+            .child(col().w_full().pt(8.0).px(6.0).child(file_tree(s, k)).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)),
+        CodeMode::Commits => panel(k).w(320.0).h_full()
+            .child(modes)
+            .child(col().w_full().px(10.0).pt(10.0).child(picker_el))
+            .child(col().w_full().pt(8.0).px(6.0).child(commit_list(s, k)).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)),
+    };
+    let right = match s.code_mode {
+        CodeMode::Files => match &s.code_file {
+            Some(p) => panel(k).grow(1.0).min_w(0.0).h_full().clip_rounded(k.radius.lg)
+                .child(file_panel(p, k, "code-file-close", |s| s.code_file = None)),
+            None => panel(k).grow(1.0).min_w(0.0).h_full().center()
+                .child(empty("No file open", "Pick a file on the left: Markdown and PDFs open rendered.", k)),
+        },
+        CodeMode::Commits if s.commit_sel.is_none() => panel(k).grow(1.0).min_w(0.0).h_full().center()
+            .child(empty("No commit open", "Pick a commit on the left to see what it changed.", k)),
+        _ => diff_pane(s, k),
+    };
+    row().w_full().grow(1.0).min_h(0.0).min_w(0.0).gap(8.0).child(left).child(right)
+}
+
+/// Files · Changes · Commits, at the top of the Code tab.
+fn code_modes(s: &State, k: &Kit) -> El {
+    let tab = |label: String, key: &'static str, mode: CodeMode| {
+        Button::new(label)
+            .variant(if s.code_mode == mode { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.set_code_mode(mode))
+            .build(k).key(key)
+    };
+    let changes = if s.changes.is_empty() { "Changes".to_string() } else { format!("Changes {}", s.changes.len()) };
+    row().w_full().h(40.0).px(10.0).gap(4.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(tab("Files".into(), "code-files", CodeMode::Files))
+        .child(tab(changes, "code-changes", CodeMode::Changes))
+        .child(tab("Commits".into(), "code-commits", CodeMode::Commits))
+}
+
+/// The worktree's files as a folder tree (or a flat list while filtering). Clicking a file opens
+/// it on the right; clicking a folder opens or closes it.
+fn file_tree(s: &State, k: &Kit) -> El {
+    const MAX_ROWS: usize = 1500;
+    let mut out = col().w_full().gap(1.0);
+    if s.tree_files.is_empty() {
+        return out.child(empty("No files", "This worktree has no files git can see.", k));
+    }
+    let open_file = s.code_file.as_ref().map(|p| p.path.clone());
+    let file_row = |path: &str, label: &str, depth: usize| {
+        let full = s.active.join(path);
+        let on = open_file.as_ref() == Some(&full);
+        SidebarRow::new(label.to_string()).icon(&glyphs::FILE_CODE).depth(depth.min(12) as u8).height(26.0).selected(on)
+            .on_select(move |s: &mut State, _| s.code_file = Some(crate::rich::Peek::open(full.clone())))
+            .build(k).key(format!("f-{path}"))
+    };
+    let q = s.file_filter.text.trim().to_lowercase();
+    let mut rows = 0;
+    if !q.is_empty() {
+        for p in s.tree_files.iter().filter(|p| p.to_lowercase().contains(&q)).take(MAX_ROWS) {
+            out = out.child(file_row(p, p, 0));
+            rows += 1;
+        }
+        if rows == 0 {
+            out = out.child(empty("No match", "No file path contains that text.", k));
+        }
+        return out;
+    }
+    let mut shown_dirs: std::collections::HashSet<&str> = Default::default();
+    'files: for p in &s.tree_files {
+        let parts: Vec<&str> = p.split('/').collect();
+        let mut at = 0;
+        for (d, part) in parts[..parts.len() - 1].iter().enumerate() {
+            let end = at + part.len();
+            let dir = &p[..end];
+            if shown_dirs.insert(dir) {
+                let open = s.open_dirs.contains(dir);
+                let key = dir.to_string();
+                out = out.child(SidebarRow::new(part.to_string()).icon(if open { &glyphs::FOLDER_OPEN } else { &glyphs::FOLDER })
+                    .depth(d.min(12) as u8).height(26.0)
+                    .on_select(move |s: &mut State, _| {
+                        if !s.open_dirs.remove(&key) {
+                            s.open_dirs.insert(key.clone());
+                        }
+                    })
+                    .build(k).key(format!("d-{dir}")));
+                rows += 1;
+            }
+            if !s.open_dirs.contains(dir) {
+                continue 'files;
+            }
+            at = end + 1;
+        }
+        out = out.child(file_row(p, parts[parts.len() - 1], parts.len() - 1));
+        rows += 1;
+        if rows >= MAX_ROWS {
+            break;
+        }
+    }
+    out
+}
+
+/// The branch's history, newest first; clicking a commit shows its patch.
+fn commit_list(s: &State, k: &Kit) -> El {
+    let mut out = col().w_full().gap(1.0);
+    if s.commits.is_empty() {
+        return out.child(empty("No commits", "This branch has no history yet.", k));
+    }
+    for c in &s.commits {
+        let on = s.commit_sel.as_deref() == Some(c.sha.as_str());
+        let sha = c.sha.clone();
+        out = out.child(col().key(format!("c-{}", c.sha)).w_full().px(8.0).py(6.0).gap(2.0).radius(6.0)
+            .fill(if on { k.c.hover } else { Color::TRANSPARENT }).hover(k.c.hover)
+            .child(text(c.subject.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+            .child(text(format!("{} · {} · {}", &c.sha[..7.min(c.sha.len())], c.author, c.when)).font(k.ty.small).color(k.c.text_faint).truncate())
+            .on_press(move |s: &mut State| {
+                s.commit_sel = Some(sha.clone());
+                s.load_diff();
+            }));
+    }
+    out
 }
 
 fn pr_new_view(s: &State, k: &Kit) -> El {
@@ -1070,7 +1197,7 @@ fn launcher_view(s: &State, me: Pane, k: &Kit) -> El {
     let body = col().w_full().max_w(760.0).gap(18.0)
         .child(text("Open in this tab").font(k.ty.body_medium).color(k.c.text_base))
         .child(row().w_full().gap(10.0)
-            .child(tile("lt-code", &glyphs::FILE_CODE, "Code", "Changes, stage and commit", Pane::Code))
+            .child(tile("lt-code", &glyphs::FILE_CODE, "Code", "Files, changes and commits", Pane::Code))
             .child(tile("lt-new", &glyphs::PLUS, "New pull request", "From any branch to any other", Pane::New)))
         .child(search(&s.launch_search, "launch-search", "Search pull requests", k, |s| &mut s.launch_search))
         .child(list);
@@ -1092,6 +1219,12 @@ fn bubble(author: &str, body: &str, key: String, k: &Kit) -> El {
 
 /// The right panel showing a file opened from a message link.
 fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
+    file_panel(p, k, "peek-close", |s| s.peeked = None)
+}
+
+/// A file shown as itself: Markdown rendered, PDFs page by page, images, else code. Used by the
+/// side panel and by Code › Files.
+fn file_panel(p: &crate::rich::Peek, k: &Kit, close_key: &'static str, close: fn(&mut State)) -> El {
     let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.path.display().to_string());
     let head = row().w_full().h(36.0).px(10.0).gap(8.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(icon(&glyphs::FILE_CODE, 14.0).color(k.c.icon_faint))
@@ -1099,7 +1232,7 @@ fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
             .child(text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
             .child(text(p.path.display().to_string()).font(k.ty.small).color(k.c.text_faint).truncate()))
         .child(IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).label("Close file")
-            .on_press(|s: &mut State| s.peeked = None).build(k).key("peek-close"));
+            .on_press(move |s: &mut State| close(s)).build(k).key(close_key));
     let body = match &p.body {
         Err(e) => text(e.clone()).font(k.ty.small).color(k.c.text_muted).wrap(),
         Ok(_) if crate::rich::is_image(&p.path) => crate::rich::markdown(&format!("![]({})", p.path.display()), k),

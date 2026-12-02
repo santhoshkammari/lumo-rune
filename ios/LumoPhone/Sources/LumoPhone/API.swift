@@ -139,6 +139,16 @@ struct Change: Decodable, Identifiable, Hashable, Sendable {
     var id: String { path }
 }
 
+/// One commit, as `/api/commits` lists it.
+struct Commit: Decodable, Identifiable, Hashable, Sendable {
+    let sha: String
+    let subject: String
+    let author: String
+    let when: String
+
+    var id: String { sha }
+}
+
 struct Patch: Decodable, Sendable {
     let patch: String
     let stat: String?

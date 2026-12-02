@@ -98,6 +98,19 @@ pub(super) fn spaces(s: &State, k: &Kit) -> Vec<El> {
         (Space::Settings, &GEAR, "Settings"),
     ];
     items.into_iter().map(|(space, ic, label)| {
+        // Chat's slot is a straight line to the lead agent: the Kiwi DM, opened in Channels.
+        if space == Space::Chat {
+            let dm = s.ws.board.channels.iter().find(|c| c.dm && c.name == "dm-kiwi");
+            let on = s.ws.space == Space::Channels && dm.is_some_and(|c| s.ws.channel == Some(c.id));
+            let mut r = SidebarRow::new("Kiwi").avatar(avatar("kiwi", 18.0, k)).height(30.0).selected(on);
+            if let Some(c) = dm.filter(|c| c.unread > 0 && !on) {
+                r = r.trailing(text(c.unread.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted));
+            }
+            return r.on_select(|s: &mut State, _| match work::open_dm("kiwi") {
+                Ok(id) => s.ws.open_channel(id),
+                Err(e) => s.note = e,
+            }).build(k).key("side-kiwi");
+        }
         let mut r = SidebarRow::new(label).icon(ic).height(30.0).selected(s.ws.space == space);
         if space == Space::Home && unread > 0 {
             r = r.trailing(text(unread.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted));

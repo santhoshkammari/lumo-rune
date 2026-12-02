@@ -28,6 +28,9 @@ struct CodeView: View {
                 NavigationLink(value: FileNode(name: model.repoName, path: "", dir: true)) {
                     Label("Browse files", systemImage: "folder").font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
                 }
+                NavigationLink(value: CommitsRoute(tree: tree)) {
+                    Label("Commits", systemImage: "clock.arrow.circlepath").font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
+                }
             }
             .listRowBackground(Slack.background)
             if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
@@ -58,6 +61,8 @@ struct CodeView: View {
         .navigationSubtitle(model.repoName)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Change.self) { ChangeDiffView(change: $0, tree: tree) }
+        .navigationDestination(for: CommitsRoute.self) { CommitsView(tree: $0.tree) }
+        .navigationDestination(for: Commit.self) { CommitPatchView(commit: $0, tree: tree) }
         .navigationDestination(for: FileNode.self) { node in
             if node.dir { FilesView(folder: node, tree: tree) } else { FileTextView(file: node, tree: tree) }
         }
@@ -294,6 +299,101 @@ struct ChangeDiffView: View {
     }
 }
 
+
+/// Pushes the history of one worktree.
+struct CommitsRoute: Hashable {
+    let tree: String
+}
+
+/// The branch's history, newest first: subject, then short sha, author and age.
+struct CommitsView: View {
+    @Environment(AppModel.self) private var model
+    let tree: String
+
+    var body: some View {
+        Loader(key: tree) {
+            try await model.lumo.get("/api/commits", ["repo": model.repo, "tree": tree]) as [Commit]
+        } content: { list, _ in
+            List {
+                ForEach(list) { c in
+                    NavigationLink(value: c) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(c.subject).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(2)
+                            Text("\(c.sha.prefix(7)) · \(c.author) · \(c.when)")
+                                .font(.caption.monospaced()).foregroundStyle(Slack.muted).lineLimit(1)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(Slack.background)
+                    .listRowSeparatorTint(Slack.line)
+                }
+                if list.isEmpty {
+                    ContentUnavailableView("No commits yet", systemImage: "clock")
+                        .listRowBackground(Slack.background).listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .slackCanvas()
+        .toolbar(.hidden, for: .tabBar)
+        .navigationTitle("Commits")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// What one commit changed: its files with +/− counts; tap a file for its diff.
+struct CommitPatchView: View {
+    @Environment(AppModel.self) private var model
+    let commit: Commit
+    let tree: String
+
+    var body: some View {
+        Loader(key: commit.sha) {
+            let p: Patch = try await model.lumo.get("/api/commit/patch", ["repo": model.repo, "tree": tree, "sha": commit.sha])
+            return FilePatch.split(p.patch)
+        } content: { files, _ in
+            List {
+                Section {
+                    Text(commit.subject).font(.headline).foregroundStyle(Slack.strong)
+                    Text("\(commit.sha.prefix(10)) · \(commit.author) · \(commit.when)")
+                        .font(.caption.monospaced()).foregroundStyle(Slack.muted)
+                }
+                .listRowBackground(Slack.background).listRowSeparator(.hidden)
+                ForEach(files) { file in
+                    NavigationLink { FilePatchView(file: file) } label: { CommitFileRow(file: file) }
+                        .listRowBackground(Slack.background)
+                        .listRowSeparatorTint(Slack.line)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .slackCanvas()
+        .toolbar(.hidden, for: .tabBar)
+        .navigationTitle(String(commit.sha.prefix(7)))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct CommitFileRow: View {
+    let file: FilePatch
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(file.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
+                if !file.folder.isEmpty {
+                    Text(file.folder).font(.caption.monospaced()).foregroundStyle(Slack.muted).lineLimit(1).truncationMode(.head)
+                }
+            }
+            Spacer(minLength: 4)
+            Text("+\(file.added)").font(.footnote.monospaced().weight(.semibold)).foregroundStyle(Diff.added)
+            Text("−\(file.removed)").font(.footnote.monospaced().weight(.semibold)).foregroundStyle(Diff.removed)
+        }
+        .padding(.vertical, 2)
+    }
+}
 
 /// A file or folder in a worktree, as `/api/files` lists it.
 struct FileNode: Decodable, Hashable, Identifiable, Sendable {

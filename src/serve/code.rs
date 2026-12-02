@@ -194,6 +194,26 @@ pub fn file_diff(req: &Request) -> Result<Response, Response> {
     Ok(Response::ok(json!({ "patch": git::file_patch(&tree, &change) })))
 }
 
+/// The newest commits on the worktree's branch, for the Commits list.
+pub fn commits(req: &Request) -> Result<Response, Response> {
+    let list: Vec<Value> = git::log(&tree(req)?, 200)
+        .map_err(fail)?
+        .iter()
+        .map(|c| json!({ "sha": c.sha, "subject": c.subject, "author": c.author, "when": c.when }))
+        .collect();
+    Ok(Response::ok(json!(list)))
+}
+
+/// One commit's patch. The sha must be plain hex so it can never reach git as an option.
+pub fn commit_patch(req: &Request) -> Result<Response, Response> {
+    let tree = tree(req)?;
+    let sha = req.required("sha")?;
+    if !(4..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Response::error(400, "sha must be a hex commit id"));
+    }
+    Ok(Response::ok(json!({ "patch": git::show(&tree, &sha) })))
+}
+
 pub fn stage(req: &Request, on: bool) -> Result<Response, Response> {
     let tree = tree(req)?;
     let path = req.required("path")?;

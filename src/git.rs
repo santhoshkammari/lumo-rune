@@ -288,3 +288,66 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+
+
+/// One commit in the Code › Commits list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+    pub author: String,
+    pub when: String,
+}
+
+/// The newest `n` commits on the worktree's branch.
+pub fn log(tree: &Path, n: usize) -> Result<Vec<Commit>, String> {
+    let out = git(tree, &["log", &format!("-n{n}"), "--format=%H%x1f%s%x1f%an%x1f%ar"])?;
+    Ok(out.lines().filter_map(|l| {
+        let mut p = l.split('\x1f');
+        Some(Commit { sha: p.next()?.into(), subject: p.next()?.into(), author: p.next()?.into(), when: p.next()?.into() })
+    }).collect())
+}
+
+/// Largest commit patch the diff view gets; bigger ones (a vendored tree, an initial import)
+/// are cut at a file boundary so the view stays responsive.
+const MAX_SHOW_BYTES: usize = 1_500_000;
+
+/// A commit's patch, for the diff view, cut to [`MAX_SHOW_BYTES`] at a file boundary.
+pub fn show(tree: &Path, sha: &str) -> String {
+    let patch = git(tree, &["show", "--format=", "--patch", "--no-color", sha]).unwrap_or_default();
+    cap_patch(patch, MAX_SHOW_BYTES)
+}
+
+fn cap_patch(mut patch: String, max: usize) -> String {
+    if patch.len() <= max {
+        return patch;
+    }
+    let mut cut = max;
+    while !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let end = patch[..cut].rfind("\ndiff --git ").map(|i| i + 1).unwrap_or(cut);
+    patch.truncate(end);
+    patch
+}
+
+/// Every file in the worktree that git would show: tracked plus untracked, ignored left out.
+pub fn files(tree: &Path) -> Vec<String> {
+    let mut v: Vec<String> = git(tree, &["ls-files", "--cached", "--others", "--exclude-standard"])
+        .unwrap_or_default().lines().map(str::to_string).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+#[cfg(test)]
+mod show_tests {
+    #[test]
+    fn big_patches_are_cut_at_a_file() {
+        let one = "diff --git a/x b/x\n+1\n";
+        let p = one.repeat(10);
+        assert_eq!(super::cap_patch(p.clone(), 1000), p);
+        let cut = super::cap_patch(p, one.len() * 3 + 15);
+        assert_eq!(cut, one.repeat(3));
+    }
+}

@@ -430,6 +430,8 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "files"]) => code::files(req)?,
         ("GET", ["api", "file"]) => code::file(req)?,
         ("GET", ["api", "diff"]) => code::file_diff(req)?,
+        ("GET", ["api", "commits"]) => code::commits(req)?,
+        ("GET", ["api", "commit", "patch"]) => code::commit_patch(req)?,
         ("POST", ["api", "stage"]) => code::stage(req, true)?,
         ("POST", ["api", "unstage"]) => code::stage(req, false)?,
         ("POST", ["api", "commit"]) => code::commit(req)?,

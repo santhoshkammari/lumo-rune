@@ -128,6 +128,17 @@ pub struct State {
     stat_cache: HashMap<String, String>,
     /// Worktree dirty counts, requested only when the worktree picker opens.
     dirty_job: Latest<HashMap<PathBuf, usize>>,
+    /// Code tab: which part is open, the worktree's files and open folders, the file being
+    /// read, and the commit list with the commit whose patch is shown.
+    code_mode: CodeMode,
+    tree_files: Vec<String>,
+    files_job: Latest<(PathBuf, Vec<String>)>,
+    open_dirs: std::collections::HashSet<String>,
+    file_filter: TextEdit,
+    code_file: Option<rich::Peek>,
+    commits: Vec<git::Commit>,
+    commits_job: Latest<Vec<git::Commit>>,
+    commit_sel: Option<String>,
     dirty_cache: HashMap<PathBuf, usize>,
     /// Derived display data recomputed in `poll`, never in the render function.
     cache: view::ViewCache,
@@ -163,6 +174,14 @@ pub struct State {
     /// A short-lived Copied toast: title, detail, when it appeared.
     toast: Option<(String, String, Instant)>,
     theme: theme::Theme,
+}
+
+/// The three parts of the Code tab: browse the files, the working changes, the history.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeMode {
+    Files,
+    Changes,
+    Commits,
 }
 
 /// What the right panel lists.
@@ -337,6 +356,15 @@ impl State {
             duplicate_job: Latest::default(),
             stat_cache: HashMap::new(),
             dirty_job: Latest::default(),
+            code_mode: CodeMode::Files,
+            tree_files: vec![],
+            files_job: Latest::default(),
+            open_dirs: Default::default(),
+            file_filter: TextEdit::new(""),
+            code_file: None,
+            commits: vec![],
+            commits_job: Latest::default(),
+            commit_sel: None,
             dirty_cache: HashMap::new(),
             cache: view::ViewCache::default(),
             kit: theme::Theme::default().kit(),
@@ -581,8 +609,36 @@ impl State {
         });
     }
 
-    /// Requests the selected file's patch on a worker.
+    /// Opens one part of the Code tab and loads what it shows.
+    fn set_code_mode(&mut self, mode: CodeMode) {
+        self.code_mode = mode;
+        self.dd = None;
+        self.load_code_part();
+        self.load_diff();
+    }
+
+    /// The file list (Files) or the history (Commits) of the active worktree, off the UI thread.
+    fn load_code_part(&mut self) {
+        let tree = self.active.clone();
+        match self.code_mode {
+            CodeMode::Files => self.files_job.request(tree, |t| { let f = git::files(&t); (t, f) }),
+            CodeMode::Commits => self.commits_job.request(tree, |t| git::log(&t, 300).unwrap_or_default()),
+            CodeMode::Changes => {}
+        }
+    }
+
+    /// Requests the selected file's patch on a worker (Changes), or the chosen commit's (Commits).
     fn load_diff(&mut self) {
+        if self.code_mode == CodeMode::Commits {
+            let Some(sha) = self.commit_sel.clone() else {
+                self.diff.set_files(vec![]);
+                return;
+            };
+            let tree = self.active.clone();
+            self.diff_job.cancel();
+            self.diff_job.request((tree, sha), |(tree, sha)| git::show(&tree, &sha));
+            return;
+        }
         if self.selected.as_ref().is_none_or(|p| !self.changes.iter().any(|c| &c.path == p)) {
             self.selected = self.changes.first().map(|c| c.path.clone());
         }
@@ -992,6 +1048,8 @@ fn setup(s: &mut State, waker: Waker) {
     s.pr_patch_job.set_waker(waker.clone());
     s.stat_job.set_waker(waker.clone());
     s.dirty_job.set_waker(waker.clone());
+    s.files_job.set_waker(waker.clone());
+    s.commits_job.set_waker(waker.clone());
     s.duplicate_job.set_waker(waker.clone());
     // `new()` requested this before a waker existed; re-issue so the first refresh wakes the UI.
     s.refresh_job.cancel();
@@ -1047,6 +1105,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.changes = d.changes;
         s.pr_patch_key = None;
         s.stat_cache.clear();
+        s.load_code_part();
         s.load_diff();
         changed = true;
     }
@@ -1068,6 +1127,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(counts) = s.dirty_job.take() {
         s.dirty_cache = counts;
+        changed = true;
+    }
+    if let Some((tree, files)) = s.files_job.take() {
+        if tree == s.active {
+            s.tree_files = files;
+        }
+        changed = true;
+    }
+    if let Some(list) = s.commits_job.take() {
+        s.commits = list;
         changed = true;
     }
     if let Some(copy) = s.duplicate_job.take() {
