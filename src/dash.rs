@@ -290,7 +290,8 @@ fn author() -> String {
 
 /// ISO timestamp in local time, in the CLI's 2026-12-01T10:30:45+05:30 shape.
 fn stamp() -> String {
-    iso(work::now() as i64, work::utc_offset())
+    let unix = work::now() as i64;
+    iso(unix, work::utc_offset_at(unix))
 }
 
 fn iso(unix: i64, off: i64) -> String {

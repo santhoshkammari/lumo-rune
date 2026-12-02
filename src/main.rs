@@ -1077,6 +1077,9 @@ fn setup(s: &mut State, waker: Waker) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let profile = prof_start();
+    // The sidebar clock and the live board are always on screen; ask for the next second
+    // instead of keeping a heartbeat thread awake for the life of the app.
+    tx.wake_after(Duration::from_secs(1));
     let mut changed = s.ws.poll();
     changed |= dropzone::poll(s, tx);
     if s.toast.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(3)) {

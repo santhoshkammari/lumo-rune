@@ -178,7 +178,7 @@ pub fn shot(src: &Path, all: bool) -> Shot {
     }
     if st.busy.insert(out.clone()) {
         let (src, out2) = (src.to_path_buf(), out.clone());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-page-shot", move || {
             let ok = render(&src, &out2, pdf_all);
             let mut st = shots().lock().unwrap();
             st.busy.remove(&out2);

@@ -417,7 +417,7 @@ pub fn save_agent(m: &Member) -> Result<(), String> {
            agent = excluded.agent, effort = excluded.effort, permission = excluded.permission, tools_off = excluded.tools_off, hidden = 0",
         params![m.handle, m.display, m.persona, m.model, m.directory, m.agent, m.effort, m.permission, m.tools_off, HUMAN, now()]).map_err(|e| e.to_string())?;
     if crate::access::sync(m)? {
-        std::thread::spawn(crate::access::reload_opencode);
+        crate::access::reload_opencode();
     }
     let general: Option<i64> = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).ok();
     if let Some(g) = general {
@@ -622,7 +622,7 @@ pub fn deliver_live(handle: &str, channel: i64, message: i64, body: &str, deps: 
     // session, so follow it here until it is quiet.
     if !turn_busy(handle, channel) {
         let (h, d) = (handle.to_string(), deps.clone());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-follow-turn", move || {
             if let Some(_lock) = TurnLock::take(&h, channel) {
                 follow_session(&session, None, |text| { let _ = post_at(&d.board_db, channel, &h, text); });
             }
@@ -838,13 +838,13 @@ pub fn run_turn_chain(
                 let mut again = started.clone();
                 mark_turn_start(&mut again, &deps.board_db, &handle, channel);
                 let (h, d, r) = (handle.clone(), deps.clone(), running.clone());
-                std::thread::spawn(move || run_turn_chain(h, channel, d, again, r));
+                let _ = rune::task::spawn("lumo-turn", move || run_turn_chain(h, channel, d, again, r));
                 // The scan below would find the same message; that turn is already starting.
                 running.push((handle.clone(), channel));
             }
             for (next, ch) in wake_after_turn(&deps.board_db, &started, &running) {
                 let (deps, started, running) = (deps.clone(), started.clone(), running.clone());
-                std::thread::spawn(move || run_turn_chain(next, ch, deps, started, running));
+                let _ = rune::task::spawn("lumo-turn", move || run_turn_chain(next, ch, deps, started, running));
             }
         }
         Err(e) if e != BUSY => {
@@ -1440,37 +1440,33 @@ pub struct Usage {
     pub windows: Vec<(String, f64, f64)>,
 }
 
-// ---------- local time without a date crate ----------
+// ---------- local time ----------
 
-pub(crate) fn utc_offset() -> i64 {
-    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| {
-        let z = Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let sign = if z.starts_with('-') { -1 } else { 1 };
-        let d = z.trim_start_matches(['+', '-']);
-        let (h, m) = (d.get(0..2).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0), d.get(2..4).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0));
-        sign * (h * 3600 + m * 60)
-    })
+/// The OS time zone's offset east of UTC, in seconds, at a unix second. The OS answers with the
+/// rules of that instant's own year, so a past or future time keeps its own daylight saving.
+pub(crate) fn utc_offset_at(unix: i64) -> i64 {
+    i64::from(rune::LocalTime::at(unix.saturating_mul(1000)).offset)
 }
 
-/// ("2:05:09 PM", "Sat, 28 Nov") for unix seconds, in local time.
+/// ("2:05:09 PM", "Sat, 28 Nov") for unix seconds, in local time at that instant.
 pub fn local_clock(unix: i64) -> (String, String) {
-    let t = unix + utc_offset();
-    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
-    // Civil-from-days (Howard Hinnant).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
-    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
-    let h = secs / 3600;
-    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
-    (format!("{h12}:{:02}:{:02} {}", secs % 3600 / 60, secs % 60, if h < 12 { "AM" } else { "PM" }), format!("{wd}, {d} {mon}"))
+    clock_at(rune::LocalTime::at(unix.saturating_mul(1000)))
+}
+
+/// The clock fields for one local instant, split the way the sidebar card and exports show them.
+fn clock_at(t: rune::LocalTime) -> (String, String) {
+    let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
+    let meridiem = if t.hour < 12 { "AM" } else { "PM" };
+    let wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday(t.year, t.month, t.day)];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(t.month - 1) as usize];
+    (format!("{h12}:{:02}:{:02} {meridiem}", t.minute, t.second), format!("{wd}, {} {mon}", t.day))
+}
+
+/// Day of the week for a civil date, 0 = Sunday (Sakamoto's method).
+fn weekday(y: i32, m: u32, d: u32) -> usize {
+    const SHIFT: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    ((y + y / 4 - y / 100 + y / 400 + SHIFT[(m - 1) as usize] + d as i32).rem_euclid(7)) as usize
 }
 
 #[cfg(test)]
@@ -1550,12 +1546,16 @@ mod more_tests {
     }
 
     #[test]
-    fn clock_formats_known_day() {
-        let (_, date) = local_clock(1_795_893_444 - utc_offset());
-        assert_eq!(date, "Sat, 28 Nov");
-        assert_eq!(local_clock(-utc_offset()).1, "Thu, 1 Jan");
-        assert_eq!(local_clock(13 * 3600 + 5 * 60 + 9 - utc_offset()).0, "1:05:09 PM");
-        assert_eq!(local_clock(-utc_offset()).0, "12:00:00 AM");
+    fn clock_formats_known_days() {
+        // Fixed offsets, so the check does not depend on this machine's time zone.
+        let at = |unix: i64, offset: i32| clock_at(rune::LocalTime::at_offset(unix * 1000, offset));
+        assert_eq!(at(0, 0), ("12:00:00 AM".to_string(), "Thu, 1 Jan".to_string()));
+        assert_eq!(at(13 * 3600 + 5 * 60 + 9, 0).0, "1:05:09 PM");
+        assert_eq!(at(12 * 3600, 0).0, "12:00:00 PM");
+        // 2026-11-28T00:00:00Z is a Saturday; a +05:30 clock reads its own date and hour.
+        assert_eq!(at(1_795_824_000, 0).1, "Sat, 28 Nov");
+        assert_eq!(at(1_795_824_000, 19_800).0, "5:30:00 AM");
+        assert_eq!(at(1_795_824_000, 19_800).1, "Sat, 28 Nov");
         assert_eq!(channel_slug(" My Channel #2 "), "my-channel-2");
     }
 }

@@ -323,12 +323,8 @@ impl Ws {
         self.chat_load.set_waker(waker.clone());
         self.autos_load.set_waker(waker.clone());
         self.autos_job.set_waker(waker.clone());
-        self.waker = Some(waker.clone());
-        // One heartbeat for live channels and the clock; poll decides whether anything is due.
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            waker();
-        });
+        self.waker = Some(waker);
+        // The clock card and the live board need a 1 Hz poll; `State::poll` asks Rune for it.
         self.reload_board();
     }
 
@@ -624,7 +620,7 @@ impl Ws {
         self.running.push((handle.clone(), channel));
         work::mark_turn_start(&mut self.turn_started, &work::board_db(), &handle, channel);
         let (tx, waker) = (self.done_tx.clone(), self.waker.clone());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-agent-turn", move || {
             let r = work::run_agent(&handle, channel, &work::TurnDeps::production());
             let _ = tx.send((handle, channel, r));
             if let Some(w) = waker {
@@ -640,7 +636,7 @@ impl Ws {
         }
         self.talking.push((key.clone(), handle.clone()));
         let (tx, waker) = (self.talk_tx.clone(), self.waker.clone());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-talk-turn", move || {
             let r = turn();
             let _ = tx.send((key, handle, r));
             if let Some(w) = waker {

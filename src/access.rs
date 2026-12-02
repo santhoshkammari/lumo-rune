@@ -95,7 +95,7 @@ pub fn sync(m: &Member) -> Result<bool, String> {
 /// Asks the local OpenCode service to reread its config, so a new or changed agent file counts.
 /// OpenCode does not watch agent files. A reload cancels permission prompts that are waiting.
 pub fn reload_opencode() {
-    std::thread::spawn(|| {
+    let _ = rune::task::spawn("lumo-opencode-reload", || {
         use opencode_kit::client::{Server, default_server};
         let server = opencode_kit::local_service::discover_local_server(&Server::new(&default_server()));
         // OpenCode answers 204 with no body; the client may report that as not JSON, but the reload ran.

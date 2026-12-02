@@ -1172,7 +1172,7 @@ fn choice_list(server: &Server, path: &str, kind: Kind) -> Vec<Choice> {
         }
         let Some(server) = self.server.clone() else { return };
         let id = info.id.clone();
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-session-view", move || {
             if let Err(e) = server.view(&id, idle) {
                 eprintln!("lumo: session view {id}: {e:?}");
             }

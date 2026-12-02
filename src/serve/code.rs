@@ -382,7 +382,7 @@ pub fn send_talk(req: &Request) -> Result<Response, Response> {
     let (context, dir) = talk_context(req, &repo, &kind, n);
     for (agent, lock) in locks {
         let (store, key, context, dir, github) = (store.clone(), key.clone(), context.clone(), dir.clone(), github.clone());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-pr-turn", move || {
             let _lock = lock;
             let reply = convo::ask(&store, &key, &agent, &dir, &context);
             let text = match reply {

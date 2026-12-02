@@ -167,7 +167,7 @@ pub fn deliver_live(store: &Path, key: &str, handle: &str, body: &str) -> bool {
     // The turn may have ended just before the send: follow the session here instead.
     if !work::lock_live(&lock) {
         let (store, key, handle) = (store.to_path_buf(), key.to_string(), handle.to_string());
-        std::thread::spawn(move || {
+        let _ = rune::task::spawn("lumo-follow-talk", move || {
             if let Some(_lock) = work::TurnLock::take_at(turn_lock_path(&store, &key, &handle)) {
                 work::follow_session(&session, None, |text| { let _ = add(&store, &key, &handle, text); });
             }

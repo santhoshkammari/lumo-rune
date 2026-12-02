@@ -83,7 +83,7 @@ pub fn send_chat(req: &Request) -> Result<Response, Response> {
         persona: "You are the user's home assistant, running in their workspace folder.".into(),
         ..work::Member::default()
     };
-    std::thread::spawn(move || {
+    let _ = rune::task::spawn("lumo-chat-turn", move || {
         let _lock = lock;
         if let Err(e) = convo::ask(&dir, CHAT, &me, std::path::Path::new(""), "Chat with the user in Lumo.") {
             let _ = convo::add(&dir, CHAT, &me.handle, &format!("⚠️ my turn failed: {e}"));
