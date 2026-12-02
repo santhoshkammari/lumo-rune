@@ -64,40 +64,33 @@ pub(super) fn channel_add(k: &Kit) -> El {
         }).build(k).key("chan-add")
 }
 
-/// Channel rows (with an inline create row and a ⋯ menu) and DM rows.
-pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
+/// Channel rows (with an inline create row and a ⋯ menu).
+pub(super) fn space_rows(s: &State, k: &Kit) -> Vec<El> {
     let ws = &s.ws;
-    let (mut chans, mut dms) = (vec![], vec![]);
+    let mut chans = vec![];
     if let Some(edit) = &ws.new_channel {
         chans.push(row().w_full().px(8.0).py(2.0).child(TextInput::new(edit).placeholder("new-channel · Enter")
             .on_edit(|s: &mut State| s.ws.new_channel.get_or_insert_with(|| TextEdit::new("")))
             .on_submit(|s: &mut State, _| s.ws.create_channel()).build(k).key("chan-new").grow(1.0)));
     }
     for c in &ws.board.channels {
+        if c.dm { continue; }
         let id = c.id;
         let on = ws.space == Space::Channels && ws.channel == Some(id);
         let busy = ws.running.iter().any(|(_, ch)| *ch == id);
-        let label = if c.dm { c.name.trim_start_matches("dm-").to_string() } else { c.name.clone() };
-        let mut r = SidebarRow::new(label.clone()).height(28.0).selected(on)
+        let mut r = SidebarRow::new(c.name.clone()).height(28.0).selected(on)
             .on_select(move |s: &mut State, _| s.ws.open_channel(id));
         let menu = ws.chan_menu == Some(id);
         if busy {
             r = r.trailing(dot(amber()));
         } else if c.unread > 0 && !on {
             r = r.trailing(Badge::new(c.unread.to_string()).variant(BadgeVariant::Accent).build(k));
-        } else if !c.dm {
+        } else {
             r = r.trailing(IconButton::new(&DOTS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).expanded(menu)
                 .label("Channel actions").on_press(move |s: &mut State| s.ws.chan_menu = if s.ws.chan_menu == Some(id) { None } else { Some(id) })
                 .build(k).key(format!("ch-dots-{id}")));
         }
-        r = if c.dm { r.avatar(avatar(&label, 18.0, k)) } else { r.icon(&HASH) };
-        let target = if c.dm { crate::ctx::Target::Agent(label.clone()) } else { crate::ctx::Target::Channel(id) };
-        let el = crate::ctx::on_right(r.build(k).key(format!("ch-{id}")), target);
-        if c.dm {
-            dms.push(el);
-            continue;
-        }
-        chans.push(el);
+        chans.push(crate::ctx::on_right(r.icon(&HASH).build(k).key(format!("ch-{id}")), crate::ctx::Target::Channel(id)));
         if menu {
             chans.push(SidebarRow::new("Clear messages").icon(&glyphs::DASH).depth(1).height(28.0)
                 .on_select(move |s: &mut State, _| {
@@ -110,7 +103,7 @@ pub(super) fn space_rows(s: &State, k: &Kit) -> (Vec<El>, Vec<El>) {
                 .on_select(move |s: &mut State, _| s.ws.drop_channel(id, true)).build(k).key(format!("ch-del-{id}")));
         }
     }
-    (chans, dms)
+    chans
 }
 
 /// Bottom-left card: a live clock with the Settings gear at the right. The fuel strip

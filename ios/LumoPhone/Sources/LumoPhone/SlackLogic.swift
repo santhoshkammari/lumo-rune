@@ -22,14 +22,12 @@ enum HomeFilter: String, CaseIterable, Sendable {
     case all = "All conversations"
     case unreads = "Unreads"
     case channels = "Channels"
-    case dms = "Direct messages"
 }
 
 /// Home's lists after sorting and filtering.
 struct HomeLayout<C: Conversation> {
     var unreads: [C] = []
     var channels: [C] = []
-    var dms: [C] = []
 }
 
 enum Slackish {
@@ -46,7 +44,6 @@ enum Slackish {
             case .all: true
             case .unreads: c.unread > 0
             case .channels: !c.dm
-            case .dms: c.dm
             }
         }
         let ordered = shown.sorted { a, b in
@@ -60,7 +57,6 @@ enum Slackish {
         out.unreads = unreadsOnTop ? ordered.filter { $0.unread > 0 } : []
         let rest = unreadsOnTop ? ordered.filter { $0.unread == 0 } : ordered
         out.channels = rest.filter { !$0.dm }
-        out.dms = rest.filter { $0.dm }
         return out
     }
 

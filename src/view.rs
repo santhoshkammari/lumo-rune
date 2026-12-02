@@ -357,7 +357,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
             .on_select(|s: &mut State, tx: &mut Tx| s.add_folder(tx)).build(k).key("add-folder").grow(1.0))
         .child(toggle);
 
-    let (chans, dms) = space_view::space_rows(s, k);
+    let chans = space_view::space_rows(s, k);
     let mut section = SidebarSection::new("Folders").count(s.repos.len());
     for p in &s.repos {
         section = section.rows(folder_rows(s, p, k));
@@ -375,9 +375,6 @@ fn sidebar(s: &State, k: &Kit) -> El {
         sb = sb.section(section);
     }
     sb = sb.section(SidebarSection::new("Channels").count(s.ws.board.channels.iter().filter(|c| !c.dm).count()).action(space_view::channel_add(k)).rows(chans));
-    if !dms.is_empty() {
-        sb = sb.section(SidebarSection::new("Direct messages").count(dms.len()).rows(dms));
-    }
     sb.build(k)
 }
 

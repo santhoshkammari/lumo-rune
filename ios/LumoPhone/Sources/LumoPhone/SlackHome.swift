@@ -2,7 +2,7 @@ import SwiftUI
 
 extension Channel: Conversation {}
 
-/// Home, Slack-style: aubergine header, tiles, collapsible Unreads / Channels / DMs / Agents, floating "+".
+/// Home, Slack-style: aubergine header, tiles, collapsible Unreads / Channels / Agents sections, floating "+".
 struct SlackHome: View {
     @Environment(AppModel.self) private var model
     @State private var path = NavigationPath()
@@ -12,9 +12,7 @@ struct SlackHome: View {
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
-    @AppStorage("home.open.dms") private var openDMs = true
     @State private var searching = false
-    @State private var composing = false
     @State private var addingAgent = false
     @State private var preferences = false
     @State private var counts = HomeCounts()
@@ -60,7 +58,6 @@ struct SlackHome: View {
                     try? await Task.sleep(for: .seconds(8))
                 }
             }
-            .sheet(isPresented: $composing) { NewMessageSheet { open($0) } }
             .sheet(isPresented: $searching) { SearchView() }
             .confirmationDialog(deleting.map { deleteTitle($0) } ?? "", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { c in
                 Button(c.dm && model.member(c.title)?.kind == "agent" ? "Remove @\(c.title)" : "Delete", role: .destructive) { Task { await confirmDelete(c) } }
@@ -172,23 +169,9 @@ struct SlackHome: View {
                 ForEach(layout.unreads) { conversationRow($0) }
             }
         }
-        if filter != .dms {
-            group(title: "Channels", symbol: "number", expanded: $openChannels, open: { path.append(Route.browse) }) {
-                ForEach(layout.channels) { conversationRow($0) }
-                AddChannelRow { open($0) }
-            }
-        }
-        if filter != .channels {
-            group(title: "Direct Messages", symbol: "bubble.left.and.bubble.right", expanded: $openDMs, open: { composing = true }) {
-                if filter == .all {
-                    NavigationLink(value: Route.dash) {
-                        SidebarRow(title: "\(model.meName) (you)") { MeAvatar(size: 26) }
-                    }
-                    .buttonStyle(.plain)
-                }
-                ForEach(layout.dms) { conversationRow($0) }
-                AddRow(title: "Start a new message") { composing = true }
-            }
+        group(title: "Channels", symbol: "number", expanded: $openChannels, open: { path.append(Route.browse) }) {
+            ForEach(layout.channels) { conversationRow($0) }
+            AddChannelRow { open($0) }
         }
         AddRow(title: "Add teammates") { addingAgent = true }.padding(.top, 6)
     }
