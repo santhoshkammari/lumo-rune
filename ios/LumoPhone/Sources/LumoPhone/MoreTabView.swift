@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Slack's workspace switcher: slides in from the left over the dimmed app.
-struct WorkspaceDrawer: View {
+/// The More tab: the workspaces you can switch between, the repo the Code and PR tabs show,
+/// and Preferences/Help. A system List in the 4th tab destination — the official sidebarAdaptable
+/// pattern, control layer only, no glass.
+struct MoreTabView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: Connection?
     @State private var adding = false
@@ -9,70 +11,84 @@ struct WorkspaceDrawer: View {
     @State private var help = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    title("Workspaces")
-                    VStack(spacing: 4) { ForEach(model.connections) { c in row(c) } }
-                        .padding(.horizontal, 10)
-                    footer("plus", "Add a workspace") { adding = true }
-
-                    title("Repo")
-                    RepoMenu {
-                        HStack(spacing: 14) {
-                            Image(systemName: "folder").font(.title3).frame(width: 28)
-                            Text(model.repoName).font(.body.weight(.semibold)).lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
-                        }
-                        .foregroundStyle(Slack.strong)
-                        .padding(.horizontal, 14).frame(height: 48)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
-                        .padding(.horizontal, 10)
+        List {
+            Section {
+                headerRow
+            }
+            Section("Workspaces") {
+                ForEach(model.connections) { workspaceRow($0) }
+                addRow("Add a workspace", "plus") { adding = true }
+            }
+            Section("Repo") {
+                RepoMenu {
+                    HStack(spacing: 14) {
+                        Image(systemName: "folder").font(.title3).frame(width: 28)
+                        Text(model.repoName).font(.body.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
                     }
-                    footer("plus", "Add a repo") { model.addingRepo = true }
+                    .foregroundStyle(Slack.strong)
+                    .frame(height: 48)
+                    .contentShape(.rect)
                 }
-                .padding(.top, 6)
+                addRow("Add a repo", "plus") { model.addingRepo = true }
             }
-            .scrollIndicators(.hidden)
-            Rectangle().fill(Slack.line).frame(height: 1)
-            HStack(spacing: 0) {
-                footer("gearshape", "Preferences") { preferences = true }
-                Button("Help", systemImage: "questionmark.circle") { help = true }
-                    .labelStyle(.iconOnly).font(.title3).foregroundStyle(Slack.strong).frame(width: 56, height: 50)
+            Section {
+                Button { preferences = true } label: { Label("Preferences", systemImage: "gearshape") }
+                Button { help = true } label: { Label("Help", systemImage: "questionmark.circle") }
             }
-            .padding(.vertical, 4)
         }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(Slack.raised.ignoresSafeArea())
+        .scrollIndicators(.hidden)
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
         .sheet(isPresented: $help) { HelpView() }
     }
 
-    private func title(_ text: String) -> some View {
-        Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted).textCase(.uppercase)
-            .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 8)
-    }
-
-    private func row(_ c: Connection) -> some View {
-        let on = c.id == model.active?.id
-        return HStack(spacing: 14) {
-            Text(String(c.name.prefix(1)).uppercased())
-                .font(.headline.weight(.bold)).foregroundStyle(Slack.strong)
-                .frame(width: 38, height: 38)
-                .background(Slack.bubble, in: .rect(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(on ? Slack.strong : .clear, lineWidth: 1.5))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(c.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
-                HStack(spacing: 5) {
-                    if on { Circle().fill(model.reachable ? Slack.presence : Slack.muted).frame(width: 7, height: 7) }
-                    Text(on ? (model.reachable ? "Online" : "Offline") + " · " + c.host : c.host)
-                        .font(.footnote).foregroundStyle(Slack.muted).lineLimit(1)
+    /// The active workspace: the living loop, its name, and online status.
+    private var headerRow: some View {
+        HStack(spacing: 14) {
+            WorkspaceLogo(size: 46)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.active?.name ?? "Lumo").font(.headline).foregroundStyle(Slack.strong).lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle().fill(model.reachable ? Slack.presence : Slack.muted).frame(width: 7, height: 7)
+                    Text(model.reachable ? "Online" : "Offline")
+                    Text("· " + (model.active?.host ?? "—"))
                 }
+                .font(.footnote).foregroundStyle(Slack.muted)
             }
             Spacer(minLength: 4)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func workspaceRow(_ c: Connection) -> some View {
+        let on = c.id == model.active?.id
+        return HStack(spacing: 14) {
+            Button { if !on { model.use(c) } } label: {
+                HStack(spacing: 14) {
+                    Text(String(c.name.prefix(1)).uppercased())
+                        .font(.headline.weight(.bold)).foregroundStyle(Slack.strong)
+                        .frame(width: 38, height: 38)
+                        .background(Slack.bubble, in: .rect(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(on ? Slack.strong : .clear, lineWidth: 1.5))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(c.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
+                        HStack(spacing: 5) {
+                            if on { Circle().fill(model.reachable ? Slack.presence : Slack.muted).frame(width: 7, height: 7) }
+                            Text(on ? (model.reachable ? "Online" : "Offline") + " · " + c.host : c.host)
+                                .font(.footnote).foregroundStyle(Slack.muted).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 4)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(on ? .isSelected : [])
+            .accessibilityLabel(c.name)
             Menu {
                 Button("Edit", systemImage: "pencil") { editing = c }
                 Button("Delete", systemImage: "trash", role: .destructive) { delete(c) }
@@ -81,24 +97,12 @@ struct WorkspaceDrawer: View {
             }
             .accessibilityLabel("Workspace options")
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(on ? Slack.line : .clear, in: .rect(cornerRadius: 14))
-        .contentShape(.rect)
-        .onTapGesture {
-            if !on { model.use(c) }
-            withAnimation(.snappy) { model.drawer = false }
-        }
+        .padding(.horizontal, 10)
     }
 
-    private func footer(_ symbol: String, _ title: String, _ tap: @escaping () -> Void) -> some View {
+    private func addRow(_ title: String, _ symbol: String, _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
-            HStack(spacing: 16) {
-                Image(systemName: symbol).font(.title3).frame(width: 28)
-                Text(title).font(.body)
-                Spacer()
-            }
-            .foregroundStyle(Slack.strong)
-            .padding(.horizontal, 20).frame(height: 50).contentShape(.rect)
+            Label(title, systemImage: symbol).foregroundStyle(Slack.strong)
         }
         .buttonStyle(.plain)
     }
@@ -227,7 +231,7 @@ struct HelpView: View {
         ("square.slash", "Clear a channel", "Send /clear to wipe the conversation's history."),
         ("bell", "Activity", "Mentions, DMs and threads from agents land in Activity."),
         ("line.3.horizontal.decrease", "Sort and filter", "The filter button on Home sorts sections and hides what you don't need."),
-        ("server.rack", "Workspaces", "Each workspace is one laptop running `lumo-rune serve`. Swipe right on Home to switch."),
+        ("server.rack", "Workspaces", "Each workspace is one laptop running `lumo-rune serve`. Open the More tab (bottom right) to switch."),
     ]
 
     var body: some View {

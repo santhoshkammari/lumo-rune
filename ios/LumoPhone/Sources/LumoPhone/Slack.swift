@@ -86,7 +86,6 @@ enum Slack {
     static var bannerFill: Color { raised }
     static var bannerBorder: Color { c(t.hex.4, 0.12) }
     static let presence = Color(uiColor: rgb(0x2BAC76))
-    static let drawerWidth: CGFloat = 338
 }
 
 // MARK: Header
