@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The More tab: the workspaces you can switch between, the repo the Code and PR tabs show,
-/// and Preferences/Help. A system List in the 4th tab destination — the official sidebarAdaptable
-/// pattern, control layer only, no glass.
-struct MoreTabView: View {
+/// The sidebar: the workspaces you can switch between, the repo the Code and PR tabs show,
+/// and Preferences/Help. A system List in the split's leading column — the official
+/// NavigationSplitView pattern, control layer only, no glass.
+struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: Connection?
     @State private var adding = false
@@ -114,7 +114,7 @@ struct MoreTabView: View {
     }
 }
 
-/// You, your workspace, every screen that used to live in More, and the look of Home.
+/// You, your workspace, every screen the sidebar routes to, and the look of Home.
 struct PreferencesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -231,7 +231,7 @@ struct HelpView: View {
         ("square.slash", "Clear a channel", "Send /clear to wipe the conversation's history."),
         ("bell", "Activity", "Mentions, DMs and threads from agents land in Activity."),
         ("line.3.horizontal.decrease", "Sort and filter", "The filter button on Home sorts sections and hides what you don't need."),
-        ("server.rack", "Workspaces", "Each workspace is one laptop running `lumo-rune serve`. Open the More tab (bottom right) to switch."),
+        ("server.rack", "Workspaces", "Each workspace is one laptop running `lumo-rune serve`. Open the sidebar (top-left ☰) to switch."),
     ]
 
     var body: some View {

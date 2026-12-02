@@ -120,15 +120,17 @@ over an empty, flat strip is a grey slab with a rim — it samples nothing, so n
   selected items and muted for the rest, and never a low-contrast grey label on glass. Test the bar
   over a light photo, a dark chat and a bright document.
 - **VoiceOver**: the glass is decoration. Every control in it needs its own label, and a selected
-  tab needs `.isSelected`. The system tab bar announces itself as a tab bar ("Home, tab, 1 of 4");
+  tab needs `.isSelected`. The system tab bar announces itself as a tab bar ("Home, tab, 1 of 3");
   a future custom bar would not.
 - **Dark/light**: glass adapts; never hardcode white/black text on it.
 
 ## The tab bar is the system bar
 
-The app uses the **system** `TabView` tab bar — one control/navigation layer, four tabs (Home, Activity,
-Dash, More), system-drawn glass, Dynamic Type, VoiceOver, keyboard and reduce-transparency
-handling included. The voice action (tap to record, hold and release) is an action, not a screen:
+The app uses the **system** `TabView` tab bar as the detail column's control layer — one
+navigation layer, three tabs (Home, Activity, Dash), system-drawn glass, Dynamic Type, VoiceOver,
+keyboard and reduce-transparency handling included. It is built on a system `NavigationSplitView`
+root whose leading column is the workspace sidebar (workspaces, repo, Preferences, Help); the sidebar
+is the system-managed column, never a custom drawer. The voice action (tap to record, hold and release) is an action, not a screen:
 it lives as a toolbar/floating control (`VoiceButton` in the Activity and Dash toolbars, and
 inside Home's floating header capsule), never in the tab bar. New chrome work: use the system
 bar and put custom glass on toolbars, floating buttons and filter pills — not as a replacement bar.

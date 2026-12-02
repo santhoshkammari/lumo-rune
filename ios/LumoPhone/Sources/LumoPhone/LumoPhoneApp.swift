@@ -219,51 +219,53 @@ final class AppModel {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @State private var preferredColumn: NavigationSplitViewColumn = .detail
 
     var body: some View {
         @Bindable var model = model
-        // One system TabView, not a hand-drawn bar or split view. sidebarAdaptable draws the
-        // controls the way the platform prefers at each size: a bottom tab bar on iPhone, a
-        // sidebar on iPad, one toolbar per tab — and every tab pushes Route screens via its own stack.
-        return TabView(selection: $model.tab) {
-            Tab("Home", systemImage: "house", value: "home") { SlackHome() }
-            Tab("Activity", systemImage: "bell", value: "activity") {
-                NavigationStack {
-                    ActivityView(pushed: true)
-                        .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
-                        .slackRoutes()
+        // The official split: the system sidebar (workspaces, repo, Preferences, Help) in the
+        // leading column and the system TabView in the detail column. On iPhone the split is
+        // compact: the detail column shows and the system sidebar toggle (top-left) pushes the
+        // sidebar over it with the system animation. The mic is a voice action, never a tab.
+        return NavigationSplitView(preferredCompactColumn: $preferredColumn) {
+            SidebarView()
+        } detail: {
+            TabView(selection: $model.tab) {
+                Tab("Home", systemImage: "house", value: "home") { SlackHome() }
+                Tab("Activity", systemImage: "bell", value: "activity") {
+                    NavigationStack {
+                        ActivityView(pushed: true)
+                            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
+                            .slackRoutes()
+                    }
+                }
+                Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
+                    NavigationStack { DashView().slackRoutes() }
                 }
             }
-            Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
-                NavigationStack { DashView().slackRoutes() }
-            }
-            Tab("More", systemImage: "ellipsis", value: "more") {
-                NavigationStack { MoreTabView() }
-            }
-        }
-        .tabViewStyle(.sidebarAdaptable)
-        .tint(Slack.tabTint)
-        .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
-        .background(Slack.background)
-        .id(model.activeID)
-        .task(id: model.activeID) {
-            Notifier.shared.start(model)
-            await model.refresh()
-            await model.loadFeed()
-            await Notifier.shared.check(model)
-            // Agents made by other agents show up within seconds, here and on the desktop.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(8))
+            .tint(Slack.tabTint)
+            .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
+            .background(Slack.background)
+            .id(model.activeID)
+            .task(id: model.activeID) {
+                Notifier.shared.start(model)
                 await model.refresh()
-                await model.loadChannels()
+                await model.loadFeed()
                 await Notifier.shared.check(model)
+                // Agents made by other agents show up within seconds, here and on the desktop.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(8))
+                    await model.refresh()
+                    await model.loadChannels()
+                    await Notifier.shared.check(model)
+                }
             }
-        }
-        .sheet(isPresented: $model.addingRepo) { AddRepoSheet().opensLinks(model) }
-        .fullScreenCover(item: $model.opening) { OpenerView(opening: $0) }
-        .opensLinks(model)
-        .sheet(isPresented: .constant(!model.connected)) {
-            ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
+            .sheet(isPresented: $model.addingRepo) { AddRepoSheet().opensLinks(model) }
+            .fullScreenCover(item: $model.opening) { OpenerView(opening: $0) }
+            .opensLinks(model)
+            .sheet(isPresented: .constant(!model.connected)) {
+                ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
+            }
         }
     }
 }
