@@ -75,6 +75,15 @@ pub fn clear(channel: i64) -> Response {
     Response::from_result(work::clear_channel(channel).map(|_| json!({ "ok": true })))
 }
 
+pub fn delete_channel(channel: i64) -> Response {
+    Response::from_result(work::delete_channel(channel).map(|_| json!({ "ok": true })))
+}
+
+/// Hides the agent and archives its DM; saving the agent again brings both back.
+pub fn delete_agent(handle: &str) -> Response {
+    Response::from_result(work::delete_agent(handle).map(|_| json!({ "ok": true })))
+}
+
 pub fn members() -> Response {
     let board = work::load_board(None);
     if let Some(e) = board.error {

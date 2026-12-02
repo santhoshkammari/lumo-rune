@@ -19,6 +19,7 @@ struct SlackHome: View {
     @State private var counts = HomeCounts()
     @State private var countsAt: Date?
     @State private var error: String?
+    @State private var deleting: Channel?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -60,6 +61,12 @@ struct SlackHome: View {
                 }
             }
             .sheet(isPresented: $composing) { NewMessageSheet { open($0) } }
+            .confirmationDialog(deleting.map { deleteTitle($0) } ?? "", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { c in
+                Button(c.dm && model.member(c.title)?.kind == "agent" ? "Remove @\(c.title)" : "Delete", role: .destructive) { Task { await confirmDelete(c) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { c in
+                Text(c.dm && model.member(c.title)?.kind == "agent" ? "The agent is hidden and its DM archived. Adding it again brings both back." : "Its messages are deleted for good.")
+            }
             .sheet(isPresented: $addingAgent) { AgentEditor(member: nil) }
             .sheet(isPresented: $preferences) { PreferencesView() }
         }
@@ -204,6 +211,40 @@ struct SlackHome: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu { menu(c) }
+    }
+
+    /// Long-press options on a channel or DM row.
+    @ViewBuilder private func menu(_ c: Channel) -> some View {
+        let agent = c.dm && model.member(c.title)?.kind == "agent"
+        Button("Open", systemImage: "arrow.up.right") { open(c) }
+        Button("Copy name", systemImage: "doc.on.doc") { UIPasteboard.general.string = c.dm ? "@\(c.title)" : "#\(c.name)" }
+        Button(c.dm ? "Clear conversation" : "Clear messages", systemImage: "eraser") { Task { await act("/api/channels/\(c.id)/clear") } }
+        Divider()
+        Button(agent ? "Remove agent" : c.dm ? "Delete conversation" : "Delete channel", systemImage: "trash", role: .destructive) { deleting = c }
+    }
+
+    private func act(_ path: String) async {
+        do {
+            let _: Done = try await model.lumo.post(path)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await model.refresh()
+        await model.loadChannels()
+    }
+
+    private func deleteTitle(_ c: Channel) -> String {
+        c.dm && model.member(c.title)?.kind == "agent" ? "Remove @\(c.title)?" : c.dm ? "Delete this conversation?" : "Delete #\(c.name)?"
+    }
+
+    private func confirmDelete(_ c: Channel) async {
+        if c.dm && model.member(c.title)?.kind == "agent" {
+            await act("/api/members/\(c.title)/delete")
+        } else {
+            await act("/api/channels/\(c.id)/delete")
+        }
     }
 
     // MARK: Actions
