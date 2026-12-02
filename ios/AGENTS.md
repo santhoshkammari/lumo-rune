@@ -49,10 +49,12 @@ project list, so the phone cannot read arbitrary folders.
 Uses xtool (see the `xtool` skill). The phone must be plugged in and unlocked.
 
 ```sh
-cd ios/LumoPhone
-xtool dev build    # compile only, writes xtool/LumoPhone.app
-xtool dev          # build, sign, install on the phone; ends at [Verifying] 100%
+ios/scripts/build.sh     # compile only (xtool dev build), fails on any error/warning in Sources/LumoPhone
+ios/scripts/install.sh   # build, sign, install on the phone (xtool dev, ends at [Verifying] 100%)
+ios/scripts/ipa.sh       # package xtool/LumoPhone.app as an .ipa (attach it to a GitHub release)
 ```
+
+Run them in the background: a build takes 1-3 minutes.
 
 - Swift 6 strict concurrency. Models are `Decodable & Sendable`; closures stored in views are `@MainActor`.
 - Liquid Glass needs the iOS 26 SDK: `.glassEffect`, `.buttonStyle(.glass/.glassProminent)`, `GlassEffectContainer`.
@@ -87,7 +89,9 @@ This is a personal sideloaded app, not an App Store build.
 
 ## Design
 
-- Slack iOS, dark: aubergine gradient header (`Slack.header`) on a #1A1D21 canvas, five tabs Home / DMs / Activity / More / Search (search role), lavender selected tab.
+- Slack iOS layout, five tabs Home / Activity / Dash / More / Search (search role). DMs live in More, Sessions in the sidebar.
+- Colours come from `AppTheme` (Slack.swift), picked in Preferences; every `Slack.*` colour reads it and the root re-renders on change. Never hard-code white/black text.
+- Each agent gets a unique animal (`Mascot.assign`, from `AppModel.agents`); past the cast it keeps its letter avatar.
 - Home: workspace logo (opens the drawer) and a glass capsule with the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Add channel" / "+ Start a new message" / "+ Add teammates"; a floating "+".
 - Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
 - Liquid Glass for floating controls only. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
