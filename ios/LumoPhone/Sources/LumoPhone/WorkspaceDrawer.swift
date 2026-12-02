@@ -148,6 +148,7 @@ struct PreferencesView: View {
     @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
     @State private var path = NavigationPath()
     @State private var composing = false
+    @State private var searching = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -171,6 +172,7 @@ struct PreferencesView: View {
                 Section("Messages") {
                     NavigationLink(value: Route.dms) { Label("Direct messages", systemImage: "bubble.left.and.bubble.right") }
                     Button { composing = true } label: { Label("New message", systemImage: "square.and.pencil") }
+                    Button { searching = true } label: { Label("Search messages", systemImage: "magnifyingglass") }
                 }
                 Section("Agents") {
                     NavigationLink(value: Route.agents) { Label("Agents & teammates", systemImage: "person.2") }
@@ -217,6 +219,7 @@ struct PreferencesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
             .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
+            .sheet(isPresented: $searching) { SearchView() }
         }
     }
 }

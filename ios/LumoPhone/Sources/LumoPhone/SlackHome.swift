@@ -12,7 +12,11 @@ struct SlackHome: View {
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
-    @State private var searching = false
+    @State private var addingChannel = false
+    @State private var creatingChannel = false
+    @State private var browsingChannels = false
+    @State private var channelName = ""
+    @State private var channelError: String?
     @State private var preferences = false
     @State private var counts = HomeCounts()
     @State private var countsAt: Date?
@@ -57,7 +61,6 @@ struct SlackHome: View {
                     try? await Task.sleep(for: .seconds(8))
                 }
             }
-            .sheet(isPresented: $searching) { SearchView() }
             .confirmationDialog(deleting.map { deleteTitle($0) } ?? "", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { c in
                 Button(c.dm && model.member(c.title)?.kind == "agent" ? "Remove @\(c.title)" : "Delete", role: .destructive) { Task { await confirmDelete(c) } }
                 Button("Cancel", role: .cancel) {}
@@ -65,6 +68,19 @@ struct SlackHome: View {
                 Text(c.dm && model.member(c.title)?.kind == "agent" ? "The agent is hidden and its DM archived. Adding it again brings both back." : "Its messages are deleted for good.")
             }
             .sheet(isPresented: $preferences) { PreferencesView() }
+            .alert("Create Channel", isPresented: $creatingChannel) {
+                TextField("e.g. plan-budget", text: $channelName).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Cancel", role: .cancel) { channelName = "" }
+                Button("Create") { Task { await createChannel() } }
+            } message: {
+                Text("Channels are where agents and you work on a topic.")
+            }
+            .alert("Couldn't create the channel", isPresented: Binding(get: { channelError != nil }, set: { if !$0 { channelError = nil } })) {
+                Button("OK") { channelError = nil }
+            } message: { Text(channelError ?? "") }
+            .sheet(isPresented: $browsingChannels) {
+                NavigationStack { BrowseChannels(picked: { c in browsingChannels = false; open(c) }) }
+            }
         }
     }
 
@@ -89,11 +105,23 @@ struct SlackHome: View {
                 .accessibilityLabel("Workspaces")
             Spacer()
             HStack(spacing: 22) {
-                Button { searching = true } label: {
-                    Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .semibold))
+                Button { addingChannel = true } label: {
+                    Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Slack.strong.opacity(0.8)).frame(width: 30, height: 38)
                 }
-                .buttonStyle(.plain).accessibilityLabel("Search")
+                .buttonStyle(.plain).accessibilityLabel("Add channel")
+                .popover(isPresented: $addingChannel, arrowEdge: .bottom) {
+                    VStack(spacing: 12) {
+                        Button { then { creatingChannel = true } } label: { Text("Create Channel").frame(maxWidth: .infinity, minHeight: 34) }
+                        Button { then { browsingChannels = true } } label: { Text("Browse Channels").frame(maxWidth: .infinity, minHeight: 34) }
+                    }
+                    .font(.title3.weight(.medium))
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .frame(width: 230)
+                    .padding(16)
+                    .presentationCompactAdaptation(.popover)
+                }
                 filterMenu
                 Button { preferences = true } label: { MeAvatar(size: 32) }.buttonStyle(.plain).accessibilityLabel("You")
             }
@@ -169,7 +197,6 @@ struct SlackHome: View {
         }
         group(title: "Channels", symbol: "number", expanded: $openChannels, open: { path.append(Route.browse) }) {
             ForEach(layout.channels) { conversationRow($0) }
-            AddChannelRow { open($0) }
         }
     }
 
@@ -235,6 +262,28 @@ struct SlackHome: View {
 
     // MARK: Actions
 
+    /// Closes the popover first; presenting an alert or sheet while it is still closing does nothing.
+    private func then(_ next: @escaping @MainActor () -> Void) {
+        addingChannel = false
+        Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            next()
+        }
+    }
+
+    private func createChannel() async {
+        let n = channelName.trimmingCharacters(in: .whitespaces)
+        channelName = ""
+        guard !n.isEmpty else { return }
+        do {
+            let made: OpenedDM = try await model.lumo.post("/api/channels", ["name": n])
+            await model.loadChannels()
+            open(model.channels.first { $0.id == made.id } ?? Channel(id: made.id, name: n, topic: "", dm: false, unread: 0))
+        } catch {
+            channelError = error.localizedDescription
+        }
+    }
+
     private func open(_ c: Channel) { path.append(Route.channel(c)) }
 
     /// Channels are cheap and poll often; the tile counts (git status, PRs) cost more and refresh every minute.
@@ -265,68 +314,6 @@ struct HomeCounts: Equatable, Sendable {
                           tasks: await tasks?.count,
                           prs: await prs?.count { $0.status == "open" },
                           changes: await changes?.count)
-    }
-}
-
-/// "+ Add channel": a glass popover with Create Channel and Browse Channels.
-struct AddChannelRow: View {
-    @Environment(AppModel.self) private var model
-    let opened: (Channel) -> Void
-    @State private var popover = false
-    @State private var creating = false
-    @State private var browsing = false
-    @State private var name = ""
-    @State private var error: String?
-
-    var body: some View {
-        AddRow(title: "Add channel") { popover = true }
-            .popover(isPresented: $popover, arrowEdge: .bottom) {
-                VStack(spacing: 12) {
-                    Button { then { creating = true } } label: { Text("Create Channel").frame(maxWidth: .infinity, minHeight: 34) }
-                    Button { then { browsing = true } } label: { Text("Browse Channels").frame(maxWidth: .infinity, minHeight: 34) }
-                }
-                .font(.title3.weight(.medium))
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-                .frame(width: 230)
-                .padding(16)
-                .presentationCompactAdaptation(.popover)
-            }
-            .alert("Create Channel", isPresented: $creating) {
-                TextField("e.g. plan-budget", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Cancel", role: .cancel) { name = "" }
-                Button("Create") { Task { await create() } }
-            } message: {
-                Text("Channels are where agents and you work on a topic.")
-            }
-            .alert("Couldn't create the channel", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-                Button("OK") { error = nil }
-            } message: { Text(error ?? "") }
-            .sheet(isPresented: $browsing) {
-                NavigationStack { BrowseChannels(picked: { c in browsing = false; opened(c) }) }
-            }
-    }
-
-    /// Closes the popover first; presenting an alert or sheet while it is still closing does nothing.
-    private func then(_ next: @escaping @MainActor () -> Void) {
-        popover = false
-        Task {
-            try? await Task.sleep(for: .milliseconds(350))
-            next()
-        }
-    }
-
-    private func create() async {
-        let n = name.trimmingCharacters(in: .whitespaces)
-        name = ""
-        guard !n.isEmpty else { return }
-        do {
-            let made: OpenedDM = try await model.lumo.post("/api/channels", ["name": n])
-            await model.loadChannels()
-            opened(model.channels.first { $0.id == made.id } ?? Channel(id: made.id, name: n, topic: "", dm: false, unread: 0))
-        } catch {
-            self.error = error.localizedDescription
-        }
     }
 }
 
