@@ -4,8 +4,10 @@
 //! frame stays painted until the new one is ready, and `localStorage` keeps game or slider state).
 //! Rune draws with the GPU and has no web engine, so the page lives in its own window.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -98,9 +100,206 @@ pub fn run(path: PathBuf) -> Result<String, String> {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Pictures of pages and PDFs, for showing them inline in chat and in the file panel. Rune has no
+// web engine, so a page is drawn once off screen (headless Chrome) and shown as an image that is
+// redrawn whenever the file changes; "Open live" runs the real interactive page.
+
+static WAKER: OnceLock<rune::Waker> = OnceLock::new();
+
+/// Wakes the UI when a picture lands. Call once from app setup.
+pub fn set_waker(w: rune::Waker) {
+    let _ = WAKER.set(w);
+}
+
+#[derive(Default)]
+struct Shots {
+    /// The newest finished picture of each source, shown while a fresh one renders.
+    last: HashMap<PathBuf, Vec<PathBuf>>,
+    busy: HashSet<PathBuf>,
+    failed: HashSet<PathBuf>,
+    /// mtime lookups, at most every 700 ms per file (cards are drawn every frame).
+    seen: HashMap<PathBuf, (Instant, Option<u128>)>,
+}
+
+fn shots() -> &'static Mutex<Shots> {
+    static S: OnceLock<Mutex<Shots>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+fn cache_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/lumo/pages")
+}
+
+fn stem(src: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Picture state for one source file.
+pub enum Shot {
+    /// Rendered pictures (one per PDF page, one for a page).
+    Ready(Vec<PathBuf>),
+    /// Rendering; the older pictures, if any, stay up meanwhile.
+    Rendering(Vec<PathBuf>),
+    Failed,
+}
+
+fn is_pdf(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Pictures of a page (`all` ignored) or a PDF (first page, or up to 60 pages with `all`).
+pub fn shot(src: &Path, all: bool) -> Shot {
+    let mut st = shots().lock().unwrap();
+    let now = Instant::now();
+    let fresh = st.seen.get(src).filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(700)).map(|(_, m)| *m);
+    let m = match fresh {
+        Some(m) => m,
+        None => {
+            let m = modified(src).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis());
+            st.seen.insert(src.to_path_buf(), (now, m));
+            m
+        }
+    };
+    let Some(m) = m else { return Shot::Failed };
+    let pdf_all = all && is_pdf(src);
+    let out = cache_dir().join(format!("{}-{m}{}", stem(src), if pdf_all { "-all" } else { "" }));
+    let key = src.with_extension(if pdf_all { "pdf-all" } else { "shot" });
+    if let Some(done) = finished(&out) {
+        st.last.insert(key, done.clone());
+        return Shot::Ready(done);
+    }
+    let prev = st.last.get(&key).cloned().unwrap_or_default();
+    if st.failed.contains(&out) {
+        return if prev.is_empty() { Shot::Failed } else { Shot::Ready(prev) };
+    }
+    if st.busy.insert(out.clone()) {
+        let (src, out2) = (src.to_path_buf(), out.clone());
+        std::thread::spawn(move || {
+            let ok = render(&src, &out2, pdf_all);
+            let mut st = shots().lock().unwrap();
+            st.busy.remove(&out2);
+            if !ok {
+                st.failed.insert(out2.clone());
+            }
+            drop(st);
+            if ok {
+                prune(&src, &out2);
+            }
+            if let Some(w) = WAKER.get() {
+                w();
+            }
+        });
+    }
+    Shot::Rendering(prev)
+}
+
+/// A finished render is a folder with a `done` marker and numbered PNGs.
+fn finished(out: &Path) -> Option<Vec<PathBuf>> {
+    if !out.join("done").is_file() {
+        return None;
+    }
+    let mut pngs: Vec<PathBuf> = std::fs::read_dir(out).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+    // pdftoppm names pages p-01.png .. p-60.png (zero-padded), so a plain sort is page order.
+    pngs.sort();
+    (!pngs.is_empty()).then_some(pngs)
+}
+
+/// Older renders of the same source are dropped once a new one lands.
+fn prune(src: &Path, keep: &Path) {
+    let prefix = format!("{}-", stem(src));
+    let all = keep.to_string_lossy().ends_with("-all");
+    let Ok(dir) = std::fs::read_dir(cache_dir()) else { return };
+    for e in dir.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if p != keep && name.starts_with(&prefix) && name.ends_with("-all") == all {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+fn run_for(mut cmd: std::process::Command, limit: Duration) -> bool {
+    let Ok(mut child) = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return false };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn render(src: &Path, out: &Path, all_pages: bool) -> bool {
+    let tmp = out.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    if std::fs::create_dir_all(&tmp).is_err() {
+        return false;
+    }
+    let ok = if is_pdf(src) {
+        let mut cmd = std::process::Command::new("pdftoppm");
+        cmd.arg("-png").arg("-r").arg(if all_pages { "110" } else { "72" }).arg("-f").arg("1")
+            .arg("-l").arg(if all_pages { "60" } else { "1" }).arg(src).arg(tmp.join("p"));
+        run_for(cmd, Duration::from_secs(60))
+    } else {
+        // A profile of its own per render: Chrome would otherwise hand the job to a running Chrome.
+        let profile = tmp.join("profile");
+        let shown = if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+            let wrapped = tmp.join("page.html");
+            if std::fs::write(&wrapped, document(src)).is_err() {
+                return false;
+            }
+            wrapped
+        } else {
+            src.to_path_buf()
+        };
+        let mut cmd = std::process::Command::new("google-chrome-stable");
+        cmd.args(["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--mute-audio", "--window-size=900,600", "--virtual-time-budget=1500"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--screenshot={}", tmp.join("page.png").display()))
+            .arg(format!("file://{}", shown.display()));
+        let ok = run_for(cmd, Duration::from_secs(30)) && tmp.join("page.png").is_file();
+        let _ = std::fs::remove_dir_all(&profile);
+        let _ = std::fs::remove_file(tmp.join("page.html"));
+        ok
+    };
+    if !ok || std::fs::write(tmp.join("done"), b"").is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return false;
+    }
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::rename(&tmp, out).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_renders_to_a_picture_and_rerenders_on_edit() {
+        if std::process::Command::new("google-chrome-stable").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lumo-shot-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("p.html");
+        std::fs::write(&page, "<body style='background:red'>hi</body>").unwrap();
+        let out = dir.join("out");
+        assert!(render(&page, &out, false));
+        let pngs = finished(&out).unwrap();
+        assert_eq!(pngs.len(), 1);
+        assert!(std::fs::metadata(&pngs[0]).unwrap().len() > 100);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pages_are_html() {

@@ -1103,7 +1103,8 @@ fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
     let body = match &p.body {
         Err(e) => text(e.clone()).font(k.ty.small).color(k.c.text_muted).wrap(),
         Ok(_) if crate::rich::is_image(&p.path) => crate::rich::markdown(&format!("![]({})", p.path.display()), k),
-        Ok(t) if p.path.extension().is_some_and(|e| e == "md") => crate::rich::markdown(t, k),
+        Ok(_) if crate::rich::is_pdf(&p.path) => pdf_pages(&p.path, k),
+        Ok(t) if is_markdown(&p.path) => crate::rich::markdown(t, k),
         Ok(t) => {
             let cached = PEEK_EL.with(|c| c.borrow().get(&p.path).cloned());
             cached.unwrap_or_else(|| {
@@ -1120,6 +1121,27 @@ fn peek_panel(p: &crate::rich::Peek, k: &Kit) -> El {
     };
     col().w_full().h_full().min_h(0.0).child(head)
         .child(col().w_full().padding(10.0).child(body).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+fn is_markdown(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["md", "markdown", "mdx"].iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
+/// Every page of a PDF, drawn one under another (up to 60 pages).
+fn pdf_pages(path: &std::path::Path, k: &Kit) -> El {
+    match crate::page::shot(path, true) {
+        crate::page::Shot::Failed => text("This PDF could not be drawn (is pdftoppm installed?)").font(k.ty.small).color(k.c.text_muted).wrap(),
+        crate::page::Shot::Ready(pages) | crate::page::Shot::Rendering(pages) if !pages.is_empty() => {
+            let mut c = col().w_full().gap(10.0).items_center();
+            for (i, png) in pages.iter().enumerate() {
+                if let Some(img) = crate::rich::picture(png, 900.0) {
+                    c = c.child(img.radius(4.0).border(1.0, k.c.border_weak).key(format!("pdf-page-{i}")));
+                }
+            }
+            c
+        }
+        _ => row().w_full().h(200.0).center().child(text("Drawing the pages…").font(k.ty.small).color(k.c.text_faint)),
+    }
 }
 
 fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
@@ -1447,9 +1469,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(crate::media::viewer(s, k, cx));
 
     // Every space keeps the Mac-style sidebar (spaces, folders, channels); only Code and
-    // Agents add the right inspector.
+    // Agents add the right inspector, and every space shows it while a file is open in it
+    // (a file link clicked in a channel or chat opens there).
     let split = SplitView::new(center(s, &k)).sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k));
-    let split = if s.ws.space.phone() { split } else { split.inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k)) };
+    let split = if s.ws.space.phone() && s.peeked.is_none() { split } else { split.inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k)) };
     let base = split
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)

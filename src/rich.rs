@@ -69,7 +69,7 @@ impl Peek {
 }
 
 fn read_for_peek(path: &Path) -> Result<String, String> {
-    if is_image(path) {
+    if is_image(path) || is_pdf(path) {
         return if path.is_file() { Ok(String::new()) } else { Err(format!("{} does not exist", path.display())) };
     }
     if path.is_dir() {
@@ -330,13 +330,13 @@ pub fn image_sources(body: &str) -> Vec<String> {
     out
 }
 
-/// Generated pages (`.html`) a message names, deduplicated.
+/// Generated pages (`.html`) and PDFs a message names, deduplicated.
 pub fn page_paths(body: &str) -> Vec<PathBuf> {
     let body = linked(body);
     let mut out: Vec<PathBuf> = Vec::new();
     for part in body.split("](").skip(1) {
         let Some(end) = part.find(')') else { continue };
-        if let Some(path) = local_path(&part[..end]).filter(|p| crate::page::is_page(p)) {
+        if let Some(path) = local_path(&part[..end]).filter(|p| crate::page::is_page(p) || is_pdf(p)) {
             if !out.contains(&path) { out.push(path); }
         }
     }
@@ -344,22 +344,59 @@ pub fn page_paths(body: &str) -> Vec<PathBuf> {
     out
 }
 
-/// One "open live" card per page the message names; the page runs in its own window.
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// A rendered picture at its own width, up to the card's.
+pub fn picture(png: &Path, max_w: f32) -> Option<El> {
+    let img = crate::media::thumb(&png.to_string_lossy(), max_w).filter(|i| i.is_ready() && i.error().is_none())?;
+    let [w, _] = img.size()?;
+    Some(rune::el().role("image").w_full().max_w((w as f32).min(max_w)).pixels(img.pixels()))
+}
+
+/// Pages and PDFs a message names, drawn right in the chat: a page as a picture that redraws
+/// whenever the agent edits the file, a PDF as its first page. Clicking the picture runs the page
+/// live (or opens every PDF page in the file panel); the buttons open it elsewhere.
 pub fn page_cards(body: &str, key: &str, k: &Kit) -> Option<El> {
     let pages = page_paths(body);
     if pages.is_empty() { return None; }
-    let mut list = rune::col().gap(6.0);
+    let mut list = rune::col().gap(8.0).w_full();
     for (i, path) in pages.into_iter().enumerate() {
+        let pdf = is_pdf(&path);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let open = path.clone();
-        list = list.child(rune::row().key(format!("{key}-page-{i}")).gap(10.0).center_y().px(12.0).py(8.0)
-            .radius(10.0).fill(k.c.layer_02).border(1.0, k.c.border_weak)
-            .child(rune::text("▶").font(k.ty.small).color(k.c.text_muted))
-            .child(rune::col().grow(1.0).min_w(0.0).gap(1.0)
+        let (open, browse, view) = (path.clone(), path.clone(), path.clone());
+        let mut head = rune::row().w_full().gap(8.0).center_y().px(12.0).py(7.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(rune::icon(if pdf { &glyphs::FILE } else { &glyphs::FILE_CODE }, 13.0).color(k.c.icon_faint))
+            .child(rune::col().grow(1.0).min_w(0.0)
                 .child(rune::text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(rune::text("Live page · updates when the agent edits it").font(k.ty.small).color(k.c.text_faint)))
-            .child(rune_kit::Button::new("Open live").variant(rune_kit::ButtonVariant::Outline).control_size(rune_kit::ControlSize::Small)
-                .on_press(move |_: &mut State| crate::page::open(&open)).build(k).key(format!("{key}-page-{i}-open"))));
+                .child(rune::text(if pdf { "PDF" } else { "Live page · redraws when the agent edits it" }).font(k.ty.small).color(k.c.text_faint).truncate()));
+        if !pdf {
+            head = head.child(rune_kit::Button::new("Open live").variant(rune_kit::ButtonVariant::Outline).control_size(rune_kit::ControlSize::Small)
+                .on_press(move |_: &mut State| crate::page::open(&open)).build(k).key(format!("{key}-page-{i}-open")));
+        } else {
+            head = head.child(rune_kit::Button::new("View").variant(rune_kit::ButtonVariant::Outline).control_size(rune_kit::ControlSize::Small)
+                .on_press(move |s: &mut State| s.peek(open.clone())).build(k).key(format!("{key}-page-{i}-open")));
+        }
+        head = head.child(rune_kit::Button::new("Browser").variant(rune_kit::ButtonVariant::Ghost).control_size(rune_kit::ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(&format!("file://{}", browse.display())); })
+            .build(k).key(format!("{key}-page-{i}-browse")));
+        let shots = match crate::page::shot(&path, false) {
+            crate::page::Shot::Ready(p) | crate::page::Shot::Rendering(p) => p,
+            crate::page::Shot::Failed => vec![],
+        };
+        let max_w = if pdf { 280.0 } else { 640.0 };
+        let shown = shots.first().and_then(|p| picture(p, max_w));
+        let body = match shown {
+            Some(img) => rune::row().w_full().justify_center().fill(k.c.layer_02).child(img)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| if is_pdf(&view) { s.peek(view.clone()) } else { crate::page::open(&view) }),
+            None => rune::row().w_full().h(if pdf { 120.0 } else { 220.0 }).center().fill(k.c.layer_02)
+                .child(rune::text(if shots.is_empty() { "Drawing…" } else { "" }).font(k.ty.small).color(k.c.text_faint)),
+        };
+        list = list.child(rune::col().key(format!("{key}-page-{i}")).w_full().max_w(max_w + 2.0).radius(12.0).clip_rounded(12.0)
+            .fill(k.c.layer_01).border(1.0, k.c.border_weak).child(head).child(body));
     }
     Some(list)
 }

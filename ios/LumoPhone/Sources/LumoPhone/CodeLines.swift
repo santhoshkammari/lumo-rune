@@ -62,3 +62,48 @@ struct CodeLinesOptions: View {
         } label: { Text("Text size \(Int(size))") }
     }
 }
+
+
+/// A text file from the laptop: Markdown opens rendered (Preview), with Source one tap away;
+/// everything else is code with line numbers.
+struct TextFileBody: View {
+    let text: String
+    let path: String
+    let truncated: Bool
+    @State private var source = false
+
+    static func isMarkdown(_ path: String) -> Bool {
+        ["md", "markdown", "mdx"].contains((path as NSString).pathExtension.lowercased())
+    }
+
+    var body: some View {
+        if Self.isMarkdown(path) {
+            Group {
+                if source {
+                    CodeLines(text: text, truncated: truncated)
+                } else {
+                    ScrollView {
+                        MarkdownText(text: text)
+                            .padding(.horizontal, 18).padding(.vertical, 14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if truncated {
+                            Text("Only the start of this file is shown.").font(.footnote).foregroundStyle(Slack.muted).padding(.bottom, 20)
+                        }
+                    }
+                    .foregroundStyle(Slack.strong)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Picker("View", selection: $source) {
+                        Text("Preview").tag(false)
+                        Text("Source").tag(true)
+                    }
+                    .pickerStyle(.segmented).frame(width: 180)
+                }
+            }
+        } else {
+            CodeLines(text: text, truncated: truncated)
+        }
+    }
+}

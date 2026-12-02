@@ -998,6 +998,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.refresh();
     s.ov.setup(waker.clone(), false);
     media::setup(waker.clone());
+    page::set_waker(waker.clone());
     s.ws.set_waker(waker);
     s.sync();
 }

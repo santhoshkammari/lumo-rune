@@ -304,6 +304,8 @@ struct FileNode: Decodable, Hashable, Identifiable, Sendable {
 }
 
 struct FileText: Decodable, Sendable {
+    /// The file's absolute path on the laptop (for PDFs, images and pages, opened like a link).
+    var abs: String?
     let text: String
     let binary: Bool
     let truncated: Bool
@@ -360,21 +362,28 @@ struct FilesView: View {
     }
 }
 
-/// A file from the repo, shown with the shared code viewer.
+/// A file from the repo: code with line numbers, Markdown rendered, and PDFs, images and pages
+/// shown as themselves.
 struct FileTextView: View {
     @Environment(AppModel.self) private var model
     let file: FileNode
     let tree: String
 
+    static func opensAsFile(_ name: String) -> Bool {
+        ["pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "html", "htm", "svg"].contains((name as NSString).pathExtension.lowercased())
+    }
+
     var body: some View {
         Loader(key: model.repo + tree + file.path) {
             try await model.lumo.get("/api/file", ["repo": model.repo, "tree": tree, "path": file.path]) as FileText
         } content: { f, _ in
-            if f.binary {
+            if let abs = f.abs, FileTextView.opensAsFile(file.name) {
+                FileOpenView(path: abs)
+            } else if f.binary {
                 ContentUnavailableView("Binary file", systemImage: "doc.zipper",
                                        description: Text(ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)))
             } else {
-                CodeLines(text: f.text, truncated: f.truncated)
+                TextFileBody(text: f.text, path: file.path, truncated: f.truncated)
             }
         }
         .slackCanvas()

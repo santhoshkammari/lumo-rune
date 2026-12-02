@@ -175,7 +175,7 @@ pub fn file(req: &Request) -> Result<Response, Response> {
     let binary = bytes.iter().take(8000).any(|b| *b == 0);
     const MAX: usize = 400_000;
     let text = if binary { String::new() } else { String::from_utf8_lossy(&bytes[..size.min(MAX)]).into_owned() };
-    Ok(Response::ok(json!({ "path": path, "text": text, "binary": binary, "truncated": size > MAX, "size": size })))
+    Ok(Response::ok(json!({ "path": path, "abs": tree.join(&path).to_string_lossy(), "text": text, "binary": binary, "truncated": size > MAX, "size": size })))
 }
 
 pub fn changes(req: &Request) -> Result<Response, Response> {

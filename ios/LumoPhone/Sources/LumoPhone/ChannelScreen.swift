@@ -662,8 +662,9 @@ struct SlackComposer: View {
         Task { @MainActor in
             let text = await dictation.finish()
             guard !text.isEmpty else { return }
+            // The words land in the box and the keyboard stays where it was: speak, ✓, send.
+            // Only a tap in the box brings the keyboard up.
             draft = Dictation.join(draft, text)
-            focused.wrappedValue = true
         }
     }
 

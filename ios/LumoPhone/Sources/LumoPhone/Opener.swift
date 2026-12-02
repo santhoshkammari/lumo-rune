@@ -250,7 +250,7 @@ struct FileOpenView: View {
         case "text" where Artifacts.extensions.contains((f.path as NSString).pathExtension.lowercased()):
             ArtifactFullView(path: f.path, initial: f.text ?? "")
         case "text":
-            textView(f.text ?? "", truncated: f.truncated == true)
+            TextFileBody(text: f.text ?? "", path: f.path, truncated: f.truncated == true)
         case "folder":
             List(f.entries ?? [], id: \.self) { e in
                 NavigationLink {
@@ -264,10 +264,6 @@ struct FileOpenView: View {
         default:
             ContentUnavailableView(f.name, systemImage: "doc", description: Text("Binary file, \((f.size ?? 0) / 1024) KB. It can't be shown here."))
         }
-    }
-
-    private func textView(_ text: String, truncated: Bool) -> some View {
-        CodeLines(text: text, truncated: truncated)
     }
 
     private func load() async {
