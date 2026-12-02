@@ -364,6 +364,8 @@ struct SlackComposer: View {
     var rewrite: (@MainActor (String) async throws -> String)? = nil
     let send: (String) -> Void
     @State private var rewriting = false
+    /// The rewritten draft, waiting above the composer until it is tapped or dismissed.
+    @State private var suggestion: Suggestion?
     @State private var tray: Tray?
     @State private var files: [Change]?
     @State private var images: [UIImage] = []
@@ -389,6 +391,20 @@ struct SlackComposer: View {
     var body: some View {
         VStack(spacing: 8) {
             suggestions
+            if let suggestion {
+                RewriteCard(suggestion: suggestion,
+                            use: {
+                                if let text = suggestion.text {
+                                    draft = text
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                                self.suggestion = nil
+                                focused.wrappedValue = true
+                            },
+                            dismiss: { self.suggestion = nil })
+                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                            removal: .opacity))
+            }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     if !expanded {
@@ -425,6 +441,11 @@ struct SlackComposer: View {
         .padding(.bottom, 6)
         .animation(.snappy(duration: 0.18), value: expanded)
         .animation(.snappy(duration: 0.18), value: tray)
+        .animation(.smooth(duration: 0.32), value: suggestion)
+        .onChange(of: draft) { _, now in
+            // Editing the draft makes the suggestion stale.
+            if let s = suggestion, s.text != nil || s.failed, now != s.source { suggestion = nil }
+        }
         .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { tray = nil } }
         .photosPicker(isPresented: $picking, selection: $picked, maxSelectionCount: 6, matching: .images)
         .onChange(of: picked) { _, items in
@@ -487,10 +508,20 @@ struct SlackComposer: View {
                 Button {
                     let before = draft
                     rewriting = true
+                    suggestion = Suggestion(source: before)
                     Task { @MainActor in
                         defer { rewriting = false }
-                        // Failures keep the original text; nothing is ever sent from here.
-                        if let out = try? await rewrite(before), draft == before, !out.isEmpty { draft = out }
+                        // Never replaces the draft and never sends: the result waits above the
+                        // composer and only a tap on it moves it into the box.
+                        do {
+                            let out = try await rewrite(before).trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard suggestion?.source == before else { return }
+                            suggestion = out.isEmpty || out == before.trimmingCharacters(in: .whitespacesAndNewlines)
+                                ? Suggestion(source: before, text: nil, same: true)
+                                : Suggestion(source: before, text: out)
+                        } catch {
+                            if suggestion?.source == before { suggestion = Suggestion(source: before, failed: true) }
+                        }
                     }
                 } label: {
                     Group {
@@ -735,5 +766,89 @@ struct ChannelDetails: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+/// One rewrite of the draft: loading, ready, unchanged, or failed.
+struct Suggestion: Equatable {
+    let source: String
+    var text: String? = nil
+    var same = false
+    var failed = false
+    var loading: Bool { text == nil && !same && !failed }
+}
+
+/// The rewrite pop-up over the composer: as wide as the composer, a quiet shimmer on its edge
+/// while it works, then the fixed text. Tap it to use the text; the x dismisses it.
+struct RewriteCard: View {
+    let suggestion: Suggestion
+    let use: () -> Void
+    let dismiss: () -> Void
+    @State private var spin = false
+
+    private var edge: AngularGradient {
+        AngularGradient(colors: [Slack.line, Color.accentColor.opacity(0.55), Slack.line, Slack.line, Color.purple.opacity(0.35), Slack.line],
+                        center: .center, angle: .degrees(spin ? 360 : 0))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .symbolEffect(.pulse, isActive: suggestion.loading)
+                Text(header).font(.caption.weight(.semibold)).foregroundStyle(Slack.muted)
+                Spacer()
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Slack.muted)
+                        .frame(width: 26, height: 26).background(Slack.line.opacity(0.6), in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss suggestion")
+            }
+            if suggestion.loading {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach([1.0, 0.86, 0.6], id: \.self) { w in
+                        GeometryReader { g in
+                            Capsule().fill(Slack.line).frame(width: g.size.width * w, height: 9)
+                        }
+                        .frame(height: 9)
+                    }
+                }
+                .redacted(reason: .placeholder)
+                .opacity(spin ? 0.55 : 1)
+            } else if let text = suggestion.text {
+                Text(text).font(.body).foregroundStyle(Slack.strong)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(10)
+                Text("Tap to use").font(.caption2.weight(.medium)).foregroundStyle(Slack.muted)
+            } else {
+                Text(suggestion.failed ? "Couldn't rewrite right now. Your text is unchanged." : "Already reads well. Nothing to change.")
+                    .font(.subheadline).foregroundStyle(Slack.muted)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial, in: .rect(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(suggestion.loading ? AnyShapeStyle(edge) : AnyShapeStyle(Slack.line), lineWidth: suggestion.loading ? 1.2 : 0.8)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .contentShape(.rect(cornerRadius: 20))
+        .onTapGesture { if suggestion.text != nil { use() } }
+        .onAppear {
+            withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) { spin = true }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(suggestion.text != nil ? .isButton : [])
+        .accessibilityHint(suggestion.text != nil ? "Replaces your message with this text" : "")
+    }
+
+    private var header: String {
+        if suggestion.loading { return "Polishing your message…" }
+        if suggestion.text != nil { return "Suggested" }
+        return "Rewrite"
     }
 }
