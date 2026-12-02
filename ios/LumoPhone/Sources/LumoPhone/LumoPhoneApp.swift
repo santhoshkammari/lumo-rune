@@ -332,7 +332,12 @@ struct VoiceBar: View {
 /// the system bar, and the drawer's offset carries it with the tab content.
 struct BottomTabBar: View {
     /// Share of the screen the bar spans. The four destinations split it evenly.
-    static let widthFraction: CGFloat = 0.75
+    static let widthFraction: CGFloat = 0.80
+    /// The capsule's shape, taken from its own width: 19% of it (59pt at 80% of a 390pt screen),
+    /// held between 52 and 64pt so small and large phones stay sane, then grown by Dynamic Type.
+    private static let heightFraction: CGFloat = 0.19
+    private static let minHeight: CGFloat = 52
+    private static let maxHeight: CGFloat = 64
     private static let tabs = [
         BarTab(id: "home", title: "Home", symbol: "house", solid: "house.fill"),
         BarTab(id: "activity", title: "Activity", symbol: "bell", solid: "bell.fill"),
@@ -341,8 +346,8 @@ struct BottomTabBar: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    /// The bar grows with the captions instead of clipping them at larger text sizes.
-    @ScaledMetric(relativeTo: .caption2) private var height: CGFloat = 52
+    /// Dynamic Type multiplier for the capsule; the inset reserves the grown height for it.
+    @ScaledMetric(relativeTo: .caption2) private var textScale: CGFloat = 1
     /// The bar would otherwise float over the keyboard; while typing the screen's own bar has the bottom.
     @State private var typing = false
 
@@ -354,6 +359,7 @@ struct BottomTabBar: View {
                 Color.clear.frame(height: 0)
             } else {
                 GeometryReader { proxy in
+                    let width = proxy.size.width * Self.widthFraction
                     HStack(spacing: 0) {
                         ForEach(Self.tabs) { tab in
                             let on = model.tab == tab.id
@@ -366,16 +372,22 @@ struct BottomTabBar: View {
                         }
                         mic
                     }
-                    .frame(width: proxy.size.width * Self.widthFraction, height: height)
+                    .frame(width: width, height: height(for: width))
                     .modifier(BarSurface(reduced: reduceTransparency))
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
-                .frame(height: height)
+                .frame(height: Self.maxHeight * textScale)
                 .padding(.bottom, 8)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
+    }
+
+    /// The capsule's height comes from its own width, never a fixed pt value, so it keeps the
+    /// phone's proportions; the clamped result is then grown by Dynamic Type.
+    private func height(for width: CGFloat) -> CGFloat {
+        min(max(width * Self.heightFraction, Self.minHeight), Self.maxHeight) * textScale
     }
 
     /// A tap records and a second tap sends; holding records from 0.35 s and releasing sends.
