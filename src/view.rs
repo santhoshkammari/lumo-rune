@@ -9,6 +9,8 @@ use rune::{Color, Cx, El, Icon, Key, KeyEvent, ScrollFade, ScrollSpec, Spring, T
 
 #[path = "space_view.rs"]
 pub(crate) mod space_view;
+#[path = "home_view.rs"]
+mod home_view;
 #[path = "agents_view.rs"]
 mod agents_view;
 #[path = "history_view.rs"]
@@ -364,7 +366,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .header(add)
         .footer(space_view::clock_card(s, k));
 
-    for r in space_view::top_rows(s, k) {
+    for r in home_view::spaces(s, k) {
         sb = sb.header(r);
     }
     if s.repos.is_empty() {
@@ -748,8 +750,12 @@ fn session_file_row(path: &str, k: &Kit) -> El {
 }
 
 fn diff_pane(s: &State, k: &Kit) -> El {
+    if s.diff.files().is_empty() {
+        return panel(k).grow(1.0).min_w(0.0).h_full().center()
+            .child(empty("No diff open", "Pick a changed file on the left, or tap All changes to see the whole tree.", k));
+    }
     let d = DiffView::new(|s: &State| &s.diff, |s: &mut State| &mut s.diff).key("diff").build(s, k);
-    panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg).child(d.grow(1.0).min_w(0.0).min_h(0.0))
+    panel(k).grow(1.0).min_w(0.0).h_full().clip_rounded(k.radius.lg).child(d.grow(1.0).min_w(0.0).min_h(0.0))
 }
 
 fn code_view(s: &State, k: &Kit) -> El {
@@ -891,7 +897,7 @@ fn code_view(s: &State, k: &Kit) -> El {
         .child(top)
         .child(col().w_full().pt(10.0).child(files).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
         .child(commit);
-    row().grow(1.0).min_h(0.0).min_w(0.0).gap(8.0).child(left).child(diff_pane(s, k))
+    row().w_full().grow(1.0).min_h(0.0).min_w(0.0).gap(8.0).child(left).child(diff_pane(s, k))
 }
 
 fn pr_new_view(s: &State, k: &Kit) -> El {
@@ -1440,9 +1446,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     overlays.extend(crate::media::viewer(s, k, cx));
 
-    let base = SplitView::new(center(s, &k))
-        .sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k))
-        .inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k))
+    // Every space keeps the Mac-style sidebar (spaces, folders, channels); only Code and
+    // Agents add the right inspector.
+    let split = SplitView::new(center(s, &k)).sidebar(&s.left, |s: &mut State| &mut s.left, sidebar(s, &k));
+    let split = if s.ws.space.phone() { split } else { split.inspector(&s.right, |s: &mut State| &mut s.right, right_side(s, &k)) };
+    let base = split
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .sidebar_padding(14.0, 8.0)

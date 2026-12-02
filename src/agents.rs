@@ -508,7 +508,7 @@ fn load_talk((server, id): (Server, String)) -> Result<Transcript, String> {
     Ok(Transcript { session: id, messages: parse_messages(&v) })
 }
 
-fn working(s: &SessionInfo) -> bool {
+pub(crate) fn working(s: &SessionInfo) -> bool {
     s.busy.is_some_and(|b| s.idle.is_none_or(|i| b > i))
 }
 
@@ -1484,6 +1484,14 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if !oc.busy() {
         oc.routing.queue.set_steers_waiting(false);
+    }
+    // Home's Sessions tile stays live too, at a gentler pace.
+    if s.ws.space == crate::space::Space::Home {
+        let oc = &mut s.oc;
+        if oc.list_at.elapsed() > Duration::from_secs(8) && !oc.list_load.is_pending() {
+            oc.list_at = Instant::now();
+            oc.list_load.request((oc.server.clone(), oc.active.clone()), load_list);
+        }
     }
     if s.ws.space == crate::space::Space::Agents {
         let oc = &mut s.oc;

@@ -5,7 +5,7 @@ use super::*;
 use crate::space::{Space, Tab};
 use crate::work::{self, HUMAN};
 
-static HASH: Icon = Icon {
+pub(super) static HASH: Icon = Icon {
     name: "lumo-hash",
     view: 16.0,
     body: r#"<path d="M6 2.5L5 13.5M11 2.5L10 13.5M2.5 6H13.5M2.5 10H13.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
@@ -15,12 +15,12 @@ static AT: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M10.5 8V9C10.5 10.2 12.8 10.6 13.3 8.8C14.2 5.4 11.6 2.5 8 2.5C4.9 2.5 2.5 4.9 2.5 8S4.9 13.5 8 13.5C9.1 13.5 10 13.2 10.8 12.7" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
 };
-static CHECKS: Icon = Icon {
+pub(super) static CHECKS: Icon = Icon {
     name: "lumo-checks",
     view: 16.0,
     body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5.5 8.2L7.2 9.8L10.5 6.3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-static FLAME: Icon = Icon {
+pub(super) static FLAME: Icon = Icon {
     name: "lumo-flame",
     view: 16.0,
     body: r#"<path d="M8 14C5.5 14 3.8 12.2 3.8 9.9C3.8 7.2 6.3 5.9 6.6 2.5C8.8 3.7 9.6 5.8 9.4 7.4C10 6.9 10.4 6.2 10.5 5.5C11.6 6.5 12.2 8 12.2 9.6C12.2 12.2 10.4 14 8 14Z" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linejoin="round"/>"#,
@@ -47,27 +47,13 @@ fn author_color(handle: &str) -> Color {
     oklch(0.76, 0.13, (h % 360) as f32)
 }
 
-static ROBOT: Icon = Icon {
+pub(super) static ROBOT: Icon = Icon {
     name: "lumo-robot",
     view: 16.0,
     body: r#"<rect x="3" y="5" width="10" height="8" rx="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2.5V5M6 9H6.01M10 9H10.01" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/>"#,
 };
 
 /// The sidebar's top rows next to "Add folder": Dash, Agents.
-pub(super) fn top_rows(s: &State, k: &Kit) -> Vec<El> {
-    let ws = &s.ws;
-    vec![
-        SidebarRow::new("Dash").icon(&CHECKS).height(32.0).selected(ws.space == Space::Dash)
-            .on_select(|s: &mut State, _| s.ws.go(Space::Dash)).build(k).key("side-dash"),
-        SidebarRow::new("Agents").icon(&ROBOT).height(32.0).selected(ws.space == Space::Agents)
-            .on_select(|s: &mut State, _| {
-                s.ws.go(Space::Agents);
-                s.right.set_open(true);
-                s.oc.refresh();
-            }).build(k).key("side-agents"),
-    ]
-}
-
 /// The "+" on the Channels section header.
 pub(super) fn channel_add(k: &Kit) -> El {
     IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("New channel")
@@ -217,6 +203,8 @@ pub(super) fn fuel_card(s: &State, k: &Kit) -> El {
 
 pub(super) fn space_view(s: &State, k: &Kit) -> El {
     let body = match s.ws.space {
+        Space::Home => return super::home_view::home(s, k),
+        Space::Automations => return super::home_view::automations(s, k),
         Space::Channels => channel_view(s, k),
         Space::Dash => dash_view(s, k),
         Space::Chat => chat_view(s, k),
@@ -229,7 +217,8 @@ pub(super) fn space_view(s: &State, k: &Kit) -> El {
 
 
 fn header(title: String, sub: String, k: &Kit) -> El {
-    row().w_full().px(18.0).py(14.0).gap(12.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+    row().w_full().px(12.0).py(12.0).gap(10.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(super::home_view::back(k))
         .child(col().grow(1.0).min_w(0.0).gap(2.0)
             .child(text(title).font(k.ty.body_medium).color(k.c.text_base).truncate())
             .children((!sub.is_empty()).then(|| text(sub).font(k.ty.small).color(k.c.text_faint).truncate())))
@@ -385,6 +374,7 @@ fn dash_view(s: &State, k: &Kit) -> El {
     let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
     let kinds = |x: &str| in_group.iter().filter(|t| t.kind == x).count();
     let mut filters = row().w_full().gap(4.0).center_y()
+        .child(super::home_view::back(k))
         .child(chip(if ws.archive { "Archive" } else { "Tasks" }, "d-view".into(), true, k, |s| {
             s.ws.archive = !s.ws.archive;
             s.ws.tasks.clear();

@@ -62,6 +62,8 @@ fn parse_task(draft: &str, group: &str, kind: &str) -> (String, String, String, 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
+    Home,
+    Automations,
     Code,
     Agents,
     Channels,
@@ -83,6 +85,8 @@ pub enum Tab {
 impl Space {
     pub fn id(self) -> &'static str {
         match self {
+            Space::Home => "home",
+            Space::Automations => "automations",
             Space::Code => "code",
             Space::Agents => "agents",
             Space::Channels => "channels",
@@ -93,7 +97,8 @@ impl Space {
     }
 
     pub fn parse(s: &str) -> Space {
-        [Space::Agents, Space::Channels, Space::Dash, Space::Chat, Space::Settings].into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
+        [Space::Home, Space::Automations, Space::Agents, Space::Channels, Space::Dash, Space::Chat, Space::Settings]
+            .into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
     }
 }
 
@@ -192,6 +197,24 @@ pub struct Ws {
     pub exported: Option<(i64, std::path::PathBuf)>,
     pub a_tools_off: Vec<String>,
     pub note: String,
+    /// OpenCode automations, as the phone shows them.
+    pub autos: Result<Vec<serde_json::Value>, String>,
+    pub autos_load: Latest<Result<Vec<serde_json::Value>, String>>,
+    pub autos_job: Latest<Result<String, String>>,
+    autos_at: Option<Instant>,
+    pub auto_draft: TextEdit,
+    pub autos_done_open: bool,
+    /// Home sections folded shut ("unreads", "channels", "dms").
+    pub home_fold: Vec<&'static str>,
+    /// Agents whose missing DM was already opened once (an archived DM stays archived).
+    dm_tried: std::collections::HashSet<String>,
+}
+
+impl Space {
+    /// The phone-style spaces: no folder sidebar or pull request panel, just the page and the dock.
+    pub fn phone(self) -> bool {
+        !matches!(self, Space::Code | Space::Agents)
+    }
 }
 
 /// The chat store: `~/.local/share/lumo/chat/`.
@@ -204,7 +227,7 @@ impl Default for Ws {
         let (done_tx, done_rx) = channel();
         let (talk_tx, talk_rx) = channel();
         Ws {
-            space: Space::Code,
+            space: Space::Home,
             board: Board::default(),
             channel: None,
             board_load: Latest::default(),
@@ -274,6 +297,14 @@ impl Default for Ws {
             exported: None,
             a_tools_off: vec![],
             note: String::new(),
+            autos: Ok(vec![]),
+            autos_load: Latest::default(),
+            autos_job: Latest::default(),
+            autos_at: None,
+            auto_draft: TextEdit::new(""),
+            autos_done_open: false,
+            home_fold: vec![],
+            dm_tried: Default::default(),
         }
     }
 }
@@ -290,6 +321,8 @@ impl Ws {
         self.wakes_load.set_waker(waker.clone());
         self.notes_load.set_waker(waker.clone());
         self.chat_load.set_waker(waker.clone());
+        self.autos_load.set_waker(waker.clone());
+        self.autos_job.set_waker(waker.clone());
         self.waker = Some(waker.clone());
         // One heartbeat for live channels and the clock; poll decides whether anything is due.
         std::thread::spawn(move || loop {
@@ -302,6 +335,19 @@ impl Ws {
     pub fn go(&mut self, space: Space) {
         self.space = space;
         match space {
+            Space::Home => {
+                self.reload_board();
+                if self.tasks.is_empty() && !self.task_load.is_pending() {
+                    self.reload_tasks();
+                }
+                if self.skills.is_empty() && !self.skills_load.is_pending() {
+                    self.skills_load.request((), work::skills);
+                }
+                if !self.usage_load.is_pending() && !self.usage.as_ref().is_ok_and(|u| !u.is_empty()) {
+                    self.usage_load.request((), crate::fuel::load);
+                }
+            }
+            Space::Automations => self.reload_autos(),
             Space::Channels => self.reload_board(),
             Space::Dash if self.tasks.is_empty() => self.reload_tasks(),
             Space::Settings => self.open_tab(self.tab),
@@ -760,9 +806,49 @@ impl Ws {
         }
     }
 
+    pub fn reload_autos(&mut self) {
+        if self.autos_load.is_pending() {
+            return;
+        }
+        self.autos_at = Some(Instant::now());
+        self.autos_load.request((), |_| crate::serve::automations::fetch());
+    }
+
+    /// Pause, resume or delete an automation off the event thread.
+    pub fn auto_op(&mut self, id: String, op: &'static str) {
+        self.autos_job.request((id, op), |(id, op)| crate::serve::automations::run(&id, op).map(|_| String::new()));
+    }
+
+    /// Asks kiwi to create the automation described in the draft.
+    pub fn create_auto(&mut self) {
+        let ask = self.auto_draft.text.trim().to_string();
+        if ask.is_empty() {
+            return;
+        }
+        self.auto_draft.clear();
+        self.note = "Kiwi is creating it; it shows up here in a moment.".into();
+        self.autos_job.request(ask, |ask| crate::serve::automations::ask(&ask, "").map(|_| "Asked kiwi to create it.".into()));
+    }
+
     /// Lands background results; true when the view changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(r) = self.autos_load.take() {
+            if r != self.autos {
+                self.autos = r;
+                changed = true;
+            }
+        }
+        if let Some(r) = self.autos_job.take() {
+            if let Err(e) = r {
+                self.note = e;
+            }
+            self.reload_autos();
+            changed = true;
+        }
+        if self.space == Space::Automations && self.autos_at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.reload_autos();
+        }
         if let Some(text) = self.notes_load.take() {
             self.notes = TextEdit::new(&text);
             self.notes_loaded = true;
@@ -792,6 +878,18 @@ impl Ws {
             let msgs_changed = b.messages != self.board.messages;
             if msgs_changed {
                 self.messages_changed = true;
+            }
+            // An agent another agent just created gets its DM right away, like on the phone.
+            let missing: Vec<String> = b.members.iter()
+                .filter(|m| m.kind == "agent" && !self.dm_tried.contains(&m.handle)
+                    && !b.channels.iter().any(|c| c.dm && c.name == format!("dm-{}", m.handle)))
+                .map(|m| m.handle.clone()).collect();
+            if !b.channels.is_empty() && !missing.is_empty() {
+                for h in &missing {
+                    self.dm_tried.insert(h.clone());
+                    let _ = work::open_dm(h);
+                }
+                self.reload_board();
             }
             if b.channels != self.board.channels || msgs_changed || b.members != self.board.members {
                 self.board = b;
@@ -867,7 +965,13 @@ impl Ws {
             self.fuel = f;
             changed = true;
         }
-        let live = matches!(self.space, Space::Channels) || !self.running.is_empty();
+        // Home and Channels stay live; agents other agents create show up within seconds.
+        let live = matches!(self.space, Space::Channels | Space::Home) || !self.running.is_empty();
+        if matches!(self.space, Space::Channels | Space::Home) && !self.board_load.is_pending()
+            && self.board_at.elapsed() > Duration::from_secs(6)
+        {
+            self.reload_board();
+        }
         let every = Duration::from_millis(if self.running.is_empty() { 2000 } else { 1000 });
         if live && !self.board_load.is_pending() && self.board_at.elapsed() > every
             && work::newest_message_id() != self.board_newest

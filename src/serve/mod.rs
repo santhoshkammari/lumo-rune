@@ -4,7 +4,7 @@
 //! startup. Routes are listed in `route`.
 
 mod agents;
-mod automations;
+pub(crate) mod automations;
 mod board;
 mod code;
 mod home;

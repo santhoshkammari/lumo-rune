@@ -400,9 +400,9 @@ impl State {
         s.remote = remote::load_cache(&s.repo).unwrap_or_default();
         view::recompute(&mut s);
         s.restore_tabs();
-        if let Ok(sp) = std::env::var("LUMO_SPACE") {
-            s.ws.go(space::Space::parse(&sp));
-        }
+        // Opens on Home like the phone; LUMO_SPACE picks another space.
+        let sp = std::env::var("LUMO_SPACE").unwrap_or_else(|_| "home".into());
+        s.ws.go(space::Space::parse(&sp));
         match std::env::var("LUMO_TAB").as_deref() {
             Ok("new") => s.open_tab(Pane::New),
             Ok("launch") => s.new_launcher(),
