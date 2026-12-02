@@ -56,7 +56,10 @@ struct Automation: Decodable, Sendable, Identifiable, Hashable {
         }
     }
 
-    var project: String { (directory as NSString).lastPathComponent }
+    var project: String { Self.tidy(directory) }
+
+    /// Home folder paths shortened to ~ so prompts read on a phone.
+    static func tidy(_ text: String) -> String { text.replacingOccurrences(of: #"/home/[^/\s]+"#, with: "~", options: .regularExpression) }
 
     static func date(_ iso: String) -> String? {
         let f = ISO8601DateFormatter()
@@ -83,40 +86,46 @@ struct AutomationsView: View {
 
     var body: some View {
         List {
-            if let error { ErrorPill(text: error).listRowBackground(Color.clear) }
+            if let error { ErrorPill(text: error).plainRow() }
             if let note {
-                Label(note, systemImage: "checkmark.circle.fill").font(.subheadline).foregroundStyle(Slack.green)
-                    .listRowBackground(Color.clear)
+                Label(note, systemImage: "checkmark.circle.fill").font(.subheadline).foregroundStyle(Slack.green).plainRow()
             }
             if let items {
                 let active = items.filter { $0.status == "active" }
                 let paused = items.filter { $0.status == "paused" }
                 let done = items.filter { $0.status == "done" }
                 summary(active: active.count, paused: paused.count, failed: items.filter { $0.lastOutcome == "failed" }.count)
+                    .plainRow(top: 4, bottom: 8)
                 if items.isEmpty {
                     ContentUnavailableView("No automations yet", systemImage: "clock.arrow.2.circlepath",
                                            description: Text("Tap + and describe one, like “every morning at 9, summarize open PRs”."))
-                        .listRowBackground(Color.clear)
+                        .plainRow()
                 }
-                section("Running", active)
-                section("Paused", paused)
+                group("Running", active)
+                group("Paused", paused)
                 if !done.isEmpty {
-                    Section {
-                        DisclosureGroup(isExpanded: $showDone) {
-                            ForEach(done) { row($0) }
-                        } label: {
-                            Text("Finished · \(done.count)").font(.subheadline.weight(.semibold)).foregroundStyle(Slack.muted)
+                    Button { withAnimation(.easeInOut(duration: 0.2)) { showDone.toggle() } } label: {
+                        HStack {
+                            header("Finished · \(done.count)")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Slack.muted)
+                                .rotationEffect(.degrees(showDone ? 90 : 0))
                         }
+                        .contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
+                    .plainRow(top: 14, bottom: 6)
+                    if showDone { ForEach(done) { card($0) } }
                 }
             } else if error == nil {
-                ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                ProgressView().frame(maxWidth: .infinity).padding(.top, 40).plainRow()
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Slack.background)
+        .slackCanvas()
         .navigationTitle("Automations")
+        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Automation.self) { AutomationDetail(item: $0) { await load() } }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -141,52 +150,66 @@ struct AutomationsView: View {
     }
 
     private func summary(active: Int, paused: Int, failed: Int) -> some View {
-        HStack(spacing: 10) {
-            stat("\(active)", "running", Slack.green)
-            stat("\(paused)", "paused", .orange)
-            stat("\(failed)", "failed last run", failed > 0 ? .red : Slack.muted)
+        HStack(spacing: 0) {
+            stat(active, "Running", Slack.green)
+            Divider().frame(height: 32)
+            stat(paused, "Paused", paused > 0 ? .orange : Slack.muted)
+            Divider().frame(height: 32)
+            stat(failed, "Failed", failed > 0 ? .red : Slack.muted)
         }
-        .listRowBackground(Color.clear)
-        .listRowInsets(EdgeInsets())
-    }
-
-    private func stat(_ n: String, _ label: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(n).font(.title2.weight(.bold)).foregroundStyle(color)
-            Text(label).font(.caption).foregroundStyle(Slack.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .slackCard(padding: 12)
     }
 
-    @ViewBuilder private func section(_ title: String, _ rows: [Automation]) -> some View {
+    private func stat(_ n: Int, _ label: String, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(n)").font(.title3.weight(.bold)).foregroundStyle(n > 0 ? color : Slack.muted)
+            Text(label).font(.caption).foregroundStyle(Slack.muted)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func header(_ title: String) -> some View {
+        Text(title.uppercased()).font(.caption.weight(.semibold)).tracking(0.6).foregroundStyle(Slack.muted)
+    }
+
+    @ViewBuilder private func group(_ title: String, _ rows: [Automation]) -> some View {
         if !rows.isEmpty {
-            Section(title) { ForEach(rows) { row($0) } }
+            header(title).plainRow(top: 14, bottom: 6)
+            ForEach(rows) { card($0) }
         }
     }
 
-    private func row(_ a: Automation) -> some View {
-        NavigationLink(value: a) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: a.symbol).font(.system(size: 17)).foregroundStyle(a.status == "active" ? Slack.link : Slack.muted)
-                    .frame(width: 30, height: 30).background(Slack.line, in: .rect(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+    private func card(_ a: Automation) -> some View {
+        let tint: Color = a.lastOutcome == "failed" ? .red : a.status == "active" ? Slack.green : a.status == "paused" ? .orange : Slack.muted
+        return ZStack {
+            NavigationLink(value: a) { EmptyView() }.opacity(0)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: a.symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(tint)
+                        .frame(width: 32, height: 32).background(tint.opacity(0.15), in: .rect(cornerRadius: 9))
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(a.name).font(.body.weight(.semibold)).foregroundStyle(Slack.strong).lineLimit(1)
-                        if a.lastOutcome == "failed" { Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red) }
+                        Text(a.when).font(.caption).foregroundStyle(Slack.muted).lineLimit(1)
                     }
-                    Text(a.when).font(.caption).foregroundStyle(Slack.text).lineLimit(1)
-                    Text(a.what).font(.caption).foregroundStyle(Slack.muted).lineLimit(2)
-                    HStack(spacing: 8) {
-                        if a.status == "active", let next = Automation.relative(a.nextDueAt) { Text("next \(next)") }
-                        Text("\(a.runCount) run\(a.runCount == 1 ? "" : "s")")
-                        Text(a.project)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Slack.muted)
+                }
+                Text(Automation.tidy(a.what)).font(.subheadline).foregroundStyle(Slack.text).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    if a.status == "active", let next = Automation.relative(a.nextDueAt) {
+                        chip("clock", "Next \(next)", Slack.green)
+                    } else if a.status == "paused" {
+                        chip("pause.fill", "Paused", .orange)
                     }
-                    .font(.caption2).foregroundStyle(Slack.muted)
+                    if a.lastOutcome == "failed" { chip("exclamationmark.triangle.fill", "Last run failed", .red) }
+                    chip("arrow.clockwise", a.runCount == 0 ? "Not run yet" : "\(a.runCount) run\(a.runCount == 1 ? "" : "s")", Slack.muted)
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(.vertical, 2)
+            .slackCard(padding: 14)
         }
+        .plainRow(top: 5, bottom: 5)
         .swipeActions(edge: .trailing) {
             Button("Delete", systemImage: "trash", role: .destructive) { Task { await act(a, "delete") } }
             if a.status == "active" {
@@ -201,6 +224,13 @@ struct AutomationsView: View {
             Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = a.what }
             Button("Delete", systemImage: "trash", role: .destructive) { Task { await act(a, "delete") } }
         }
+    }
+
+    private func chip(_ symbol: String, _ text: String, _ color: Color) -> some View {
+        Label(text, systemImage: symbol).labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.medium)).foregroundStyle(color).lineLimit(1)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(color.opacity(0.13), in: .capsule)
     }
 
     private func act(_ a: Automation, _ op: String) async {
@@ -220,6 +250,15 @@ struct AutomationsView: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+private extension View {
+    /// A full-width List row with no separator or background, so cards sit on the canvas.
+    func plainRow(top: CGFloat = 0, bottom: CGFloat = 0) -> some View {
+        listRowInsets(EdgeInsets(top: top, leading: 16, bottom: bottom, trailing: 16))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
     }
 }
 
@@ -244,7 +283,7 @@ struct AutomationDetail: View {
                 LabeledContent("Time zone", value: item.tz)
             }
             Section(item.action.type == "prompt" ? "Prompt" : item.action.type == "shell" ? "Command" : "Code") {
-                Text(item.what).font(item.action.type == "prompt" ? .body : .system(size: 13, design: .monospaced))
+                Text(Automation.tidy(item.what)).font(item.action.type == "prompt" ? .body : .system(size: 13, design: .monospaced))
                     .textSelection(.enabled)
             }
             if let out = item.lastOutput, !out.isEmpty {
