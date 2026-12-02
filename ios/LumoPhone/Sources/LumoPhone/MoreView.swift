@@ -67,7 +67,6 @@ struct ConnectionsView: View {
 struct MembersView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: Member?
-    @State private var adding = false
     @State private var opened: Channel?
     @State private var opening: String?
     @State private var error: String?
@@ -91,7 +90,6 @@ struct MembersView: View {
                     }
                     .padding(.leading, 16).padding(.trailing, 4)
                 }
-                AddRow(title: "Add teammates") { adding = true }
                 Text("Tag @handle in any channel, or tap an agent to DM it. Each agent keeps its own session per channel.")
                     .font(.footnote).foregroundStyle(Slack.muted).padding(16)
             }
@@ -99,11 +97,9 @@ struct MembersView: View {
         .slackCanvas()
         .navigationTitle("Agents")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button("New agent", systemImage: "plus") { adding = true } }
         .refreshable { await model.refresh() }
         .navigationDestination(item: $opened) { ChannelScreen(channel: $0) }
         .sheet(item: $editing) { AgentEditor(member: $0) }
-        .sheet(isPresented: $adding) { AgentEditor(member: nil) }
     }
 
     private func open(_ handle: String) async {

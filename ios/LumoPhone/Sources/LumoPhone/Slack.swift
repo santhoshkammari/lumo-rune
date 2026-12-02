@@ -371,7 +371,7 @@ struct SidebarRow<Leading: View>: View {
     }
 }
 
-/// "+ Add channel", "+ Start a new message", "+ Add teammates".
+/// "+ Add channel", "+ Start a new message".
 struct AddRow: View {
     let title: String
     let tap: () -> Void

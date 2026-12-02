@@ -13,7 +13,6 @@ struct SlackHome: View {
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
     @State private var searching = false
-    @State private var addingAgent = false
     @State private var preferences = false
     @State private var counts = HomeCounts()
     @State private var countsAt: Date?
@@ -65,7 +64,6 @@ struct SlackHome: View {
             } message: { c in
                 Text(c.dm && model.member(c.title)?.kind == "agent" ? "The agent is hidden and its DM archived. Adding it again brings both back." : "Its messages are deleted for good.")
             }
-            .sheet(isPresented: $addingAgent) { AgentEditor(member: nil) }
             .sheet(isPresented: $preferences) { PreferencesView() }
         }
     }
@@ -173,7 +171,6 @@ struct SlackHome: View {
             ForEach(layout.channels) { conversationRow($0) }
             AddChannelRow { open($0) }
         }
-        AddRow(title: "Add teammates") { addingAgent = true }.padding(.top, 6)
     }
 
     private func group<Content: View>(title: String, symbol: String?, expanded: Binding<Bool>, open: (() -> Void)? = nil,
