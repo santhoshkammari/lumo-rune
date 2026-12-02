@@ -19,6 +19,10 @@
     <array>
         <string>com.santhosh.LumoPhone.refresh</string>
     </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Lumo listens only while you dictate a message. Speech is transcribed on this iPhone and never leaves it.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Lumo turns your dictation into text on this iPhone.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Lumo talks to the Lumo server on your laptop over Wi-Fi.</string>
 </dict>

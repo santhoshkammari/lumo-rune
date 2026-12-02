@@ -372,6 +372,7 @@ struct SlackComposer: View {
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
     @State private var uploading = false
+    @State private var dictation = Dictation()
 
     enum Tray { case format, files, asks }
 
@@ -428,7 +429,15 @@ struct SlackComposer: View {
                     }
                 }
                 if !images.isEmpty { attachments }
-                if expanded {
+                if dictation.active {
+                    if !dictation.live.isEmpty {
+                        Text(dictation.live).font(.callout).foregroundStyle(Slack.muted)
+                            .lineLimit(3).truncationMode(.head)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
+                            .transition(.opacity)
+                    }
+                    recordingBar.transition(.opacity.combined(with: .scale(scale: 0.96)))
+                } else if expanded {
                     if let tray { trayView(tray).transition(.move(edge: .bottom).combined(with: .opacity)) }
                     tools
                 }
@@ -442,6 +451,8 @@ struct SlackComposer: View {
         .animation(.snappy(duration: 0.18), value: expanded)
         .animation(.snappy(duration: 0.18), value: tray)
         .animation(.smooth(duration: 0.32), value: suggestion)
+        .animation(.snappy(duration: 0.22), value: dictation.active)
+        .onDisappear { dictation.cancel() }
         .onChange(of: draft) { _, now in
             // Editing the draft makes the suggestion stale.
             if let s = suggestion, s.text != nil || s.failed, now != s.source { suggestion = nil }
@@ -536,6 +547,16 @@ struct SlackComposer: View {
                 toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
             }
             Spacer()
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Task { await dictation.start() }
+            } label: {
+                Image(systemName: "mic").font(.system(size: 20)).foregroundStyle(Slack.strong)
+                    .frame(width: 34, height: 38).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(uploading)
+            .accessibilityLabel("Dictate")
             Button(action: submit) {
                 let ready = canSubmit
                 Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold))
@@ -548,6 +569,53 @@ struct SlackComposer: View {
             .buttonStyle(.plain)
             .disabled(!canSubmit)
             .accessibilityLabel("Send")
+        }
+    }
+
+    /// While dictating the tools give way to Hex's bar: ✕ drops the recording, the waves follow
+    /// your voice, ✓ finalizes and puts the words in the box (spinner while it gets ready).
+    private var recordingBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                dictation.cancel()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 16, weight: .bold)).foregroundStyle(Slack.strong)
+                    .frame(width: 38, height: 38).background(Slack.line, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cancel dictation")
+            if case .failed(let message) = dictation.phase {
+                Text(message).font(.footnote).foregroundStyle(Slack.muted).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                DotWave(history: dictation.history, phase: dictation.phase, color: Slack.strong)
+                    .frame(maxWidth: .infinity).frame(height: 30)
+            }
+            switch dictation.phase {
+            case .recording:
+                Button(action: finishDictation) {
+                    Image(systemName: "checkmark").font(.system(size: 16, weight: .bold)).foregroundStyle(Slack.onSend)
+                        .frame(width: 38, height: 38).background(Slack.send, in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Done")
+            case .starting, .finishing:
+                ProgressView().frame(width: 38, height: 38).background(Slack.line, in: .circle)
+            case .failed, .idle:
+                EmptyView()
+            }
+        }
+        .frame(minHeight: 38)
+    }
+
+    private func finishDictation() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Task { @MainActor in
+            let text = await dictation.finish()
+            guard !text.isEmpty else { return }
+            draft = Dictation.join(draft, text)
+            focused.wrappedValue = true
         }
     }
 
