@@ -475,8 +475,16 @@ struct FuelBody: View {
 }
 
 func compact(_ n: Int) -> String {
-    // en_GB so big counts read 1.2M / 3.4B, never lakh or crore from an Indian phone locale.
-    n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(Locale(identifier: "en_GB")))
+    // One decimal, one uppercase letter suffix, deterministic regardless of locale: 1.2B / 45.3K / 1M.
+    let a = abs(n)
+    for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
+        if a >= unit {
+            let v = Double(n) / Double(unit)
+            let s = String(format: "%.1f", v)
+            return s.hasSuffix(".0") ? "\(Int(v))\(suffix)" : "\(s)\(suffix)"
+        }
+    }
+    return "\(n)"
 }
 
 
