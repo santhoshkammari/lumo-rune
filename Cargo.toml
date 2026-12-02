@@ -9,6 +9,7 @@ license = "Apache-2.0"
 # Tx::open_folder returns an error and "+ Add folder" does nothing on Linux.
 rune = { git = "https://github.com/santhoshkammari/rune", rev = "68d599e46abe46b994908772d6c71ab36db494a2", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/santhoshkammari/rune", rev = "68d599e46abe46b994908772d6c71ab36db494a2", default-features = true, features = ["markdown"] }
+rune-theme-opencode = { git = "https://github.com/santhoshkammari/rune", rev = "68d599e46abe46b994908772d6c71ab36db494a2" }
 serde_json = "1.0.154"
 opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f1ebbe127873a6f2e6bb3697078a126f19465" }
 session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "f90f1ebbe127873a6f2e6bb3697078a126f19465" }
