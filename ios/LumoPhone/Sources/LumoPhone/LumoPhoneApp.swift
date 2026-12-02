@@ -227,39 +227,20 @@ struct RootView: View {
         // leading column and the system TabView in the detail column. On iPhone the split is
         // compact: the detail column shows and a top-left toggle pushes the sidebar over it with
         // the system animation. The mic is a voice action, never a tab. Each tab gets its own
-        // leading toggle because the detail column is a TabView of NavigationStacks: Home hides
-        // its bar and carries the toggle in its floating bar; Activity and Dash carry the
-        // explicit toggle in their toolbars, which is also where the system's auto-added
-        // sidebarToggle is removed.
         return NavigationSplitView(preferredCompactColumn: $preferredColumn) {
             SidebarView()
         } detail: {
             TabView(selection: $model.tab) {
-                Tab("Home", systemImage: "house", value: "home") { SlackHome(column: $preferredColumn) }
+                Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") {
                     NavigationStack {
                         ActivityView(pushed: true)
-                            .toolbar(removing: .sidebarToggle)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarLeading) {
-                                    SidebarToggleButton(column: $preferredColumn)
-                                }
-                                ToolbarItem(placement: .topBarTrailing) { VoiceButton() }
-                            }
+                            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceButton() } }
                             .slackRoutes()
                     }
                 }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") {
-                    NavigationStack {
-                        DashView()
-                            .toolbar(removing: .sidebarToggle)
-                            .toolbar {
-                                ToolbarItem(placement: .topBarLeading) {
-                                    SidebarToggleButton(column: $preferredColumn)
-                                }
-                            }
-                            .slackRoutes()
-                    }
+                    NavigationStack { DashView().slackRoutes() }
                 }
             }
             .tint(Slack.tabTint)
@@ -286,22 +267,6 @@ struct RootView: View {
                 ConnectionEditor(connection: nil, first: true).interactiveDismissDisabled()
             }
         }
-    }
-}
-
-/// A plain sidebar toggle for the detail column: system glyph, top-left, pushes the split's
-/// leading column over the detail. The system back chevron pops it.
-struct SidebarToggleButton: View {
-    @Binding var column: NavigationSplitViewColumn
-
-    var body: some View {
-        Button { column = .sidebar } label: {
-            Image(systemName: "sidebar.left")
-                .font(.system(size: 18, weight: .regular))
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Slack.strong)
-        .accessibilityLabel("Open sidebar")
     }
 }
 
