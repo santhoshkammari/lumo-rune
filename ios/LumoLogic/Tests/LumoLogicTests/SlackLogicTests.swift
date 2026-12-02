@@ -27,31 +27,37 @@ struct HomeSectionTests {
         let l = Slackish.layout(all, sort: .sections, filter: .all, unreadsOnTop: true)
         #expect(l.unreads.map(\.name) == ["general", "dm-rbi"])
         #expect(l.channels.map(\.name) == ["all-personal", "temp"])
-        #expect(l.dms.map(\.name) == ["dm-kiwi"])
+        #expect(l.channels.contains { $0.dm } == false)
     }
 
     @Test func unreadsStayInPlaceWhenOff() {
         let l = Slackish.layout(all, sort: .alphabetical, filter: .all, unreadsOnTop: false)
         #expect(l.unreads.isEmpty)
         #expect(l.channels.map(\.name) == ["all-personal", "general", "temp"])
-        #expect(l.dms.map(\.name) == ["dm-kiwi", "dm-rbi"])
+        #expect(l.channels.contains { $0.dm } == false)
     }
 
-    @Test func dmsSortByHandleNotPrefix() {
-        let l = Slackish.layout([C(name: "dm-zed", dm: true), C(name: "dm-amy", dm: true)], sort: .alphabetical, filter: .all, unreadsOnTop: false)
-        #expect(l.dms.map(\.name) == ["dm-amy", "dm-zed"])
+    @Test func homeEmitsNoDmRows() {
+        let dms = [C(name: "dm-zed", dm: true), C(name: "dm-amy", dm: true)]
+        for filter in HomeFilter.allCases {
+            let l = Slackish.layout(dms, sort: .alphabetical, filter: filter, unreadsOnTop: false)
+            #expect(l.unreads.isEmpty)
+            #expect(l.channels.isEmpty)
+        }
+        let l = Slackish.layout(all, sort: .sections, filter: .all, unreadsOnTop: true)
+        #expect(l.channels.contains { $0.dm } == false)
     }
 
     @Test func unreadFirstSort() {
         let l = Slackish.layout(all, sort: .unreadFirst, filter: .channels, unreadsOnTop: false)
         #expect(l.channels.map(\.name) == ["general", "all-personal", "temp"])
-        #expect(l.dms.isEmpty)
+        #expect(l.channels.contains { $0.dm } == false)
     }
 
-    @Test(arguments: [(HomeFilter.unreads, 2), (.channels, 3), (.dms, 2), (.all, 5)])
+    @Test(arguments: [(HomeFilter.unreads, 1), (.channels, 3), (.all, 3)])
     func filters(_ f: HomeFilter, _ count: Int) {
         let l = Slackish.layout(all, sort: .sections, filter: f, unreadsOnTop: false)
-        #expect(l.channels.count + l.dms.count == count)
+        #expect(l.channels.count == count)
     }
 
     @Test func sortSummary() {
