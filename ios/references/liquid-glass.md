@@ -161,6 +161,20 @@ assumptions are `.toolbar(.hidden, for: .tabBar)` still hides the native bar and
 5. Did I remove any opaque plate/darkening behind the glass?
 6. Build with `ios/scripts/build.sh`; it must end with zero warnings in `Sources/LumoPhone`.
 
+## Official worked example (local)
+
+Apple's own sample — *Landmarks: Building an app with Liquid Glass* — is cloned at
+`ios/LandmarksBuildingAnAppWithLiquidGlass/` (323 MB, its own `.git`, **git-ignored, never committed**).
+Read it before inventing a structure: `Landmarks/Landmarks/Views/Badges/BadgesView.swift` is the glass
+showcase, and the app is built the Apple way — the control layer floats over real content instead of
+sitting on a solid plate.
+
+- README: `ios/LandmarksBuildingAnAppWithLiquidGlass/README.md`
+- Apple: [Landmarks: Building an app with Liquid Glass](https://developer.apple.com/documentation/swiftui/landmarks-building-an-app-with-liquid-glass)
+
+If the folder is missing, re-clone it at the same path rather than copying snippets into
+`Sources/` — the sample is reference, not app code.
+
 ## Sources
 
 - [Technology Overview · Liquid Glass](https://developer.apple.com/documentation/TechnologyOverviews/liquid-glass)

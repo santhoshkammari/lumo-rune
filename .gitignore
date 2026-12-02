@@ -1,1 +1,4 @@
 target
+
+# Apple's Landmarks sample (Liquid Glass) — reference only, never vendored
+ios/LandmarksBuildingAnAppWithLiquidGlass/
