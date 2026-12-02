@@ -68,15 +68,19 @@ final class Dictation {
             self.engine = engine
             self.feeder = feeder
 
-            var found = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
-            if found == nil { found = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
-            guard let locale = found else {
+            guard let locale = await DictationModel.locale() else {
                 throw Failure("Dictation isn't available for this language.")
             }
-            let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                                reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
-            if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                try await install.downloadAndInstall()
+            let transcriber = DictationModel.transcriber(locale)
+            // The model is iOS's shared copy (the one Hex uses too): only a missing one downloads,
+            // and only when Preferences › Dictation allows it.
+            if await AssetInventory.status(forModules: [transcriber]) != .installed {
+                guard DictationModel.autoDownload else {
+                    throw Failure("The speech model isn't on this iPhone yet. Download it in Preferences › Dictation.")
+                }
+                if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    try await install.downloadAndInstall()
+                }
             }
             guard let best = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
                 throw Failure("Dictation can't read this microphone.")
@@ -196,6 +200,56 @@ final class Dictation {
 
 extension Dictation.Phase {
     var isFailure: Bool { if case .failed = self { true } else { false } }
+}
+
+/// The settings and the speech model behind dictation. Apple keeps speech models in one
+/// system-wide store (`AssetInventory`), shared by every app that uses `SpeechAnalyzer`, Hex
+/// included: if Hex already installed a language, Lumo uses that copy and nothing downloads.
+enum DictationModel {
+    static let enabledKey = "dictation.enabled"
+    static let localeKey = "dictation.locale"
+    static let autoDownloadKey = "dictation.autoDownload"
+    static let previewKey = "dictation.preview"
+
+    static var autoDownload: Bool { UserDefaults.standard.object(forKey: autoDownloadKey) as? Bool ?? true }
+
+    /// The picked language ("" = the phone's), resolved to one the speech model supports.
+    static func locale(_ id: String? = nil) async -> Locale? {
+        let id = id ?? UserDefaults.standard.string(forKey: localeKey) ?? ""
+        let wanted = id.isEmpty ? Locale.current : Locale(identifier: id)
+        if let l = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) { return l }
+        return id.isEmpty ? await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) : nil
+    }
+
+    static func transcriber(_ locale: Locale) -> SpeechTranscriber {
+        SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                          reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
+    }
+
+    static func status(_ locale: Locale) async -> AssetInventory.Status {
+        await AssetInventory.status(forModules: [transcriber(locale)])
+    }
+
+    /// Downloads the language's model into iOS's shared store, reporting 0...1.
+    static func download(_ locale: Locale, progress: @escaping @MainActor (Double) -> Void) async throws {
+        guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+        let watch = Task { @MainActor in
+            while !Task.isCancelled {
+                progress(request.progress.fractionCompleted)
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        defer { watch.cancel() }
+        try await request.downloadAndInstall()
+    }
+
+    static func supported() async -> [Locale] {
+        await SpeechTranscriber.supportedLocales.sorted { name($0) < name($1) }
+    }
+
+    static func name(_ l: Locale) -> String {
+        Locale.current.localizedString(forIdentifier: l.identifier) ?? l.identifier
+    }
 }
 
 /// Hex's auto-level (`DotScopeAutoLevel`): follows the room's noise floor and the speaker's

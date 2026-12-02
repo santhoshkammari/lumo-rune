@@ -373,6 +373,8 @@ struct SlackComposer: View {
     @State private var picking = false
     @State private var uploading = false
     @State private var dictation = Dictation()
+    @AppStorage(DictationModel.enabledKey) private var micEnabled = true
+    @AppStorage(DictationModel.previewKey) private var livePreview = true
 
     enum Tray { case format, files, asks }
 
@@ -430,7 +432,7 @@ struct SlackComposer: View {
                 }
                 if !images.isEmpty { attachments }
                 if dictation.active {
-                    if !dictation.live.isEmpty {
+                    if livePreview && !dictation.live.isEmpty {
                         Text(dictation.live).font(.callout).foregroundStyle(Slack.muted)
                             .lineLimit(3).truncationMode(.head)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
@@ -547,16 +549,18 @@ struct SlackComposer: View {
                 toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
             }
             Spacer()
-            Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                Task { await dictation.start() }
-            } label: {
-                Image(systemName: "mic").font(.system(size: 20)).foregroundStyle(Slack.strong)
-                    .frame(width: 34, height: 38).contentShape(.rect)
+            if micEnabled {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Task { await dictation.start() }
+                } label: {
+                    Image(systemName: "mic").font(.system(size: 20)).foregroundStyle(Slack.strong)
+                        .frame(width: 34, height: 38).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(uploading)
+                .accessibilityLabel("Dictate")
             }
-            .buttonStyle(.plain)
-            .disabled(uploading)
-            .accessibilityLabel("Dictate")
             Button(action: submit) {
                 let ready = canSubmit
                 Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold))
