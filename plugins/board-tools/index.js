@@ -371,8 +371,12 @@ export default {
           const db = await openDb(boardDb);
           if (!db) return { content: "⚠️ board database is unavailable" };
           try {
+            // Hidden agents are deleted ones (src/work.rs sets hidden = 1); they
+            // stay in the table so their messages keep a name, but they must not
+            // keep spending quota or the board fills with invisible agents.
             const quota = db.all(
-              "SELECT count(*) AS n FROM members WHERE created_by != ? AND kind = 'agent'",
+              "SELECT count(*) AS n FROM members " +
+                "WHERE created_by != ? AND kind = 'agent' AND COALESCE(hidden, 0) = 0",
               [HUMAN],
             )[0];
             if (quota && quota.n >= MAX_AGENTS)
