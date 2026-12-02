@@ -13,7 +13,7 @@ struct WorkspaceDrawer: View {
         (.chat, "sparkles", "Lumo chat"),
         (.code, "chevron.left.forwardslash.chevron.right", "Code"),
         (.prs, "arrow.triangle.pull", "Pull requests"),
-        (.activity, "bell", "Activity"),
+        (.sessions, "bolt.horizontal.circle", "Sessions"),
         (.fuel, "fuelpump", "Fuel"),
         (.usage, "gauge.with.needle", "AI usage"),
     ]
