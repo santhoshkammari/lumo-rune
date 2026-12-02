@@ -27,7 +27,7 @@ struct WorkspaceDrawer: View {
                         }
                         .foregroundStyle(Slack.strong)
                         .padding(.horizontal, 14).frame(height: 48)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
+                        .background(Slack.bubble, in: .rect(cornerRadius: 14))
                         .padding(.horizontal, 10)
                     }
                     footer("plus", "Add a repo") { model.addingRepo = true }
@@ -44,7 +44,8 @@ struct WorkspaceDrawer: View {
             .padding(.vertical, 4)
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Slack.raised.ignoresSafeArea())
+        .background(Slack.background.ignoresSafeArea())
+        .overlay(alignment: .trailing) { Rectangle().fill(Slack.line).frame(width: 1) }
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
