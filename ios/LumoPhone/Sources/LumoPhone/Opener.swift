@@ -196,7 +196,6 @@ struct FileOpenView: View {
     @State private var file: OpenedFile?
     @State private var error: String?
     @State private var zoom: CGFloat = 1
-    @State private var wrap = false
 
     var body: some View {
         Group {
@@ -217,7 +216,7 @@ struct FileOpenView: View {
                 Menu {
                     Button("Copy path", systemImage: "doc.on.doc") { UIPasteboard.general.string = file?.path ?? path }
                     if file?.kind == "text" {
-                        Toggle("Wrap lines", systemImage: "text.word.spacing", isOn: $wrap)
+                        CodeLinesOptions()
                         Button("Copy text", systemImage: "doc.plaintext") { UIPasteboard.general.string = file?.text }
                     }
                     if file?.kind == "image", let img = ImageStore.cache[file?.path ?? path] ?? decoded {
@@ -265,25 +264,7 @@ struct FileOpenView: View {
     }
 
     private func textView(_ text: String, truncated: Bool) -> some View {
-        let lines = text.components(separatedBy: "\n")
-        let gutter = CGFloat(String(lines.count).count) * 8 + 10
-        let rows = LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(lines.indices, id: \.self) { i in
-                HStack(alignment: .top, spacing: 8) {
-                    Text("\(i + 1)").foregroundStyle(Slack.muted).frame(width: gutter, alignment: .trailing)
-                    Text(lines[i].isEmpty ? " " : lines[i]).foregroundStyle(Slack.text)
-                        .fixedSize(horizontal: !wrap, vertical: true)
-                }
-                .font(.system(size: 12, design: .monospaced))
-                .padding(.vertical, 1)
-            }
-            if truncated {
-                Text("Showing the first 400 KB.").font(.caption).foregroundStyle(Slack.muted).padding()
-            }
-        }
-        .textSelection(.enabled)
-        .padding(12)
-        return ScrollView(wrap ? .vertical : [.vertical, .horizontal]) { rows }
+        CodeLines(text: text, truncated: truncated)
     }
 
     private func load() async {

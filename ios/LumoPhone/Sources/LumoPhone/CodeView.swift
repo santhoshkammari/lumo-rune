@@ -360,7 +360,7 @@ struct FilesView: View {
     }
 }
 
-/// A file's text with line numbers; scrolls both ways, long lines don't wrap.
+/// A file from the repo, shown with the shared code viewer.
 struct FileTextView: View {
     @Environment(AppModel.self) private var model
     let file: FileNode
@@ -374,25 +374,7 @@ struct FileTextView: View {
                 ContentUnavailableView("Binary file", systemImage: "doc.zipper",
                                        description: Text(ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)))
             } else {
-                let lines = f.text.components(separatedBy: "\n")
-                let width = CGFloat(String(lines.count).count) * 8 + 8
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(lines.indices, id: \.self) { i in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(i + 1)").foregroundStyle(Slack.muted).frame(width: width, alignment: .trailing)
-                                Text(lines[i].isEmpty ? " " : lines[i]).foregroundStyle(Slack.text).fixedSize()
-                            }
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(.vertical, 1)
-                        }
-                        if f.truncated {
-                            Text("File cut at 400 KB").font(.caption).foregroundStyle(Slack.muted).padding(.top, 8)
-                        }
-                    }
-                    .padding(12)
-                    .textSelection(.enabled)
-                }
+                CodeLines(text: f.text, truncated: f.truncated)
             }
         }
         .slackCanvas()
@@ -401,7 +383,10 @@ struct FileTextView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Copy path", systemImage: "doc.on.doc") { UIPasteboard.general.string = file.path }
+                Menu {
+                    Button("Copy path", systemImage: "doc.on.doc") { UIPasteboard.general.string = file.path }
+                    CodeLinesOptions()
+                } label: { Image(systemName: "textformat.size") }
             }
         }
     }
