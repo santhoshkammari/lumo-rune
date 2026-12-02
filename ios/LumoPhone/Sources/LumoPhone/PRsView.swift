@@ -34,7 +34,9 @@ struct PRInfo: Hashable {
     }
 
     /// GitHub's state symbols, drawn in the app's neutral greys.
-    var symbol: String {
+    var symbol: String { Self.symbol(for: isPR, state: state) }
+
+    static func symbol(for isPR: Bool, state: String) -> String {
         switch (isPR, state) {
         case (true, "merged"): "arrow.triangle.merge"
         case (true, "closed"): "xmark.circle"
@@ -60,6 +62,7 @@ struct PRsView: View {
     @State private var creating = false
     @State private var filing = false
     @FocusState private var searching: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let sources = [("local", "Local", "laptopcomputer"), ("github", "GitHub", "arrow.triangle.pull"), ("issues", "Issues", "smallcircle.filled.circle")]
     static let states = [("open", "Open"), ("closed", "Closed"), ("all", "All")]
@@ -112,7 +115,7 @@ struct PRsView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .slackCanvas()
-        .animation(.snappy, value: list.map(\.number))
+        .animation(reduceMotion ? nil : .snappy, value: list.map(\.number))
         .navigationTitle(source == "issues" ? "Issues" : "Pull requests")
         .navigationSubtitle(remote?.github.flatMap { source == "local" ? nil : $0 } ?? model.repoName)
         .navigationBarTitleDisplayMode(.inline)
@@ -158,10 +161,6 @@ struct PRsView: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(Slack.muted)
                     TextField(source == "issues" ? "Search issues" : "Search pull requests", text: $query)
                         .submitLabel(.search).foregroundStyle(Slack.strong).focused($searching)
-                    if !query.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { query = "" }
-                            .labelStyle(.iconOnly).foregroundStyle(Slack.muted)
-                    }
                 }
                 .padding(.horizontal, 14).frame(height: 44)
                 .glassEffect(.regular, in: .capsule)
@@ -175,10 +174,11 @@ struct PRsView: View {
                 .labelStyle(.iconOnly).font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
                 .frame(width: 44, height: 44)
                 .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel(source == "issues" ? "New issue" : "New pull request")
             }
         }
         .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
-        .animation(.snappy, value: searching)
+        .animation(reduceMotion ? nil : .snappy, value: searching)
     }
 
     private func load(force: Bool = false) async {
@@ -276,6 +276,7 @@ struct PRFiles: Hashable {
 /// A PR or issue as a Slack thread: the PR on top, then the conversation, where @agent hands it over.
 struct PRDetailView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let info: PRInfo
     @State private var state: String
     @State private var files: [FilePatch]?
@@ -306,7 +307,7 @@ struct PRDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavCapsule(title: info.title, subtitle: "#\(info.number) · \(state.capitalized)", tap: {}) {
+                NavCapsule(title: info.title, subtitle: "#\(info.number) · \(state.capitalized)") {
                     Image(systemName: info.symbol).font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
                         .frame(width: 26, height: 26).background(Slack.bubble, in: .rect(cornerRadius: 7))
                 }
@@ -392,10 +393,10 @@ struct PRDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(info.title).font(.title2.weight(.heavy)).foregroundStyle(Slack.strong).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Label(state.capitalized, systemImage: PRInfo(info, state: state).symbol)
+                Label(state.capitalized, systemImage: PRInfo.symbol(for: info.isPR, state: state))
                     .font(.subheadline.weight(.semibold)).foregroundStyle(Slack.strong)
                     .padding(.horizontal, 12).frame(height: 30)
-                    .glassEffect(.regular, in: .capsule)
+                    .background(Slack.bubble, in: .capsule)
                 Text(info.kind == .local ? "Local · #\(info.number)" : "\(info.author) · #\(info.number)")
                     .font(.subheadline).foregroundStyle(Slack.muted).lineLimit(1)
             }
@@ -461,7 +462,7 @@ struct PRDetailView: View {
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
             }
             .padding(12)
-            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 16))
+            .background(Slack.raised, in: .rect(cornerRadius: 16))
         }
         .buttonStyle(.plain)
         .disabled(files == nil)
@@ -503,7 +504,7 @@ struct PRDetailView: View {
         defer { busy = false }
         do {
             let _: Output = try await model.lumo.post("/api/github/\(path)", body.merging(["repo": model.repo]) { $1 })
-            if let next { withAnimation { state = next } }
+            if let next { withAnimation(reduceMotion ? nil : .default) { state = next } }
             toast = done
             error = nil
             await load()
@@ -515,19 +516,11 @@ struct PRDetailView: View {
     private func act(_ action: String, _ body: [String: String], then next: String) async {
         do {
             try await model.lumo.run("/api/prs/\(info.number)/\(action)", body.merging(["repo": model.repo]) { $1 })
-            withAnimation { state = next }
+            withAnimation(reduceMotion ? nil : .default) { state = next }
             error = nil
         } catch {
             self.error = error.localizedDescription
         }
-    }
-}
-
-private extension PRInfo {
-    /// The same PR with a new state, for the header's live symbol.
-    init(_ other: PRInfo, state: String) {
-        kind = other.kind; number = other.number; title = other.title; self.state = state
-        author = other.author; body = other.body; head = other.head; base = other.base; url = other.url
     }
 }
 
@@ -591,7 +584,6 @@ struct NewPRView: View {
                             .glassEffect(.regular, in: .rect(cornerRadius: 18))
                         Toggle("Draft", isOn: $draft).tint(.gray).foregroundStyle(Slack.strong)
                             .padding(.horizontal, 16).padding(.vertical, 8)
-                            .glassEffect(.regular, in: .rect(cornerRadius: 18))
                     }
                     if let error { ErrorPill(text: error) }
                 }

@@ -75,28 +75,26 @@ struct PatchFilesView: View {
 /// A unified diff, line by line, full width, wrapped or scrolled sideways.
 struct DiffText: View {
     let lines: [String]
-    @AppStorage("wrapDiff") private var wrap = true
+    @AppStorage(CodeKey.diffWrap) private var wrap = true
     private let limit = 4000
 
     var body: some View {
-        GeometryReader { geo in
-            ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.prefix(limit).enumerated()), id: \.offset) { _, line in
-                        Text(line.isEmpty ? " " : line)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(foreground(line))
-                            .fixedSize(horizontal: !wrap, vertical: true)
-                            .padding(.horizontal, 12).padding(.vertical, line.hasPrefix("@@") ? 6 : 1.5)
-                            .frame(minWidth: geo.size.width, maxWidth: wrap ? geo.size.width : .infinity, alignment: .leading)
-                            .background(background(line))
-                    }
-                    if lines.count > limit {
-                        Text("… \(lines.count - limit) more lines").font(.caption).foregroundStyle(Slack.muted).padding()
-                    }
+        ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(lines.prefix(limit).enumerated()), id: \.offset) { _, line in
+                    Text(line.isEmpty ? " " : line)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(foreground(line))
+                        .fixedSize(horizontal: !wrap, vertical: true)
+                        .padding(.horizontal, 12).padding(.vertical, line.hasPrefix("@@") ? 6 : 1.5)
+                        .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
+                        .background(background(line))
                 }
-                .textSelection(.enabled)
+                if lines.count > limit {
+                    Text("… \(lines.count - limit) more lines").font(.caption).foregroundStyle(Slack.muted).padding()
+                }
             }
+            .textSelection(.enabled)
         }
         .toolbar {
             Button(wrap ? "Don't wrap" : "Wrap lines", systemImage: wrap ? "arrow.left.and.right.text.vertical" : "text.word.spacing") {

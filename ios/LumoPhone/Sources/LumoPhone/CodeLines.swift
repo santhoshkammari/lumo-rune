@@ -5,6 +5,7 @@ enum CodeKey {
     static let wrap = "code.wrap"
     static let size = "code.size"
     static let numbers = "code.numbers"
+    static let diffWrap = "diff.wrap"
 }
 
 /// A file's text with line numbers, pinned to the top-left. Wraps by default so it reads on a phone;
@@ -19,31 +20,28 @@ struct CodeLines: View {
     var body: some View {
         let lines = text.components(separatedBy: "\n")
         let gutter = CGFloat(String(lines.count).count) * size * 0.62 + 4
-        GeometryReader { geo in
-            ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(lines.indices, id: \.self) { i in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            if numbers {
-                                Text("\(i + 1)").foregroundStyle(Slack.muted).frame(width: gutter, alignment: .trailing)
-                            }
-                            Text(lines[i].isEmpty ? " " : lines[i]).foregroundStyle(Slack.text)
-                                .fixedSize(horizontal: !wrap, vertical: true)
-                                .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
+        ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(lines.indices, id: \.self) { i in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if numbers {
+                            Text("\(i + 1)").foregroundStyle(Slack.muted).frame(width: gutter, alignment: .trailing)
                         }
-                        .font(.system(size: size, design: .monospaced))
-                        .padding(.vertical, 1)
+                        Text(lines[i].isEmpty ? " " : lines[i]).foregroundStyle(Slack.text)
+                            .fixedSize(horizontal: !wrap, vertical: true)
+                            .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
                     }
-                    if truncated {
-                        Text("Showing the first 400 KB.").font(.caption).foregroundStyle(Slack.muted).padding(.top, 8)
-                    }
+                    .font(.system(size: size, design: .monospaced))
+                    .padding(.vertical, 1)
                 }
-                .textSelection(.enabled)
-                .padding(12)
-                .frame(minWidth: geo.size.width, alignment: .topLeading)
+                if truncated {
+                    Text("Showing the first 400 KB.").font(.caption).foregroundStyle(Slack.muted).padding(.top, 8)
+                }
             }
-            .defaultScrollAnchor(.topLeading)
+            .textSelection(.enabled)
+            .padding(12)
         }
+        .defaultScrollAnchor(.topLeading)
     }
 }
 
@@ -99,7 +97,7 @@ struct TextFileBody: View {
                         Text("Preview").tag(false)
                         Text("Source").tag(true)
                     }
-                    .pickerStyle(.segmented).frame(width: 180)
+                    .pickerStyle(.segmented)
                 }
             }
         } else {

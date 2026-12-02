@@ -46,11 +46,12 @@ struct AgentsView: View {
     @State private var query = ""
     @State private var opened: Session?
     @State private var starting = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func count(_ k: SessionKind) -> Int {
         switch k {
         case .all: sessions.count
-        case .archived: 0
+        case .archived: archived.count
         default: sessions.count { $0.status == k.rawValue }
         }
     }
@@ -65,8 +66,9 @@ struct AgentsView: View {
 
     var body: some View {
         let list = shown
-        List {
-            chips.listRowInsets(EdgeInsets()).listRowBackground(Slack.background).listRowSeparator(.hidden)
+        VStack(spacing: 0) {
+            chips
+            List {
             if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
             ForEach(list) { s in
                 NavigationLink(value: s) { SessionRow(session: s) }
@@ -110,17 +112,19 @@ struct AgentsView: View {
                 ProgressView().frame(maxWidth: .infinity).padding(30).listRowBackground(Slack.background).listRowSeparator(.hidden)
             }
             Color.clear.frame(height: 70).listRowBackground(Slack.background).listRowSeparator(.hidden)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .slackCanvas()
+            .animation(reduceMotion ? nil : .snappy, value: list.map(\.id))
+            .refreshable { await load() }
+            .navigationDestination(for: Session.self) { SessionView(session: $0) }
+            .navigationDestination(item: $opened) { SessionView(session: $0) }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .slackCanvas()
-        .animation(.snappy, value: list.map(\.id))
         .searchable(text: $query, prompt: "Search sessions")
         .navigationTitle("Sessions")
         .navigationSubtitle(count(.working) > 0 ? "\(count(.working)) working" : "")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: Session.self) { SessionView(session: $0) }
-        .navigationDestination(item: $opened) { SessionView(session: $0) }
         .overlay(alignment: .bottomTrailing) { FloatingPlus { starting = true } }
         .sheet(isPresented: $starting) {
             NewSessionView { session in
@@ -128,7 +132,6 @@ struct AgentsView: View {
                 opened = session
             }
         }
-        .refreshable { await load() }
         .task {
             while !Task.isCancelled {
                 await load()
@@ -143,7 +146,7 @@ struct AgentsView: View {
                 ForEach(SessionKind.allCases, id: \.self) { k in
                     let n = count(k)
                     SlackChip(title: k != .all && n > 0 ? "\(k.label) \(n)" : k.label, symbol: k.symbol, on: filter == k) {
-                        withAnimation(.snappy) { filter = k }
+                        withAnimation(reduceMotion ? nil : .snappy) { filter = k }
                         if k == .archived { Task { await load() } }
                     }
                 }
@@ -159,10 +162,8 @@ struct AgentsView: View {
         do {
             let fresh: [Session] = try await model.lumo.get("/api/sessions")
             if fresh != sessions { sessions = fresh }
-            if filter == .archived {
-                let old: [Session] = try await model.lumo.get("/api/sessions", ["archived": "1"])
-                if old != archived { archived = old }
-            }
+            let old: [Session] = (try? await model.lumo.get("/api/sessions", ["archived": "1"])) ?? archived
+            if old != archived { archived = old }
             loaded = true
             if error != nil { error = nil }
         } catch {
@@ -176,9 +177,6 @@ struct AgentsView: View {
         do { try await model.lumo.run("/api/sessions/\(s.id)/\(op)") } catch { self.error = error.localizedDescription }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         await load()
-        if op == "unarchive" || filter == .archived {
-            archived = (try? await model.lumo.get("/api/sessions", ["archived": "1"])) ?? archived
-        }
     }
 
     private func stop(_ s: Session) async {
@@ -265,11 +263,11 @@ struct SessionView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 NavCapsule(title: session.title.isEmpty ? "Session" : session.title,
-                           subtitle: working ? "Working…" : "\(repo) · \(agent)", tap: {}) { Avatar(name: repo, size: 26) }
+                           subtitle: working ? "Working…" : "\(repo) · \(agent)") { Avatar(name: repo, size: 26) }
             }
             if working {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Stop", systemImage: "stop.fill") { Task { await stop() } }.tint(.red)
+                    Button("Stop", systemImage: "stop.fill", role: .destructive) { Task { await stop() } }
                 }
             }
         }
