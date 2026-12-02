@@ -402,6 +402,8 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "branches"]) => code::branches(req)?,
         ("POST", ["api", "branches"]) => code::create_branch(req)?,
         ("GET", ["api", "changes"]) => code::changes(req)?,
+        ("GET", ["api", "files"]) => code::files(req)?,
+        ("GET", ["api", "file"]) => code::file(req)?,
         ("GET", ["api", "diff"]) => code::file_diff(req)?,
         ("POST", ["api", "stage"]) => code::stage(req, true)?,
         ("POST", ["api", "unstage"]) => code::stage(req, false)?,

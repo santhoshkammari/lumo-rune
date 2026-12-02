@@ -116,6 +116,53 @@ pub fn branches(req: &Request) -> Result<Response, Response> {
     Ok(Response::ok(json!(git::branches(&repo(req)?).map_err(fail)?)))
 }
 
+/// Every file git knows in the tree (tracked plus untracked, minus ignored).
+fn all_files(tree: &Path) -> Result<Vec<String>, Response> {
+    let out = git::git(tree, &["ls-files", "--cached", "--others", "--exclude-standard"]).map_err(fail)?;
+    Ok(out.lines().map(str::to_string).filter(|l| !l.is_empty()).collect())
+}
+
+/// One folder of the tree: its sub-folders first, then its files.
+pub fn files(req: &Request) -> Result<Response, Response> {
+    let tree = tree(req)?;
+    let dir = param(req, "path").trim_matches('/').to_string();
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    for f in all_files(&tree)? {
+        let Some(rest) = f.strip_prefix(&prefix) else { continue };
+        match rest.split_once('/') {
+            Some((d, _)) => {
+                dirs.insert(d.to_string());
+            }
+            None => files.push(rest.to_string()),
+        }
+    }
+    files.sort_by_key(|f| f.to_lowercase());
+    let join = |n: &str| format!("{prefix}{n}");
+    let list: Vec<Value> = dirs
+        .iter()
+        .map(|d| json!({ "name": d, "path": join(d), "dir": true }))
+        .chain(files.iter().map(|f| json!({ "name": f, "path": join(f), "dir": false })))
+        .collect();
+    Ok(Response::ok(json!(list)))
+}
+
+/// One file's text, only when git lists it in the tree. Big files are cut at 400 KB.
+pub fn file(req: &Request) -> Result<Response, Response> {
+    let tree = tree(req)?;
+    let path = req.required("path")?;
+    if !all_files(&tree)?.contains(&path) {
+        return Err(Response::error(404, "not a file in this tree"));
+    }
+    let bytes = std::fs::read(tree.join(&path)).map_err(|e| fail(e.to_string()))?;
+    let size = bytes.len();
+    let binary = bytes.iter().take(8000).any(|b| *b == 0);
+    const MAX: usize = 400_000;
+    let text = if binary { String::new() } else { String::from_utf8_lossy(&bytes[..size.min(MAX)]).into_owned() };
+    Ok(Response::ok(json!({ "path": path, "text": text, "binary": binary, "truncated": size > MAX, "size": size })))
+}
+
 pub fn changes(req: &Request) -> Result<Response, Response> {
     let list: Vec<Value> = git::changes(&tree(req)?)
         .map_err(fail)?

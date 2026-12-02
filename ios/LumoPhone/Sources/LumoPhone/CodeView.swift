@@ -24,6 +24,12 @@ struct CodeView: View {
             Section { VStack(alignment: .leading, spacing: 10) { RepoChip(); branch } }
                 .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 .listRowBackground(Slack.background).listRowSeparator(.hidden)
+            Section {
+                NavigationLink(value: FileNode(name: model.repoName, path: "", dir: true)) {
+                    Label("Browse files", systemImage: "folder").font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
+                }
+            }
+            .listRowBackground(Slack.background)
             if let error { ErrorPill(text: error).listRowBackground(Slack.background).listRowSeparator(.hidden) }
             if !staged.isEmpty {
                 Section { ForEach(staged) { row($0) } } header: {
@@ -52,6 +58,9 @@ struct CodeView: View {
         .navigationSubtitle(model.repoName)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Change.self) { ChangeDiffView(change: $0, tree: tree) }
+        .navigationDestination(for: FileNode.self) { node in
+            if node.dir { FilesView(folder: node, tree: tree) } else { FileTextView(file: node, tree: tree) }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -282,5 +291,118 @@ struct ChangeDiffView: View {
         .toolbar(.hidden, for: .tabBar)
         .navigationTitle((change.path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+
+/// A file or folder in a worktree, as `/api/files` lists it.
+struct FileNode: Decodable, Hashable, Identifiable, Sendable {
+    let name: String
+    let path: String
+    let dir: Bool
+    var id: String { path }
+}
+
+struct FileText: Decodable, Sendable {
+    let text: String
+    let binary: Bool
+    let truncated: Bool
+    let size: Int
+}
+
+/// One folder of the repo: sub-folders, then files. Filter by name with search.
+struct FilesView: View {
+    @Environment(AppModel.self) private var model
+    let folder: FileNode
+    let tree: String
+    @State private var query = ""
+
+    var body: some View {
+        Loader(key: model.repo + tree + folder.path) {
+            try await model.lumo.get("/api/files", ["repo": model.repo, "tree": tree, "path": folder.path]) as [FileNode]
+        } content: { nodes, reload in
+            let shown = query.isEmpty ? nodes : nodes.filter { $0.name.localizedCaseInsensitiveContains(query) }
+            List {
+                if shown.isEmpty {
+                    Text(query.isEmpty ? "Empty folder" : "No match").foregroundStyle(Slack.muted)
+                        .listRowBackground(Slack.background)
+                }
+                ForEach(shown) { node in
+                    NavigationLink(value: node) {
+                        Label {
+                            Text(node.name).foregroundStyle(Slack.strong).lineLimit(1).truncationMode(.middle)
+                        } icon: {
+                            Image(systemName: node.dir ? "folder.fill" : FilesView.icon(node.name))
+                                .foregroundStyle(node.dir ? Slack.link : Slack.muted)
+                        }
+                    }
+                    .listRowBackground(Slack.background)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .refreshable { await reload() }
+        }
+        .searchable(text: $query, prompt: "Filter")
+        .slackCanvas()
+        .navigationTitle(folder.name)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    static func icon(_ name: String) -> String {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "swift", "rs", "py", "js", "ts", "tsx", "go", "c", "h", "cpp", "java", "kt", "rb", "sh": "chevron.left.forwardslash.chevron.right"
+        case "md", "txt": "doc.text"
+        case "json", "toml", "yml", "yaml", "plist", "lock": "gearshape"
+        case "png", "jpg", "jpeg", "gif", "svg", "webp", "ico": "photo"
+        default: "doc"
+        }
+    }
+}
+
+/// A file's text with line numbers; scrolls both ways, long lines don't wrap.
+struct FileTextView: View {
+    @Environment(AppModel.self) private var model
+    let file: FileNode
+    let tree: String
+
+    var body: some View {
+        Loader(key: model.repo + tree + file.path) {
+            try await model.lumo.get("/api/file", ["repo": model.repo, "tree": tree, "path": file.path]) as FileText
+        } content: { f, _ in
+            if f.binary {
+                ContentUnavailableView("Binary file", systemImage: "doc.zipper",
+                                       description: Text(ByteCountFormatter.string(fromByteCount: Int64(f.size), countStyle: .file)))
+            } else {
+                let lines = f.text.components(separatedBy: "\n")
+                let width = CGFloat(String(lines.count).count) * 8 + 8
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(lines.indices, id: \.self) { i in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(i + 1)").foregroundStyle(Slack.muted).frame(width: width, alignment: .trailing)
+                                Text(lines[i].isEmpty ? " " : lines[i]).foregroundStyle(Slack.text).fixedSize()
+                            }
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.vertical, 1)
+                        }
+                        if f.truncated {
+                            Text("File cut at 400 KB").font(.caption).foregroundStyle(Slack.muted).padding(.top, 8)
+                        }
+                    }
+                    .padding(12)
+                    .textSelection(.enabled)
+                }
+            }
+        }
+        .slackCanvas()
+        .navigationTitle(file.name)
+        .navigationSubtitle(file.path)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Copy path", systemImage: "doc.on.doc") { UIPasteboard.general.string = file.path }
+            }
+        }
     }
 }
