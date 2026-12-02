@@ -371,21 +371,6 @@ struct SidebarRow<Leading: View>: View {
     }
 }
 
-/// "+ Add channel", "+ Start a new message".
-struct AddRow: View {
-    let title: String
-    let tap: () -> Void
-
-    var body: some View {
-        Button(action: tap) {
-            SidebarRow(title: title) {
-                Image(systemName: "plus").font(.system(size: 20, weight: .light)).foregroundStyle(Slack.muted)
-            }
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 /// Avatar for any author: agents get their colour square, the human gets the round presence avatar.
 struct PersonAvatar: View {
     @Environment(AppModel.self) private var model
