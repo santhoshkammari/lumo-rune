@@ -354,7 +354,7 @@ struct LumoChatScreen: View {
 // MARK: Composer
 
 /// The composer. Collapsed: a capsule with "+", placeholder and mic. Focused: a box with the text
-/// on top and engineer tools under it: @mention, code block, formatting, changed files, quick asks.
+/// on top and engineer tools under it: attach, rewrite (or quick asks), mic and send.
 /// Tools are plain buttons and inline trays (no menus), so the keyboard never drops mid-tap.
 struct SlackComposer: View {
     @Environment(AppModel.self) private var model
@@ -368,8 +368,7 @@ struct SlackComposer: View {
     @State private var rewriting = false
     /// The rewritten draft, waiting above the composer until it is tapped or dismissed.
     @State private var suggestion: Suggestion?
-    @State private var tray: Tray?
-    @State private var files: [Change]?
+    @State private var quickAsks = false
     @State private var images: [UIImage] = []
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
@@ -380,8 +379,6 @@ struct SlackComposer: View {
     @State private var dictation = Dictation()
     @AppStorage(DictationModel.enabledKey) private var micEnabled = true
     @AppStorage(DictationModel.previewKey) private var livePreview = true
-
-    enum Tray { case format, files, asks }
 
     static let commands = [("clear", "Clear this conversation's history")]
     static let asks = [
@@ -415,25 +412,11 @@ struct SlackComposer: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    if !expanded {
-                        Button { focused.wrappedValue = true; tray = .asks } label: {
-                            Image(systemName: "plus").font(.system(size: 19)).foregroundStyle(Slack.strong)
-                                .frame(width: 38, height: 38).background(Slack.line, in: .circle)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Quick asks")
-                    }
                     TextField(placeholder, text: $draft, axis: .vertical)
                         .lineLimit(1...8)
                         .focused(focused)
                         .font(.body)
-                        .padding(.leading, expanded ? 6 : 0)
-                    if !expanded {
-                        Button { focused.wrappedValue = true } label: {
-                            Image(systemName: "mic").font(.system(size: 19)).foregroundStyle(Slack.muted).frame(width: 34, height: 34)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dictate")
-                    }
+                        .padding(.leading, 6)
                 }
                 if !images.isEmpty || !docs.isEmpty { attachments }
                 if dictation.active {
@@ -444,8 +427,8 @@ struct SlackComposer: View {
                             .transition(.opacity)
                     }
                     recordingBar.transition(.opacity.combined(with: .scale(scale: 0.96)))
-                } else if expanded {
-                    if let tray { trayView(tray).transition(.move(edge: .bottom).combined(with: .opacity)) }
+                } else {
+                    if quickAsks { asksTray.transition(.move(edge: .bottom).combined(with: .opacity)) }
                     tools
                 }
             }
@@ -456,7 +439,7 @@ struct SlackComposer: View {
         .padding(.horizontal, expanded ? 8 : 16)
         .padding(.bottom, 6)
         .animation(.snappy(duration: 0.18), value: expanded)
-        .animation(.snappy(duration: 0.18), value: tray)
+        .animation(.snappy(duration: 0.18), value: quickAsks)
         .animation(.smooth(duration: 0.32), value: suggestion)
         .animation(.snappy(duration: 0.22), value: dictation.active)
         .onDisappear { dictation.cancel() }
@@ -464,7 +447,7 @@ struct SlackComposer: View {
             // Editing the draft makes the suggestion stale.
             if let s = suggestion, s.text != nil || s.failed, now != s.source { suggestion = nil }
         }
-        .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { tray = nil } }
+        .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { quickAsks = false } }
         .photosPicker(isPresented: $picking, selection: $picked, maxSelectionCount: 6, matching: .images)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
@@ -555,12 +538,6 @@ struct SlackComposer: View {
                     .frame(width: 34, height: 34).background(Slack.line, in: .circle)
             }
             .accessibilityLabel("Attach")
-            toolButton("at", "Mention", on: Slackish.mentionQuery(draft) != nil) { insert("@") }
-            toolButton("chevron.left.forwardslash.chevron.right", "Code block", on: false) {
-                draft = Slackish.apply(.codeBlock, to: draft); focused.wrappedValue = true
-            }
-            toolButton("textformat", "Formatting", on: tray == .format) { toggle(.format) }
-            toolButton("doc.text", "Changed files", on: tray == .files) { toggle(.files) }
             if let rewrite, rewriteOn {
                 Button {
                     let before = draft
@@ -590,7 +567,7 @@ struct SlackComposer: View {
                 .disabled(rewriting || !Slackish.canSend(draft))
                 .accessibilityLabel("Rewrite in plain English")
             } else {
-                toolButton("sparkles", "Quick asks", on: tray == .asks) { toggle(.asks) }
+                toolButton("sparkles", "Quick asks", on: quickAsks) { quickAsks.toggle() }
             }
             Spacer()
             if micEnabled {
@@ -689,25 +666,20 @@ struct SlackComposer: View {
                 }
                 images = []
                 docs = []
-                tray = nil
+                quickAsks = false
                 draft = ""
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 send(([text] + paths.map { "![image](\($0))" } + filePaths.map { "📎 \($0)" }).filter { !$0.isEmpty }.joined(separator: "\n\n"))
             }
             return
         }
-        tray = nil
+        quickAsks = false
         draft = ""
         // A vertical TextField can keep its text while the keyboard still holds a prediction or
         // dictation; clear again on the next run loop so the box is really empty.
         Task { @MainActor in draft = "" }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         send(text)
-    }
-
-    private func toggle(_ t: Tray) {
-        tray = tray == t ? nil : t
-        if tray == .files && files == nil { Task { await loadFiles() } }
     }
 
     private func toolButton(_ symbol: String, _ label: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
@@ -730,42 +702,17 @@ struct SlackComposer: View {
         }
     }
 
-    @ViewBuilder private func trayView(_ t: Tray) -> some View {
+    @ViewBuilder private var asksTray: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                switch t {
-                case .format:
-                    ForEach([(Slackish.Format.bold, "bold"), (.italic, "italic"), (.strike, "strikethrough"), (.code, "chevron.left.forwardslash.chevron.right"),
-                             (.codeBlock, "curlybraces"), (.quote, "text.quote")], id: \.0) { f, symbol in
-                        Button { draft = Slackish.apply(f, to: draft) } label: {
-                            Image(systemName: symbol).frame(width: 38, height: 32).background(Slack.line, in: .rect(cornerRadius: 8))
-                        }
-                    }
-                case .files:
-                    if let files {
-                        if files.isEmpty {
-                            Text("No changed files in \(model.repoName)").font(.subheadline).foregroundStyle(Slack.muted)
-                        }
-                        ForEach(files) { f in
-                            chip((f.path as NSString).lastPathComponent, symbol: "doc") { insert("`\(f.path)`") }
-                        }
-                    } else {
-                        ProgressView().padding(.horizontal, 8)
-                    }
-                case .asks:
-                    ForEach(Self.asks, id: \.0) { title, text in
-                        chip(title) { insert(text) }
-                    }
+                ForEach(Self.asks, id: \.0) { title, text in
+                    chip(title) { insert(text) }
                 }
             }
             .buttonStyle(.plain)
             .foregroundStyle(Slack.strong)
         }
         .scrollIndicators(.hidden)
-    }
-
-    private func loadFiles() async {
-        files = (try? await model.lumo.get("/api/changes", ["repo": model.repo])) ?? []
     }
 
     /// @mention list or slash commands above the composer.

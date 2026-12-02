@@ -284,20 +284,4 @@ enum Slackish {
         return canSend(body) ? body : nil
     }
 
-    // MARK: Composer formatting
-
-    enum Format: String, CaseIterable, Sendable { case bold, italic, strike, code, codeBlock, quote }
-
-    /// Appends a formatting template at the end of the draft.
-    static func apply(_ f: Format, to draft: String) -> String {
-        let sep = draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") ? "" : " "
-        switch f {
-        case .bold: return draft + sep + "**bold**"
-        case .italic: return draft + sep + "_italic_"
-        case .strike: return draft + sep + "~~strike~~"
-        case .code: return draft + sep + "`code`"
-        case .codeBlock: return draft + (draft.isEmpty ? "" : "\n") + "```\n\n```"
-        case .quote: return draft + (draft.isEmpty ? "" : "\n") + "> "
-        }
-    }
 }

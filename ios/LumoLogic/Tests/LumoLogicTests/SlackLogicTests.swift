@@ -108,19 +108,26 @@ struct ComposerTests {
         #expect(!Slackish.canSend(""))
         #expect(!Slackish.canSend("  \n "))
         #expect(Slackish.canSend("@"))
+        // A slash command is a valid send.
+        #expect(Slackish.canSend("/clear"))
+    }
+
+    @Test func completingMentionInMultiLineDraft() {
+        // The query is the last @word, across a newline: everything before it stays.
+        #expect(Slackish.completeMention("line1\n@ky", handle: "kiwi") == "line1\n@kiwi ")
+        #expect(Slackish.completeMention("line1\n@kiwi", handle: "rbi") == "line1\n@rbi ")
+    }
+
+    @Test func whitespaceBeforeMentionStillCompletes() {
+        // A draft that is all whitespace before the @ still resolves to an empty query.
+        #expect(Slackish.mentionQuery("   @") == "")
+        #expect(Slackish.completeMention("   @", handle: "rbi") == "   @rbi ")
     }
 
     @Test func channelNameTrimsAndRejectsBlank() {
         #expect(Slackish.channelName("  plan-budget ") == "plan-budget")
         #expect(Slackish.channelName("") == nil)
         #expect(Slackish.channelName("   ") == nil)
-    }
-
-    @Test func formatting() {
-        #expect(Slackish.apply(.bold, to: "hi") == "hi **bold**")
-        #expect(Slackish.apply(.code, to: "") == "`code`")
-        #expect(Slackish.apply(.quote, to: "a") == "a\n> ")
-        #expect(Slackish.apply(.codeBlock, to: "") == "```\n\n```")
     }
 }
 
