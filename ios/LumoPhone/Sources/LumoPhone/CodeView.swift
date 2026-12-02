@@ -56,7 +56,7 @@ struct CodeView: View {
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .slackCanvas()
-        .animation(.snappy, value: changes.map(\.id))
+        .animation(.snappy, value: staged.count)
         .navigationTitle("Code")
         .navigationSubtitle(model.repoName)
         .navigationBarTitleDisplayMode(.inline)
@@ -160,6 +160,7 @@ struct CodeView: View {
                     .background(ready ? Slack.send : Slack.bubble, in: .circle)
             }
             .disabled(!ready)
+            .accessibilityLabel("Commit")
         }
         .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
     }
@@ -234,6 +235,7 @@ struct CodeView: View {
 struct Toast: View {
     let text: String
     let done: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
@@ -248,7 +250,7 @@ struct Toast: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
         .task(id: text) {
             try? await Task.sleep(for: .seconds(4))
-            withAnimation(.snappy) { done() }
+            withAnimation(reduceMotion ? nil : .snappy) { done() }
         }
     }
 }

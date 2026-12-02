@@ -18,8 +18,8 @@ struct SlackThread<Header: View>: View {
     var rewrite: (@MainActor (String) async throws -> String)? = nil
     let send: (String) -> Void
     @ViewBuilder var header: () -> Header
-    @State private var scroll = ScrollPosition(edge: .bottom)
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func name(_ handle: String, _ model: AppModel) -> String {
         if handle == "lumo" { return "Lumo" }
@@ -34,7 +34,7 @@ struct SlackThread<Header: View>: View {
                 if !loaded {
                     ProgressView().frame(maxWidth: .infinity).padding(24)
                 } else if messages.isEmpty {
-                    Text("No messages yet. Say hello 👋").font(.callout).foregroundStyle(Slack.muted).padding(16)
+                    Text("No messages yet. Say hello.").font(.callout).foregroundStyle(Slack.muted).padding(16)
                 }
                 ForEach(Array(messages.enumerated()), id: \.element.id) { i, m in
                     if let label = days[i] { DaySeparator(label: label) }
@@ -49,21 +49,12 @@ struct SlackThread<Header: View>: View {
                 }
                 Color.clear.frame(height: 10)
             }
-            .animation(.spring(duration: 0.4, bounce: 0.25), value: messages.last?.id)
+            .animation(reduceMotion ? nil : .spring(duration: 0.4, bounce: 0.25), value: messages.last?.id)
         }
-        .scrollPosition($scroll)
         .defaultScrollAnchor(.bottom)
-        .defaultScrollAnchor(.bottom, for: .sizeChanges)
         .scrollDismissesKeyboard(.interactively)
-        .simultaneousGesture(TapGesture().onEnded { focused.wrappedValue = false })
-        .onChange(of: messages.last?.id) { _, _ in
-            withAnimation(.snappy(duration: 0.2)) { scroll.scrollTo(edge: .bottom) }
-        }
-        .onChange(of: focused.wrappedValue) { _, on in
-            if on { withAnimation(.snappy(duration: 0.2)) { scroll.scrollTo(edge: .bottom) } }
-        }
         .slackCanvas()
-        .animation(.spring(duration: 0.45, bounce: 0.3), value: waiting)
+        .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.3), value: waiting)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if let error { ErrorPill(text: error).padding(.bottom, 6) }
@@ -83,24 +74,18 @@ struct SlackThread<Header: View>: View {
 struct NavCapsule<Icon: View>: View {
     let title: String
     let subtitle: String
-    let tap: () -> Void
     @ViewBuilder var icon: () -> Icon
 
     var body: some View {
-        Button(action: tap) {
-            HStack(spacing: 10) {
-                icon()
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.subheadline.weight(.bold)).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
+        HStack(spacing: 10) {
+            icon()
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(.subheadline.weight(.bold)).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            .padding(.trailing, 8)
-            // A fixed width: toolbar items get their ideal size, and maxWidth alone collapses to the icon.
-            .frame(width: 200, alignment: .leading)
-            .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+        .contentShape(.rect)
     }
 }
 
@@ -126,7 +111,7 @@ struct ChannelScreen: View {
     private var authors: Set<String> { Set(messages.map(\.author)) }
     private var who: Member? { channel.dm ? model.member(channel.title) : nil }
     private var title: String { channel.dm ? (who.map { $0.display.isEmpty ? $0.handle : $0.display } ?? channel.title) : channel.name }
-    private var memberCount: Int { channel.dm ? 2 : max(1, authors.union([model.meHandle]).count) }
+    private var memberCount: Int { max(1, authors.union([model.meHandle]).count) }
     private var waiting: String? {
         if let first = working?.first { return first }
         let last = messages.last
@@ -153,13 +138,16 @@ struct ChannelScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavCapsule(title: title, subtitle: subtitle, tap: { details = true }) {
-                    if channel.dm {
-                        PersonAvatar(handle: channel.title, size: 26)
-                    } else {
-                        Image(systemName: "number").font(.system(size: 19, weight: .medium))
+                Button { details = true } label: {
+                    NavCapsule(title: title, subtitle: subtitle) {
+                        if channel.dm {
+                            PersonAvatar(handle: channel.title, size: 26)
+                        } else {
+                            Image(systemName: "number").font(.system(size: 19, weight: .medium))
+                        }
                     }
                 }
+                .buttonStyle(.plain)
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("Details", systemImage: "list.star") { details = true }
@@ -301,7 +289,7 @@ struct LumoChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                NavCapsule(title: "Lumo", subtitle: waiting == nil ? "App" : "Working…", tap: {}) { LumoMark(size: 26) }
+                NavCapsule(title: "Lumo", subtitle: waiting == nil ? "App" : "Working…") { LumoMark(size: 26) }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("New chat", systemImage: "square.and.pencil") { confirmNew = true }
@@ -380,6 +368,7 @@ struct SlackComposer: View {
     @State private var dictation = Dictation()
     @AppStorage(DictationModel.enabledKey) private var micEnabled = true
     @AppStorage(DictationModel.previewKey) private var livePreview = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Tray { case format, files, asks }
 
@@ -392,9 +381,6 @@ struct SlackComposer: View {
         ("Open PR", "Commit the work on a branch and open a PR."),
         ("Status", "Where are you? Result first, then what's left."),
     ]
-
-    /// Always the full box: it never shrinks to one line while scrolling or unfocused.
-    private var expanded: Bool { true }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -415,25 +401,11 @@ struct SlackComposer: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    if !expanded {
-                        Button { focused.wrappedValue = true; tray = .asks } label: {
-                            Image(systemName: "plus").font(.system(size: 19)).foregroundStyle(Slack.strong)
-                                .frame(width: 38, height: 38).background(Slack.line, in: .circle)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Quick asks")
-                    }
                     TextField(placeholder, text: $draft, axis: .vertical)
                         .lineLimit(1...8)
                         .focused(focused)
                         .font(.body)
-                        .padding(.leading, expanded ? 6 : 0)
-                    if !expanded {
-                        Button { focused.wrappedValue = true } label: {
-                            Image(systemName: "mic").font(.system(size: 19)).foregroundStyle(Slack.muted).frame(width: 34, height: 34)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dictate")
-                    }
+                        .padding(.leading, 6)
                 }
                 if !images.isEmpty || !docs.isEmpty { attachments }
                 if dictation.active {
@@ -444,21 +416,20 @@ struct SlackComposer: View {
                             .transition(.opacity)
                     }
                     recordingBar.transition(.opacity.combined(with: .scale(scale: 0.96)))
-                } else if expanded {
+                } else {
                     if let tray { trayView(tray).transition(.move(edge: .bottom).combined(with: .opacity)) }
                     tools
                 }
             }
-            .padding(.horizontal, expanded ? 12 : 6)
-            .padding(.vertical, expanded ? 12 : 6)
-            .glassEffect(.regular, in: .rect(cornerRadius: expanded ? 24 : 30))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            .glassEffect(.regular, in: .rect(cornerRadius: 24))
         }
-        .padding(.horizontal, expanded ? 8 : 16)
+        .padding(.horizontal, 8)
         .padding(.bottom, 6)
-        .animation(.snappy(duration: 0.18), value: expanded)
-        .animation(.snappy(duration: 0.18), value: tray)
-        .animation(.smooth(duration: 0.32), value: suggestion)
-        .animation(.snappy(duration: 0.22), value: dictation.active)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: tray)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: suggestion)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: dictation.active)
         .onDisappear { dictation.cancel() }
         .onChange(of: draft) { _, now in
             // Editing the draft makes the suggestion stale.
@@ -612,7 +583,7 @@ struct SlackComposer: View {
                     .frame(width: 38, height: 38)
                     .background(ready ? Slack.send : Slack.line, in: .circle)
                     .scaleEffect(ready ? 1 : 0.9)
-                    .animation(.spring(duration: 0.25, bounce: 0.5), value: ready)
+                    .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.5), value: ready)
             }
             .buttonStyle(.plain)
             .disabled(!canSubmit)
@@ -909,6 +880,7 @@ struct RewriteCard: View {
     let use: () -> Void
     let dismiss: () -> Void
     @State private var spin = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var edge: AngularGradient {
         AngularGradient(colors: [Slack.line, Color.accentColor.opacity(0.55), Slack.line, Slack.line, Color.purple.opacity(0.35), Slack.line],
@@ -963,6 +935,7 @@ struct RewriteCard: View {
         .contentShape(.rect(cornerRadius: 20))
         .onTapGesture { if suggestion.text != nil { use() } }
         .onAppear {
+            guard !reduceMotion else { return }
             withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) { spin = true }
         }
         .accessibilityElement(children: .combine)
