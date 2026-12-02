@@ -116,7 +116,7 @@ struct ActivityView: View {
     @State private var path = NavigationPath()
     @State private var chip = Slackish.ActivityFilter.all
     @State private var unreadsOnly = false
-    /// Opened from More: the parent stack owns navigation, so no stack of our own and a normal back bar.
+    /// Opened inside a parent stack: it owns navigation, so no stack of our own and a normal back bar.
     var pushed = false
 
     var body: some View {
@@ -191,55 +191,6 @@ struct ActivityView: View {
             .padding(.horizontal, 16).padding(.vertical, 12).contentShape(.rect)
         }
         .buttonStyle(.plain)
-    }
-}
-
-// MARK: More
-
-struct MoreView: View {
-    @Environment(AppModel.self) private var model
-    @State private var path = NavigationPath()
-    @State private var composing = false
-
-    private let rows: [(Route, String, Color, String, String)] = [
-        (.dms, "bubble.left.and.bubble.right", .blue, "Direct messages", "Private chats with your agents"),
-        (.automations, "clock.arrow.2.circlepath", .purple, "Automations", "Timers, schedules and watches"),
-        (.agents, "person.2", .purple, "Agents", "Add and tune your teammates"),
-        (.skills, "bookmark", .teal, "Skills", "What your agents know how to do"),
-        (.connections, "server.rack", .gray, "Workspaces", "Laptops this phone connects to"),
-    ]
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            ScrollView {
-                VStack(spacing: 0) {
-                    HeaderTitle(title: "More")
-                    ForEach(rows, id: \.3) { route, symbol, color, title, subtitle in
-                        NavigationLink(value: route) {
-                            HStack(spacing: 14) {
-                                Image(systemName: symbol).font(.system(size: 19, weight: .medium)).foregroundStyle(Slack.strong)
-                                    .frame(width: 40, height: 40).background(Slack.raised, in: .rect(cornerRadius: 10))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(title).font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
-                                    Text(subtitle).font(.subheadline).foregroundStyle(Slack.muted)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Slack.muted)
-                            }
-                            .padding(.horizontal, 16).padding(.vertical, 9).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Color.clear.frame(height: 90)
-                }
-            }
-            .scrollIndicators(.hidden)
-            .overlay(alignment: .bottomTrailing) { FloatingPlus { composing = true } }
-            .slackCanvas()
-            .toolbar(.hidden, for: .navigationBar)
-            .slackRoutes()
-            .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
-        }
     }
 }
 

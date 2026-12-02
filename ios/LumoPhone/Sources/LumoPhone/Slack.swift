@@ -106,7 +106,7 @@ struct SlackHeader<Content: View>: View {
     }
 }
 
-/// A tab title in the header ("DMs", "Activity", "More") with the avatar at the right.
+/// A screen title in the header with the avatar at the right.
 struct HeaderTitle: View {
     let title: String
     @State private var preferences = false
