@@ -57,7 +57,7 @@ struct SlackHome: View {
             .refreshable { await reload(force: true) }
             .task {
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.sleep(for: .seconds(5))
                     await refreshBusy()
                 }
             }
