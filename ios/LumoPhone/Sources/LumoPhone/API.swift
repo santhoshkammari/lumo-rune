@@ -60,6 +60,15 @@ struct Channel: Decodable, Identifiable, Hashable, Sendable {
     let unread: Int
     var working = false
 
+    init(id: Int, name: String, topic: String, dm: Bool, unread: Int, working: Bool = false) {
+        self.id = id
+        self.name = name
+        self.topic = topic
+        self.dm = dm
+        self.unread = unread
+        self.working = working
+    }
+
     enum CodingKeys: String, CodingKey { case id, name, topic, dm, unread, working }
     init(from c: Decoder) throws {
         let c = try c.container(keyedBy: CodingKeys.self)
