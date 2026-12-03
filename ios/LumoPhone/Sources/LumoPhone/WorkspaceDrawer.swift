@@ -6,6 +6,7 @@ struct WorkspaceDrawer: View {
     @State private var editing: Connection?
     @State private var adding = false
     @State private var preferences = false
+    @State private var composing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -19,16 +20,22 @@ struct WorkspaceDrawer: View {
                 .padding(.top, 6)
             }
             .scrollIndicators(.hidden)
-            HStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button { composing = true } label: {
+                    Label("New message", systemImage: "square.and.pencil")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(Slack.strong)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("New message")
                 Spacer()
                 Button { preferences = true } label: {
-                    Image(systemName: "gearshape").font(.title3).foregroundStyle(Slack.strong)
+                    Image(systemName: "gear").font(.title3).foregroundStyle(Slack.strong)
                         .frame(width: 56, height: 50)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Preferences")
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 12).padding(.vertical, 4)
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Slack.background.ignoresSafeArea())
@@ -36,6 +43,13 @@ struct WorkspaceDrawer: View {
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
+        .sheet(isPresented: $composing) {
+            NewMessageSheet { c in
+                model.tab = "home"
+                withAnimation(.snappy) { model.go = .channel(c) }
+                withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
+            }
+        }
     }
 
     private func title(_ text: String) -> some View {
@@ -107,7 +121,6 @@ struct PreferencesView: View {
     @AppStorage("channel.tipHidden") private var tipHidden = false
     @AppStorage(AppTheme.key) private var theme = AppTheme.slate.rawValue
     @State private var path = NavigationPath()
-    @State private var composing = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -130,7 +143,6 @@ struct PreferencesView: View {
                 }
                 Section("Messages") {
                     NavigationLink(value: Route.dms) { Label("Direct messages", systemImage: "bubble.left.and.bubble.right") }
-                    Button { composing = true } label: { Label("New message", systemImage: "square.and.pencil") }
                 }
                 Section("Agents") {
                     NavigationLink(value: Route.agents) { Label("Agents & teammates", systemImage: "person.2") }
@@ -176,7 +188,6 @@ struct PreferencesView: View {
             .navigationTitle("Preferences")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", systemImage: "checkmark") { dismiss() } } }
-            .sheet(isPresented: $composing) { NewMessageSheet { path.append(Route.channel($0)) } }
         }
     }
 }
