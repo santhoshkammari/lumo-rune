@@ -78,8 +78,8 @@ struct DashView: View {
             .frame(maxWidth: .infinity)
             .background(Slack.background)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let undo { undoToast(undo) }
+        .overlay(alignment: .bottom) {
+            if let undo { undoToast(undo).padding(.bottom, 12) }
         }
         // Like a chat: the tab bar stays until you start typing, then the box takes its place.
         .toolbar(searching || capturing ? .hidden : .visible, for: .tabBar)
@@ -93,7 +93,7 @@ struct DashView: View {
         .task { await load() }
     }
 
-    /// Search and filters at the top, above the task list: the search field on top, drop-downs underneath.
+    /// Search and filters at the top: the search field on top, segmented controls underneath.
     private var topBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
@@ -115,19 +115,21 @@ struct DashView: View {
                         .glassEffect(.regular.interactive(), in: .circle)
                 }
             }
+            Picker("When", selection: $kind) {
+                Text("All").tag("all")
+                Text("Today").tag("today")
+                Text("Quick").tag("quick")
+                Text("Anytime").tag("anytime")
+            }
+            .pickerStyle(.segmented)
             HStack(spacing: 8) {
-                filterMenu(group == "all" ? "Group" : group.capitalized, "person.2", group != "all") {
-                    Picker("Group", selection: $group) {
-                        Text("All groups").tag("all")
-                        ForEach(Self.groups, id: \.0) { k, t, sym in Label("\(t) \(tasks.count { $0.group == k })", systemImage: sym).tag(k) }
-                    }
+                Picker("Group", selection: $group) {
+                    Text("All").tag("all")
+                    Label("Office", systemImage: "briefcase").tag("office")
+                    Label("Personal", systemImage: "person").tag("personal")
                 }
-                filterMenu(kind == "all" ? "When" : kind.capitalized, "clock", kind != "all") {
-                    Picker("When", selection: $kind) {
-                        Text("Any time").tag("all")
-                        ForEach(Self.kinds, id: \.0) { k, t, sym in Label("\(t) \(tasks.count { $0.kind == k })", systemImage: sym).tag(k) }
-                    }
-                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: .infinity)
                 if !tags.isEmpty {
                     filterMenu(tag == "all" ? "Tag" : "#\(tag)", "number", tag != "all") {
                         Picker("Tag", selection: $tag) {
@@ -136,7 +138,6 @@ struct DashView: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, 12).padding(.bottom, 8)
