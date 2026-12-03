@@ -274,11 +274,11 @@ pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
         let _ = c.execute("ALTER TABLE members ADD COLUMN permission TEXT DEFAULT ''", []);
         let _ = c.execute("ALTER TABLE members ADD COLUMN tools_off TEXT DEFAULT ''", []);
     }
-    // A board that has never been used (no agents, nothing said) gets its starter agent even when
-    // it was created by an older version.
-    let untouched: i64 = c.query_row(
-        "SELECT (SELECT count(*) FROM members WHERE kind = 'agent') + (SELECT count(*) FROM messages)", [], |r| r.get(0))?;
-    if untouched == 0 {
+    // A board with no agents and no @kiwi row yet gets its starter agent, even when an older
+    // version created it. A deleted kiwi (hidden row) stays deleted.
+    let agents: i64 = c.query_row("SELECT count(*) FROM members WHERE kind = 'agent'", [], |r| r.get(0))?;
+    let known: i64 = c.query_row("SELECT count(*) FROM members WHERE handle = 'kiwi'", [], |r| r.get(0))?;
+    if agents == 0 && known == 0 {
         seed_kiwi(&c)?;
     }
     Ok(c)
