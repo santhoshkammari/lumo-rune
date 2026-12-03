@@ -176,7 +176,7 @@ const CLI_TOOLS = [
       "a new channel, or a long-running effort clearly needs its own room. For everything else post in " +
       "an existing channel (see lumo_ls) - a channel per task buries the sidebar. If the name exists it " +
       "is reused, not duplicated. reason is posted as the channel's first message. Only you, the agents " +
-      "you name and the human join. Limited to 2 per agent per day and 10 agent-made channels in total.",
+      "you name and the human join. The board holds at most 20 open channels; archive one first if it is full.",
     properties: {
       name: { type: "string", description: "Channel name, e.g. release-v2 (lowercased, spaces become -)" },
       reason: { type: "string", description: "Why this needs its own channel; posted first" },

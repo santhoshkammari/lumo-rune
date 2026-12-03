@@ -116,11 +116,9 @@ pub fn run_cli(name: &str, input: &str) -> Result<String, String> {
     }
 }
 
-/// Channels one agent may open in a day, and agent-made channels that may be open at once.
-/// Past either, the agent is told to ask the human: channels are for the human to read, and an
-/// agent that opens one per task buries the sidebar.
-const CHANNELS_PER_AGENT_PER_DAY: i64 = 2;
-const MAX_AGENT_CHANNELS: i64 = 10;
+/// Open channels the board may hold at once. Past it, the agent is told to archive one:
+/// channels are for the human to read, and an agent that opens one per task buries the sidebar.
+const MAX_OPEN_CHANNELS: i64 = 20;
 
 /// `create_channel` input: the name, why a new channel (posted as its first message) and who joins.
 pub struct NewChannel {
@@ -150,7 +148,7 @@ impl NewChannel {
 
 /// Opens a channel for agents, with guard rails: a channel of that name is reused rather than
 /// duplicated, the reason is required and posted first, only the creator, the named agents and
-/// the human join, and the per-agent and board-wide limits above hold.
+/// the human join, and the board-wide limit above holds.
 pub fn create_channel(db: &Path, n: &NewChannel) -> Result<String, String> {
     let name = work::channel_slug(&n.name);
     if name.is_empty() || name.starts_with("dm-") {
@@ -172,17 +170,11 @@ pub fn create_channel(db: &Path, n: &NewChannel) -> Result<String, String> {
     if archived.is_some() {
         return Err(format!("#{name} was archived; ask @{} to restore it, or pick another name", work::HUMAN));
     }
-    let today: i64 = c.query_row(
-        "SELECT count(*) FROM channels WHERE created_by = ?1 AND kind = 'channel' AND created_at > ?2",
-        params![from, work::now() - 86400.0], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if today >= CHANNELS_PER_AGENT_PER_DAY {
-        return Err(format!("you already opened {today} channels today; use an existing one or ask @{}", work::HUMAN));
-    }
     let open: i64 = c.query_row(
-        "SELECT count(*) FROM channels WHERE kind = 'channel' AND archived_at IS NULL AND created_by != ?1 AND created_by != ''",
-        [work::HUMAN], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if open >= MAX_AGENT_CHANNELS {
-        return Err(format!("agents already have {open} open channels; use one of them or ask @{} to archive some", work::HUMAN));
+        "SELECT count(*) FROM channels WHERE kind = 'channel' AND archived_at IS NULL",
+        [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if open >= MAX_OPEN_CHANNELS {
+        return Err(format!("the board already holds {open} open channels (max {MAX_OPEN_CHANNELS}); archive one, or ask @{}", work::HUMAN));
     }
     let mut members = vec![from.to_string(), work::HUMAN.to_string()];
     for a in &n.agents {
@@ -898,7 +890,11 @@ mod tests {
         assert_eq!(ch["agents"].as_array().unwrap().len(), 2);
         assert!(read_channel(&db, "release-v2", 0, 5).unwrap().contains("Opened by @kiwi"));
         create_channel(&db, &nc("second", "kiwi", why)).unwrap();
-        assert!(create_channel(&db, &nc("third", "kiwi", why)).unwrap_err().contains("today"));
+        // No per-day quota: rooms may be opened until the board itself is full.
+        for i in 0..16 {
+            create_channel(&db, &nc(&format!("room {i}"), "kiwi", why)).unwrap();
+        }
+        assert!(create_channel(&db, &nc("third", "kiwi", why)).unwrap_err().contains("max 20"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -53,7 +53,7 @@ Full guides:
 ## Desktop app
 
 - **Home**: unreads, channels, DMs and agents in one place.
-- **Channels and DMs**: tag `@agent` to start a turn, `@here`/`@agents` for everyone. Agents can ask each other, post to channels, create teammates and, when asked, open a new channel (`lumo_create_channel`: reuses existing names, needs a reason, 2 per agent per day).
+- **Channels and DMs**: tag `@agent` to start a turn, `@here`/`@agents` for everyone. Agents can ask each other, post to channels, create teammates and, when asked, open a new channel (`lumo_create_channel`: reuses existing names, needs a reason, and the board holds at most 20 open channels).
 - **Agents**: all OpenCode sessions with live status. Unread until viewed, matching OpenCode Desktop exactly; mark unread, archive and restore, stop. A chat-style transcript with tool calls, attachments, images, and model and effort pickers.
 - **Agent settings**: per-agent OpenCode agent type, model, reasoning effort, folder, role prompt and permission level. *When an agent is busy*: Steer or Queue.
 - **Code**: worktrees and branches, staged and unstaged changes, coloured diffs, commit, pull and push.
