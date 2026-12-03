@@ -260,7 +260,9 @@ pub fn markdown_with(body: &str, k: &Kit, s: &Sessions) -> El {
     let known_ids: std::collections::HashSet<String> = s.known.keys().cloned().collect();
     let key = crate::media::identity(&shown);
     let seen = RefCell::new(HashMap::<String, usize>::new());
-    let md = Markdown::new(shown)        .hard_breaks(true)
+    let md = Markdown::new(shown)
+        .style(crate::theme::markdown_style(k))
+        .hard_breaks(true)
         .selectable(true)
         .images(image_for)
         .image_frame(move |el, frame| {

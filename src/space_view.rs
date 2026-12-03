@@ -247,7 +247,7 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, rel
     crate::ctx::on_right(line, crate::ctx::Target::Message { channel, body: m.body.clone() })
 }
 
-/// Writes the channel's whole history, threads included, to ~/.config/lumo/exports, then
+/// Writes the channel's whole history, threads included, to ~/.lumo/exports, then
 /// shows where the file went with a button to open it.
 fn export_buttons(s: &State, id: i64, k: &Kit) -> El {
     let b = |label: &str, format: &'static str| Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
@@ -827,7 +827,7 @@ fn swatch_row(colors: [Color; 3], k: &Kit) -> El {
 
 /// Settings > Appearance: preset themes as cards, and a custom theme from three colours.
 fn appearance_view(s: &State, k: &Kit) -> El {
-    use crate::theme::{self, CUSTOM, PRESETS};
+    use crate::theme::{self, CUSTOM, PRESETS, SCALES};
     let t = &s.theme;
     let mut grid = row().w_full().gap(10.0).flex_wrap();
     for (i, p) in PRESETS.iter().enumerate() {
@@ -859,8 +859,16 @@ fn appearance_view(s: &State, k: &Kit) -> El {
             .children(preview.map(|c| swatch_row(c, k))))
         .child(fields.child(apply))
         .child(caption(if preview.is_some() { "Hex colours, like #1b1d22. Light text on a dark background gives a dark theme." } else { "Each colour must be a hex value like #1b1d22." }, k));
+    let chosen = t.scale_id();
+    let mut sizes = row().w_full().gap(4.0);
+    for (id, label, factor) in SCALES.iter().copied() {
+        sizes = sizes.child(chip(label, format!("ts-{id}"), chosen == id, k, move |s: &mut State| {
+            if let Err(e) = s.theme.pick_scale(factor) { s.status = e; }
+        }));
+    }
     col().grow(1.0).w_full().min_h(0.0)
         .child(col().w_full().padding(18.0).gap(16.0)
+            .child(caption("Text size", k)).child(sizes)
             .child(caption("Theme", k)).child(grid)
             .child(custom)
             .scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))

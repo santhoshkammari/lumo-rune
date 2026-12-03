@@ -87,9 +87,8 @@ fn card(k: &Kit) -> El {
 /// away, the open one selected, Home carrying the unread count.
 pub(super) fn spaces(s: &State, k: &Kit) -> Vec<El> {
     let unread: i64 = s.ws.board.channels.iter().map(|c| c.unread).sum();
-    let items: [(Space, &'static Icon, &str); 8] = [
+    let items: [(Space, &'static Icon, &str); 7] = [
         (Space::Home, &HOME, "Home"),
-        (Space::Channels, &HASH, "Channels"),
         (Space::Dash, &CHECKS, "Dash"),
         (Space::Chat, &BUBBLE, "Chat"),
         (Space::Code, &CODE, "Code"),
@@ -129,44 +128,52 @@ fn go(s: &mut State, space: Space) {
 
 // ---------- home ----------
 
-fn tile(key: &str, ic: &'static Icon, hue: f32, value: String, label: &str, sub: String, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
-    col().key(format!("tile-{key}")).grow(1.0).min_w(0.0).px(14.0).py(12.0).gap(8.0).radius(10.0)
-        .hover(k.c.hover)
-        .child(row().w_full().center_y()
-            .child(el().size(30.0, 30.0).radius(9.0).fill(tint(hue).alpha(0.18)).center().child(icon(ic, 16.0).color(tint(hue))))
-            .child(el().grow(1.0))
-            .child(text(value).font(rune::TextStyle { size: 22.0, line_height: 0.0, ..k.ty.body_medium }).color(k.c.text_strong)))
-        .child(col().gap(1.0)
-            .child(text(label.to_string()).font(k.ty.ui_medium).color(k.c.text_base))
-            .child(text(sub).font(k.ty.small).color(k.c.text_faint).truncate()))
+/// One tile of Home's grid, the phone's `SlackTile`: outlined, the glyph on top, then the title
+/// and its count on a 14-point radius.
+fn tile(key: &str, ic: &'static Icon, title: &str, sub: String, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
+    col().key(format!("tile-{key}")).grow(1.0).min_w(0.0).h(92.0).px(14.0).py(13.0).gap(4.0).radius(14.0)
+        .border(1.0, k.c.border_weak).hover(k.c.hover)
+        .child(icon(ic, 20.0).color(k.c.text_base))
+        .child(el().grow(1.0))
+        .child(text(title.to_string()).font(k.ty.body).color(k.c.text_base).truncate())
+        .child(text(sub).font(k.ty.body).color(k.c.text_muted).truncate())
         .on_press(press)
 }
 
+/// "1 item", "2 items".
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+/// Home's grid, laid out like the phone: four outlined tiles a row, two rows, the same order.
 fn tiles(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
     let working = s.oc.list.iter().filter(|x| crate::agents::working(x)).count();
     let open_prs = s.prs.iter().filter(|p| p.status == prs::Status::Open).count();
-    let usage = ws.usage.as_deref().unwrap_or(&[]).iter()
-        .flat_map(|u| u.windows.iter().map(|w| w.1))
-        .fold(None::<f64>, |a, p| Some(a.map_or(p, |a| a.max(p))));
-    let today = ws.tasks.iter().filter(|t| t.kind == "today").count();
-    row().w_full().gap(4.0).py(4.0).border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(tile("sessions", &ROBOT, 150.0, working.to_string(), "Agents", format!("{} total", s.oc.list.len()), k, |s| go(s, Space::Agents)))
-        .child(tile("todos", &CHECKS, 250.0, ws.tasks.len().to_string(), "To-dos", format!("{today} due today"), k, |s| s.ws.go(Space::Dash)))
-        .child(tile("prs", &BRANCH, 300.0, open_prs.to_string(), "Pull requests", "open".into(), k, |s| {
-            s.ws.go(Space::Code);
-            s.right.set_open(true);
-        }))
-        .child(tile("code", &CODE, 200.0, s.changes.len().to_string(), "Code", "changed files".into(), k, |s| s.ws.go(Space::Code)))
-        .child(tile("usage", &GAUGE, 30.0, usage.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "–".into()), "AI usage", "highest window".into(), k,
-            |s| s.ws.open_tab(Tab::Usage)))
-        .child(tile("fuel", &FLAME, 45.0, work::compact(ws.card.tokens), "Fuel", "tokens · 24h".into(), k, |s| s.ws.open_tab(Tab::Fuel)))
-        .child(tile("skills", &SPARK, 330.0, ws.skills.len().to_string(), "Skills", "installed".into(), k, |s| s.ws.open_tab(Tab::Skills)))
+    let running = ws.autos.as_deref().unwrap_or(&[]).iter().filter(|a| a["status"].as_str() == Some("active")).count();
+    let quad = |a: El, b: El, c: El, d: El| row().w_full().gap(10.0).child(a).child(b).child(c).child(d);
+    col().w_full().gap(10.0).py(16.0)
+        .child(quad(
+            tile("agents", &ROBOT, "Agents", format!("{working} working"), k, |s| go(s, Space::Agents)),
+            tile("todos", &CHECKS, "To-dos", plural(ws.tasks.len(), "item"), k, |s| s.ws.go(Space::Dash)),
+            tile("prs", &BRANCH, "PRs", format!("{open_prs} open"), k, |s| {
+                s.ws.go(Space::Code);
+                s.right.set_open(true);
+            }),
+            tile("code", &CODE, "Code", plural(s.changes.len(), "change"), k, |s| s.ws.go(Space::Code)),
+        ))
+        .child(quad(
+            tile("usage", &GAUGE, "Usage", "Limits".into(), k, |s| s.ws.open_tab(Tab::Usage)),
+            tile("fuel", &FLAME, "Fuel", work::compact(ws.card.tokens), k, |s| s.ws.open_tab(Tab::Fuel)),
+            tile("skills", &SPARK, "Skills", plural(ws.skills.len(), "skill"), k, |s| s.ws.open_tab(Tab::Skills)),
+            tile("auto", &CLOCK, "Auto", format!("{running} running"), k, |s| s.ws.go(Space::Automations)),
+        ))
 }
 
-fn section_head(id: &'static str, title: &str, count: usize, open: bool, k: &Kit) -> El {
+fn section_head(id: &'static str, ic: Option<&'static Icon>, title: &str, count: usize, open: bool, k: &Kit) -> El {
     row().key(format!("home-sec-{id}")).w_full().pt(18.0).pb(8.0).gap(6.0).center_y()
         .child(icon(if open { &CHEVRON } else { &CHEVRON_R }, 14.0).color(k.c.icon_faint))
+        .children(ic.map(|i| icon(i, 16.0).color(k.c.icon_muted)))
         .child(text(title.to_string()).font(k.ty.ui_medium).color(k.c.text_base))
         .child(text(count.to_string()).font(k.ty.small).color(k.c.text_faint))
         .child(el().grow(1.0))
@@ -178,6 +185,15 @@ fn section_head(id: &'static str, title: &str, count: usize, open: bool, k: &Kit
                 f.push(id);
             }
         })
+}
+
+/// The phone's Home order: a channel an agent is working in first, then unread, then the rest.
+fn ordered<'a>(s: &State, mut list: Vec<&'a work::Channel>) -> Vec<&'a work::Channel> {
+    list.sort_by_key(|c| {
+        let busy = s.ws.running.iter().any(|(_, ch)| *ch == c.id);
+        (if busy { 0 } else if c.unread > 0 { 1 } else { 2 }, -c.unread)
+    });
+    list
 }
 
 fn channel_line(s: &State, c: &work::Channel, key: &str, k: &Kit) -> El {
@@ -225,16 +241,16 @@ pub(super) fn home(s: &State, k: &Kit) -> El {
     }
     let open = |id| !ws.home_fold.contains(&id);
 
-    let unreads: Vec<&work::Channel> = ws.board.channels.iter().filter(|c| c.unread > 0).collect();
+    let unreads: Vec<&work::Channel> = ordered(s, ws.board.channels.iter().filter(|c| c.unread > 0).collect());
     if !unreads.is_empty() {
-        body = body.child(section_head("unreads", "Unreads", unreads.len(), open("unreads"), k));
+        body = body.child(section_head("unreads", None, "Unreads", unreads.len(), open("unreads"), k));
         if open("unreads") {
             body = body.child(rows_card(unreads.iter().map(|c| channel_line(s, c, "u", k)).collect(), k));
         }
     }
 
-    let chans: Vec<&work::Channel> = ws.board.channels.iter().filter(|c| !c.dm).collect();
-    body = body.child(section_head("channels", "Channels", chans.len(), open("channels"), k)
+    let chans: Vec<&work::Channel> = ordered(s, ws.board.channels.iter().filter(|c| !c.dm).collect());
+    body = body.child(section_head("channels", Some(&HASH), "Channels", chans.len(), open("channels"), k)
         .child(IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("New channel")
             .on_press(|s: &mut State| {
                 let mut e = TextEdit::new("");
@@ -254,13 +270,13 @@ pub(super) fn home(s: &State, k: &Kit) -> El {
         body = body.child(rows_card(lines, k));
     }
 
-    let dms: Vec<&work::Channel> = ws.board.channels.iter().filter(|c| c.dm).collect();
-    body = body.child(section_head("dms", "Direct messages", dms.len(), open("dms"), k));
+    let dms: Vec<&work::Channel> = ordered(s, ws.board.channels.iter().filter(|c| c.dm).collect());
+    body = body.child(section_head("dms", Some(&BUBBLE), "Direct messages", dms.len(), open("dms"), k));
     if open("dms") {
         let mut lines: Vec<El> = dms.iter().map(|c| channel_line(s, c, "d", k)).collect();
         lines.push(row().key("home-agents").w_full().px(14.0).py(10.0).gap(12.0).center_y().hover(k.c.hover)
             .child(el().size(26.0, 26.0).radius(13.0).fill(k.c.layer_03).center().child(icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted)))
-            .child(text("Add teammates").font(k.ty.body).color(k.c.text_muted))
+            .child(text("Start a new message").font(k.ty.body).color(k.c.text_muted))
             .on_press(|s: &mut State| s.ws.open_tab(Tab::Agents)));
         body = body.child(rows_card(lines, k));
     }

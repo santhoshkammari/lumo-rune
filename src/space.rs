@@ -342,6 +342,10 @@ impl Ws {
                 if !self.usage_load.is_pending() && !self.usage.as_ref().is_ok_and(|u| !u.is_empty()) {
                     self.usage_load.request((), crate::fuel::load);
                 }
+                // The Auto tile counts running automations.
+                if self.autos.as_ref().map(|a| a.is_empty()).unwrap_or(true) {
+                    self.reload_autos();
+                }
             }
             Space::Automations => self.reload_autos(),
             Space::Channels => self.reload_board(),

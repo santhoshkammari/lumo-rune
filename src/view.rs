@@ -172,8 +172,8 @@ pub fn recompute(s: &mut State) {
         s.cache.stat.clear();
         s.cache.stat_key = None;
     }
-    let kit_key = format!("{}|{}|{}|{}", s.theme.id, s.theme.custom[0].text,
-        s.theme.custom[1].text, s.theme.custom[2].text);
+    let kit_key = format!("{}|{}|{}|{}|{}", s.theme.id, s.theme.custom[0].text,
+        s.theme.custom[1].text, s.theme.custom[2].text, s.theme.scale);
     if s.cache.kit_key != kit_key {
         s.cache.kit_key = kit_key;
         s.kit = s.theme.kit();
@@ -1239,7 +1239,8 @@ fn file_panel(p: &crate::rich::Peek, k: &Kit, close_key: &'static str, close: fn
             let cached = PEEK_EL.with(|c| c.borrow().get(&p.path).cloned());
             cached.unwrap_or_else(|| {
                 let lang = p.path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let el = Markdown::new(format!("````{lang}\n{t}\n````")).selectable(true).build(k);
+                let el = Markdown::new(format!("````{lang}\n{t}\n````"))
+                    .style(crate::theme::markdown_style(k)).selectable(true).build(k);
                 PEEK_EL.with(|c| {
                     let mut c = c.borrow_mut();
                     if c.len() >= 8 { c.clear(); }
