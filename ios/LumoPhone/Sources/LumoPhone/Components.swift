@@ -899,13 +899,13 @@ struct MarkdownTable: View {
                             Text((try? AttributedString(markdown: cell)) ?? AttributedString(cell))
                                 .font(r == 0 ? .subheadline.weight(.bold) : .subheadline)
                                 .foregroundStyle(r == 0 ? Slack.strong : Slack.text)
+                                .lineLimit(nil)
                                 .frame(minWidth: 70, maxWidth: 220, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 10).padding(.vertical, 7)
                         }
                     }
                     .background(r == 0 ? Slack.raised : Color.clear)
-                    if r < rows.count - 1 { Divider().gridCellUnsizedAxes(.horizontal) }
+                    if r < rows.count - 1 { Divider().gridCellColumns(cols).gridCellUnsizedAxes(.horizontal) }
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Slack.outline))
