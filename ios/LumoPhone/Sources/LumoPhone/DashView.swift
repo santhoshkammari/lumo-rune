@@ -71,11 +71,15 @@ struct DashView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 8) {
-                if let undo { undoToast(undo) }
-                if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { bottomBar }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 4) {
+                if capturing { QuickCapture(close: { capturing = false }) { await add($0, $1, $2, $3) } } else { topBar }
             }
+            .frame(maxWidth: .infinity)
+            .background(Slack.background)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let undo { undoToast(undo) }
         }
         // Like a chat: the tab bar stays until you start typing, then the box takes its place.
         .toolbar(searching || capturing ? .hidden : .visible, for: .tabBar)
@@ -89,9 +93,28 @@ struct DashView: View {
         .task { await load() }
     }
 
-    /// Search and filters at the bottom, where the message composer sits: two drop-downs and a search field.
-    private var bottomBar: some View {
+    /// Search and filters at the top, above the task list: the search field on top, drop-downs underneath.
+    private var topBar: some View {
         VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Slack.muted)
+                    TextField(archive ? "Search done tasks" : "Search tasks", text: $query)
+                        .submitLabel(.search).foregroundStyle(Slack.strong).focused($searching)
+                    if !query.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { query = "" }
+                            .labelStyle(.iconOnly).foregroundStyle(Slack.muted)
+                    }
+                }
+                .padding(.horizontal, 14).frame(height: 44)
+                .glassEffect(.regular, in: .capsule)
+                if !archive {
+                    Button("Add task", systemImage: "plus") { capturing = true }
+                        .labelStyle(.iconOnly).font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                }
+            }
             HStack(spacing: 8) {
                 filterMenu(group == "all" ? "Group" : group.capitalized, "person.2", group != "all") {
                     Picker("Group", selection: $group) {
@@ -115,27 +138,8 @@ struct DashView: View {
                 }
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Slack.muted)
-                    TextField(archive ? "Search done tasks" : "Search tasks", text: $query)
-                        .submitLabel(.search).foregroundStyle(Slack.strong).focused($searching)
-                    if !query.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { query = "" }
-                            .labelStyle(.iconOnly).foregroundStyle(Slack.muted)
-                    }
-                }
-                .padding(.horizontal, 14).frame(height: 44)
-                .glassEffect(.regular, in: .capsule)
-                if !archive {
-                    Button("Add task", systemImage: "plus") { capturing = true }
-                        .labelStyle(.iconOnly).font(.title3.weight(.semibold)).foregroundStyle(Slack.strong)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                }
-            }
         }
-        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
+        .padding(.horizontal, 12).padding(.bottom, 8)
         .animation(.snappy, value: [group, kind, tag])
     }
 
@@ -166,7 +170,7 @@ struct DashView: View {
         Button { open = t } label: { DashRow(task: t, done: archive) }
             .buttonStyle(.plain)
             .listRowBackground(Slack.background)
-            .listRowSeparatorTint(Slack.line)
+            .listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 Button(archive ? "Undo" : "Done", systemImage: archive ? "arrow.uturn.backward" : "checkmark") { Task { await finish(t) } }
