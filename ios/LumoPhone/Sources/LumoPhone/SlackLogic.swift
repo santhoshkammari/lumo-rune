@@ -28,6 +28,7 @@ enum HomeFilter: String, CaseIterable, Sendable {
 struct HomeLayout<C: Conversation> {
     var unreads: [C] = []
     var channels: [C] = []
+    var dms: [C] = []
 }
 
 enum Slackish {
@@ -54,9 +55,10 @@ enum Slackish {
             }
         }
         var out = HomeLayout<C>()
-        out.unreads = unreadsOnTop ? ordered.filter { $0.unread > 0 } : []
-        let rest = unreadsOnTop ? ordered.filter { $0.unread == 0 } : ordered
-        out.channels = rest.filter { !$0.dm }
+        // Channels keep their own section and show their own badge; only DMs move to Unreads.
+        out.unreads = unreadsOnTop ? ordered.filter { $0.dm && $0.unread > 0 } : []
+        out.channels = ordered.filter { !$0.dm }
+        out.dms = ordered.filter { $0.dm && !(unreadsOnTop && $0.unread > 0) }
         return out
     }
 
@@ -292,13 +294,16 @@ enum Slackish {
         return (top, (handles.contains(main) ? [main] : []) + rest)
     }
 
-    /// The body of a Start message from a Dash card: the title, an optional detail line, and the task ref.
+    /// The body of a Start message from a Dash card: the task and its id on the first line, the
+    /// optional detail, then how to read and close the task, so the agent knows what it is working on.
     static func startBody(title: String, detail: String, id: Int) -> String? {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend(t) else { return nil }
-        let head = "Start: \(t)"
+        var lines = ["Task #\(id): \(t)"]
         let d = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return d.isEmpty ? "\(head)\n#\(id)" : "\(head)\n\(d)\n#\(id)"
+        if !d.isEmpty { lines.append(d) }
+        lines.append("Dash task #\(id) — read it with `dash show \(id)`, post progress with `dash comment \(id) \"...\"`, and when it is done run `dash archive \(id) -c \"done: <what and where>\"`.")
+        return lines.joined(separator: "\n")
     }
 
 }

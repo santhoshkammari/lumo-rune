@@ -12,6 +12,7 @@ struct SlackHome: View {
     @AppStorage("home.bannerHidden") private var bannerHidden = false
     @AppStorage("home.open.unreads") private var openUnreads = true
     @AppStorage("home.open.channels") private var openChannels = true
+    @State private var busy: Set<Int> = []
     @State private var creatingChannel = false
     @State private var browsingChannels = false
     @State private var channelName = ""
@@ -54,6 +55,13 @@ struct SlackHome: View {
                 if dx > 70 && abs(dy) < dx * 0.5 { withAnimation(.snappy(duration: 0.25)) { model.drawer = true } }
             })
             .refreshable { await reload(force: true) }
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(3))
+                    await refreshBusy()
+                }
+            }
+            .onChange(of: path.count) { _, _ in Task { try? await Task.sleep(for: .milliseconds(600)); await reload() } }
             .task {
                 while !Task.isCancelled {
                     await reload()
@@ -188,7 +196,7 @@ struct SlackHome: View {
             }
         }
         group(title: "Channels", symbol: "number", expanded: $openChannels, open: { path.append(Route.browse) }) {
-            ForEach(layout.channels) { conversationRow($0) }
+            ForEach(layout.channels.filter { busy.contains($0.id) } + layout.channels.filter { !busy.contains($0.id) && $0.unread > 0 } + layout.channels.filter { !busy.contains($0.id) && $0.unread == 0 }) { conversationRow($0) }
         }
     }
 
@@ -209,7 +217,7 @@ struct SlackHome: View {
                     PersonAvatar(handle: c.title, size: 26)
                 }
             } else {
-                SidebarRow(title: c.name, bold: c.unread > 0, count: c.unread) {
+                SidebarRow(title: c.name, bold: c.unread > 0 || busy.contains(c.id), count: c.unread, working: busy.contains(c.id)) {
                     Image(systemName: "number").font(.system(size: 19, weight: c.unread > 0 ? .bold : .regular))
                         .foregroundStyle(c.unread > 0 ? Slack.strong : Slack.muted)
                 }
@@ -278,8 +286,27 @@ struct SlackHome: View {
     private func open(_ c: Channel) { path.append(Route.channel(c)) }
 
     /// Channels are cheap and poll often; the tile counts (git status, PRs) cost more and refresh every minute.
+    /// Which channels have an agent working right now: all asked at once, so it stays quick.
+    private func refreshBusy() async {
+        let lumo = model.lumo
+        let ids = model.channels.filter { !$0.dm }.map(\.id)
+        let now = await withTaskGroup(of: Int?.self) { group in
+            for id in ids {
+                group.addTask {
+                    let w: [String]? = try? await lumo.get("/api/channels/\(id)/working")
+                    return (w?.isEmpty == false) ? id : nil
+                }
+            }
+            var out = Set<Int>()
+            for await id in group { if let id { out.insert(id) } }
+            return out
+        }
+        if now != busy { withAnimation(.snappy) { busy = now } }
+    }
+
     private func reload(force: Bool = false) async {
         await model.loadChannels()
+        await refreshBusy()
         if force || countsAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true {
             countsAt = Date()
             let fresh = await HomeCounts.load(model)

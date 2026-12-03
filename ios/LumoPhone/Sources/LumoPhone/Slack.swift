@@ -346,6 +346,7 @@ struct SidebarRow<Leading: View>: View {
     var bold = false
     var badge: String?
     var count = 0
+    var working = false
     @ViewBuilder var leading: () -> Leading
 
     var body: some View {
@@ -357,6 +358,7 @@ struct SidebarRow<Leading: View>: View {
                 .lineLimit(1)
             if let badge { TypeBadge(text: badge) }
             Spacer(minLength: 0)
+            if working { Circle().fill(.orange).frame(width: 9, height: 9) }
             if count > 0 {
                 Text("\(count)").font(.caption.weight(.bold)).foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 2)
