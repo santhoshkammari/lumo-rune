@@ -46,8 +46,45 @@ impl TurnDeps {
     }
 }
 
-/// The workspace root (default agent folder, Dash file, board): `LUMO_WORKSPACE`, else the
-/// original `$HOME/Master/Projects/workspace` when it exists, else `$HOME/lumo`.
+/// Everything Lumo keeps for itself: `LUMO_HOME`, else `$HOME/.lumo` — the board, the open
+/// folders and the phone token. The first run moves what older versions left behind
+/// (`$HOME/.config/lumo` and a `$HOME/lumo` workspace) so nothing has to be set up twice.
+pub fn state_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("LUMO_HOME") {
+        return PathBuf::from(p);
+    }
+    let home = dirs_home();
+    let dir = home.join(".lumo");
+    if !dir.is_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        migrate_state(&home, &dir);
+    }
+    dir
+}
+
+/// One-time move out of the old split layout: config and token from `~/.config/lumo`, the board
+/// from the `~/lumo` workspace. Files already in `~/.lumo` always win.
+fn migrate_state(home: &Path, dir: &Path) {
+    let old_config = home.join(".config/lumo");
+    for name in ["repos.txt", "serve.token"] {
+        let (from, to) = (old_config.join(name), dir.join(name));
+        if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+    let old_board = home.join("lumo").join("board.db");
+    if old_board.is_file() && !dir.join("board.db").exists() {
+        for suffix in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{suffix}", old_board.display()));
+            if from.is_file() {
+                let _ = std::fs::copy(&from, dir.join(format!("board.db{suffix}")));
+            }
+        }
+    }
+}
+
+/// The workspace root (default agent folder, Dash file): `LUMO_WORKSPACE`, else the original
+/// `$HOME/Master/Projects/workspace` when it exists, else Lumo's own folder (`~/.lumo`).
 pub fn workspace() -> PathBuf {
     if let Some(p) = std::env::var_os("LUMO_WORKSPACE") {
         return PathBuf::from(p);
@@ -56,9 +93,7 @@ pub fn workspace() -> PathBuf {
     if legacy.is_dir() {
         return legacy;
     }
-    let fresh = dirs_home().join("lumo");
-    let _ = std::fs::create_dir_all(&fresh);
-    fresh
+    state_dir()
 }
 
 static WORKSPACE_STR: OnceLock<String> = OnceLock::new();
@@ -87,14 +122,13 @@ impl From<WorkspaceRoot> for String {
 }
 
 /// The channels/DMs database: `BOARD_DB`, else the ws-vision board when that service set one
-/// up, else `board.db` in the workspace (created with its schema on first open).
+/// up, else `board.db` in Lumo's own folder (`~/.lumo`, created with its schema on first open).
 pub fn board_db() -> PathBuf {
     if let Some(p) = std::env::var_os("BOARD_DB") {
         return PathBuf::from(p);
     }
-    let ws = workspace();
-    let vision = ws.join("ws-vision/.run");
-    if vision.is_dir() { vision.join("board.db") } else { ws.join("board.db") }
+    let vision = workspace().join("ws-vision/.run");
+    if vision.is_dir() { vision.join("board.db") } else { state_dir().join("board.db") }
 }
 
 /// The board schema, as ws-vision creates it. Every statement is a no-op on an existing board.
@@ -120,7 +154,11 @@ CREATE TABLE IF NOT EXISTS agent_sessions (handle TEXT, channel_id INTEGER, sess
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
-/// A brand-new board: the schema, the human, and a #general channel to start in.
+/// The model a starter agent gets when nobody has picked one yet. Editable on the agent card.
+pub const DEFAULT_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+
+/// A brand-new board: the schema, the human, a #general channel, and @kiwi — the agent every
+/// untagged message goes to, so a fresh board can answer before anything is set up.
 fn create_board(db: &Path) -> rusqlite::Result<()> {
     if let Some(dir) = db.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -130,6 +168,20 @@ fn create_board(db: &Path) -> rusqlite::Result<()> {
     c.execute("INSERT OR IGNORE INTO members (handle, kind, display, created_at) VALUES (?1, 'human', 'You', ?2)", params![HUMAN, now()])?;
     c.execute("INSERT OR IGNORE INTO channels (name, topic, created_by, created_at) VALUES ('general', 'Talk to your agents here', ?1, ?2)", params![HUMAN, now()])?;
     c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) SELECT id, ?1 FROM channels WHERE name = 'general'", params![HUMAN])?;
+    seed_kiwi(&c)?;
+    Ok(())
+}
+
+/// @kiwi: the default helper on the default model, in the workspace, with its own DM channel.
+fn seed_kiwi(c: &Connection) -> rusqlite::Result<()> {
+    let dir = workspace().display().to_string();
+    c.execute(
+        "INSERT OR IGNORE INTO members (handle, kind, display, persona, model, directory, role, created_by, created_at)
+         VALUES ('kiwi', 'agent', 'Kiwi', ?1, ?2, ?3, 'worker', ?4, ?5)",
+        params!["The default helper: a message with no @tag lands here.", DEFAULT_MODEL, dir, HUMAN, now()],
+    )?;
+    c.execute("INSERT OR IGNORE INTO channel_members (channel_id, handle) SELECT id, 'kiwi' FROM channels WHERE name = 'general'", [])?;
+    c.execute("INSERT OR IGNORE INTO channels (name, kind, created_by, created_at) VALUES ('dm-kiwi', 'dm', ?1, ?2)", params![HUMAN, now()])?;
     Ok(())
 }
 
@@ -221,6 +273,13 @@ pub(crate) fn open_at(db: &Path) -> rusqlite::Result<Connection> {
     if c.prepare("SELECT permission, tools_off FROM members LIMIT 0").is_err() {
         let _ = c.execute("ALTER TABLE members ADD COLUMN permission TEXT DEFAULT ''", []);
         let _ = c.execute("ALTER TABLE members ADD COLUMN tools_off TEXT DEFAULT ''", []);
+    }
+    // A board that has never been used (no agents, nothing said) gets its starter agent even when
+    // it was created by an older version.
+    let untouched: i64 = c.query_row(
+        "SELECT (SELECT count(*) FROM members WHERE kind = 'agent') + (SELECT count(*) FROM messages)", [], |r| r.get(0))?;
+    if untouched == 0 {
+        seed_kiwi(&c)?;
     }
     Ok(c)
 }
@@ -1134,6 +1193,14 @@ mod tests {
         let general: i64 = c.query_row("SELECT id FROM channels WHERE name = 'general'", [], |r| r.get(0)).unwrap();
         let human: String = c.query_row("SELECT kind FROM members WHERE handle = ?1", [HUMAN], |r| r.get(0)).unwrap();
         assert_eq!(human, "human");
+        // The starter agent is there from the start, on the default model, with a DM.
+        let (kind, model): (String, String) = c.query_row("SELECT kind, model FROM members WHERE handle = 'kiwi'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((kind.as_str(), model.as_str()), ("agent", DEFAULT_MODEL));
+        let kiwi_in_general: i64 = c.query_row(
+            "SELECT count(*) FROM channel_members cm JOIN channels ch ON ch.id = cm.channel_id WHERE ch.name = 'general' AND cm.handle = 'kiwi'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kiwi_in_general, 1);
+        let dm: i64 = c.query_row("SELECT count(*) FROM channels WHERE name = 'dm-kiwi'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dm, 1);
         drop(c);
         post_at(&db, general, HUMAN, "hello").unwrap();
         // Opening again keeps what is there.

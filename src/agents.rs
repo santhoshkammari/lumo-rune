@@ -489,8 +489,7 @@ fn session_action(
         }
         SessionAction::Export => {
             let (name, json) = server.export_session(&id).map_err(err)?;
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-            let path = home.join(".config/lumo/exports").join(name);
+            let path = crate::work::state_dir().join("exports").join(name);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }

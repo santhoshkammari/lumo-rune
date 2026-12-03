@@ -19,8 +19,7 @@ fn file() -> PathBuf {
     if let Some(p) = std::env::var_os("LUMO_MANUAL_UNREAD") {
         return PathBuf::from(p);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".config/lumo/manual-unread.json")
+    crate::work::state_dir().join("manual-unread.json")
 }
 
 /// Sessions the user marked unread by hand.

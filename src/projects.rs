@@ -10,8 +10,7 @@ pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("LUMO_CONFIG") {
         return PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".config/lumo/repos.txt")
+    crate::work::state_dir().join("repos.txt")
 }
 
 fn validate(text: &str) -> Vec<PathBuf> {

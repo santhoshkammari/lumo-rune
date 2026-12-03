@@ -1271,7 +1271,7 @@ usage:
   lumo-rune page <file>     open a generated HTML page live (reloads when the file changes)
   lumo-rune --version
 
-The iPhone token is in ~/.config/lumo/serve.token.";
+The iPhone token is in ~/.lumo/serve.token.";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

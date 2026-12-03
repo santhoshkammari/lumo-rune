@@ -649,7 +649,7 @@ pub fn update_agent(db: &Path, handle: &str, fields: &Value) -> Result<String, S
 // ---------- export_channel ----------
 
 /// Writes the channel's whole history, threads included, as `json` or `md` (Markdown).
-/// Without a path it goes to `~/.config/lumo/exports/<channel>-<unix time>.<ext>`.
+/// Without a path it goes to `~/.lumo/exports/<channel>-<unix time>.<ext>`.
 pub fn export_channel(db: &Path, channel: &str, format: &str, path: Option<&Path>) -> Result<PathBuf, String> {
     let as_json = match format {
         "json" => true,
@@ -662,8 +662,7 @@ pub fn export_channel(db: &Path, channel: &str, format: &str, path: Option<&Path
     let out = match path {
         Some(p) => p.to_path_buf(),
         None => {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            home.join(".config/lumo/exports").join(format!("{}-{}.{ext}", ch.name, work::now() as i64))
+            work::state_dir().join("exports").join(format!("{}-{}.{ext}", ch.name, work::now() as i64))
         }
     };
     if let Some(parent) = out.parent() {
