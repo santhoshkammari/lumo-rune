@@ -100,9 +100,7 @@ struct SlackHeader<Content: View>: View {
             .padding(.horizontal, 24)
             .padding(.top, 4).padding(.bottom, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(alignment: .bottom) {
-                Slack.header.frame(height: 900).ignoresSafeArea(edges: .top)
-            }
+            .background(Slack.background, ignoresSafeAreaEdges: .top)
     }
 }
 

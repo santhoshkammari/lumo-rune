@@ -109,10 +109,10 @@ struct AgentsView: View {
             } else if !loaded {
                 ProgressView().frame(maxWidth: .infinity).padding(30).listRowBackground(Slack.background).listRowSeparator(.hidden)
             }
-            Color.clear.frame(height: 70).listRowBackground(Slack.background).listRowSeparator(.hidden)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 70) }
         .slackCanvas()
         .animation(.snappy, value: list.map(\.id))
         .searchable(text: $query, prompt: "Search sessions")

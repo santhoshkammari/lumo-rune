@@ -166,17 +166,12 @@ struct SlackHome: View {
             TileCard(route: .skills, symbol: "bookmark", title: "Skills", subtitle: counts.skills.map { Slackish.plural($0, "skill") }),
             TileCard(route: .automations, symbol: "clock.arrow.2.circlepath", title: "Auto", subtitle: counts.automations.map { "\($0) running" }),
         ]
-        let rows = stride(from: 0, to: cards.count, by: 4).map { Array(cards[$0..<min($0 + 4, cards.count)]) }
-        return VStack(spacing: 10) {
-            ForEach(rows.indices, id: \.self) { i in
-                HStack(spacing: 10) {
-                    ForEach(rows[i]) { card in
-                        NavigationLink(value: card.route) {
-                            SlackTile(symbol: card.symbol, title: card.title, subtitle: card.subtitle ?? "—")
-                        }
-                        .buttonStyle(.plain)
-                    }
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+            ForEach(cards) { card in
+                NavigationLink(value: card.route) {
+                    SlackTile(symbol: card.symbol, title: card.title, subtitle: card.subtitle ?? "—")
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 16)

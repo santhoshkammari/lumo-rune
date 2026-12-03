@@ -51,9 +51,9 @@ struct DMsView: View {
                     let latest = Slackish.latest(model.feed)
                     let list = dms(latest)
                     if list.isEmpty { empty } else { ForEach(list) { row($0, last: latest[$0.id]) } }
-                    Color.clear.frame(height: 90)
                 }
             }
+            .contentMargins(.bottom, 90, for: .scrollContent)
             .scrollIndicators(.hidden)
             .overlay(alignment: .bottomTrailing) { FloatingPlus { composing = true } }
             .slackCanvas()
@@ -141,9 +141,9 @@ struct ActivityView: View {
                         ProgressView().padding(.top, 60)
                     }
                     ForEach(items.prefix(200)) { row($0) }
-                    Color.clear.frame(height: 110)
                 }
             }
+            .contentMargins(.bottom, 110, for: .scrollContent)
             .scrollIndicators(.hidden)
             .overlay(alignment: .bottom) {
                 Button { withAnimation(.snappy) { unreadsOnly.toggle() } } label: {
@@ -212,9 +212,9 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     header
                     if query.trimmingCharacters(in: .whitespaces).isEmpty { idle } else { results }
-                    Color.clear.frame(height: 90)
                 }
             }
+            .contentMargins(.bottom, 90, for: .scrollContent)
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.immediately)
             .slackCanvas()
