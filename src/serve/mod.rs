@@ -25,7 +25,9 @@ use crate::projects;
 const DEFAULT_PORT: u16 = 7744;
 /// Big enough for a photo attached from the phone (base64).
 const MAX_BODY_BYTES: usize = 64 << 20; // base64 files from the phone (PDFs, photos)
-const MAX_CONNECTIONS: usize = 16;
+const MAX_CONNECTIONS: usize = 64;
+/// URLSession reuses a socket; bound the requests on one connection so a client cannot pin a thread forever.
+const MAX_REQUESTS_PER_CONNECTION: usize = 64;
 /// Shared with OpenCode's own OpenTunnel client, so its identity and certificate are reused.
 const TUNNEL_PROFILE: &str = "default";
 /// First-run certificate issuance can take a few minutes; a saved identity attaches in seconds.
@@ -281,20 +283,32 @@ fn handle(stream: TcpStream, token: &str) {
     let deadline = Some(Duration::from_secs(5));
     let _ = stream.set_read_timeout(deadline);
     let _ = stream.set_write_timeout(deadline);
-    let response = match read_head(&stream) {
+    let Ok(peer) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(peer);
+    let mut writer = stream;
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        let head = match read_head(&mut reader) {
+            Ok(Some(head)) => head,
+            Ok(None) | Err(_) => break, // EOF between requests, or a malformed head
+        };
+        let close = head.close;
         // Authenticate after headers but before reading the body: an unauthenticated caller
         // cannot make us allocate or block on up to 256 KB of untrusted data.
-        Ok((head, _)) if !same_token(head.token.as_deref(), token) => Response::error(401, "bad token"),
-        Ok((head, reader)) => match read_body(reader, head.length) {
-            Ok(body) => {
-                let req = Request { method: head.method, path: head.path, query: head.query, body };
-                route(&req).unwrap_or_else(|e| e)
+        let response = if !same_token(head.token.as_deref(), token) {
+            Response::error(401, "bad token")
+        } else {
+            match read_body(&mut reader, head.length) {
+                Ok(body) => {
+                    let req = Request { method: head.method, path: head.path, query: head.query, body };
+                    route(&req).unwrap_or_else(|e| e)
+                }
+                Err(e) => Response::error(400, e),
             }
-            Err(e) => Response::error(400, e),
-        },
-        Err(e) => Response::error(400, e),
-    };
-    let _ = write_response(stream, &response);
+        };
+        if write_response(&mut writer, &response, close).is_err() || close {
+            break;
+        }
+    }
 }
 
 struct Head {
@@ -303,12 +317,14 @@ struct Head {
     query: HashMap<String, String>,
     token: Option<String>,
     length: usize,
+    close: bool,
 }
 
-fn read_head(stream: &TcpStream) -> Result<(Head, BufReader<TcpStream>), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+fn read_head(reader: &mut BufReader<TcpStream>) -> Result<Option<Head>, String> {
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        return Ok(None); // idle keep-alive socket closed by the client
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().ok_or("empty request")?.to_string();
     let target = parts.next().ok_or("no path")?;
@@ -316,6 +332,7 @@ fn read_head(stream: &TcpStream) -> Result<(Head, BufReader<TcpStream>), String>
 
     let mut token = None;
     let mut length = 0usize;
+    let mut close = false;
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).map_err(|e| e.to_string())?;
@@ -328,16 +345,17 @@ fn read_head(stream: &TcpStream) -> Result<(Head, BufReader<TcpStream>), String>
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.parse().map_err(|_| "bad content-length")?,
             "authorization" => token = value.strip_prefix("Bearer ").map(str::to_string),
+            "connection" => close = value.eq_ignore_ascii_case("close"),
             _ => {}
         }
     }
     if length > MAX_BODY_BYTES {
         return Err("body too large".into());
     }
-    Ok((Head { method, path: percent_decode(path), query: parse_query(query), token, length }, reader))
+    Ok(Some(Head { method, path: percent_decode(path), query: parse_query(query), token, length, close }))
 }
 
-fn read_body(mut reader: BufReader<TcpStream>, length: usize) -> Result<Value, String> {
+fn read_body(reader: &mut BufReader<TcpStream>, length: usize) -> Result<Value, String> {
     let mut raw = vec![0; length];
     reader.read_exact(&mut raw).map_err(|e| e.to_string())?;
     if raw.is_empty() {
@@ -381,7 +399,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result<()> {
+fn write_response(writer: &mut impl Write, response: &Response, close: bool) -> std::io::Result<()> {
     let body = response.body.to_string();
     let reason = match response.status {
         200 => "OK",
@@ -392,11 +410,13 @@ fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result
         _ => "Internal Server Error",
     };
     write!(
-        stream,
-        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        writer,
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{body}",
         response.status,
-        body.len()
-    )
+        body.len(),
+        if close { "close" } else { "keep-alive" }
+    )?;
+    writer.flush()
 }
 
 fn route(req: &Request) -> Result<Response, Response> {
@@ -482,6 +502,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("GET", ["api", "chat"]) => home::chat(),
         ("POST", ["api", "chat"]) => home::send_chat(req)?,
         ("POST", ["api", "chat", "new"]) => home::new_chat(),
+        ("GET", ["api", "home", "counts"]) => home::counts(req),
         ("GET", ["api", "skills"]) => home::skills(),
         ("GET", ["api", "usage"]) => home::usage(),
         ("GET", ["api", "fuel"]) => home::fuel(req),

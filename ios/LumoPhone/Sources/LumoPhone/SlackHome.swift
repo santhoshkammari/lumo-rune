@@ -55,12 +55,6 @@ struct SlackHome: View {
                 if dx > 70 && abs(dy) < dx * 0.5 { withAnimation(.snappy(duration: 0.25)) { model.drawer = true } }
             })
             .refreshable { await reload(force: true) }
-            .task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    await refreshBusy()
-                }
-            }
             .onChange(of: path.count) { _, _ in Task { try? await Task.sleep(for: .milliseconds(600)); await reload() } }
             .task {
                 while !Task.isCancelled {
@@ -285,28 +279,15 @@ struct SlackHome: View {
 
     private func open(_ c: Channel) { path.append(Route.channel(c)) }
 
-    /// Channels are cheap and poll often; the tile counts (git status, PRs) cost more and refresh every minute.
-    /// Which channels have an agent working right now: all asked at once, so it stays quick.
-    private func refreshBusy() async {
-        let lumo = model.lumo
-        let ids = model.channels.filter { !$0.dm }.map(\.id)
-        let now = await withTaskGroup(of: Int?.self) { group in
-            for id in ids {
-                group.addTask {
-                    let w: [String]? = try? await lumo.get("/api/channels/\(id)/working")
-                    return (w?.isEmpty == false) ? id : nil
-                }
-            }
-            var out = Set<Int>()
-            for await id in group { if let id { out.insert(id) } }
-            return out
-        }
+    /// The board fetch already carries `working`; deriving it here replaces ten HTTP calls per poll.
+    private func refreshBusy() {
+        let now = Set(model.channels.filter { !$0.dm && $0.working }.map(\.id))
         if now != busy { withAnimation(.snappy) { busy = now } }
     }
 
     private func reload(force: Bool = false) async {
         await model.loadChannels()
-        await refreshBusy()
+        refreshBusy()
         if force || countsAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true {
             countsAt = Date()
             let fresh = await HomeCounts.load(model)
@@ -316,7 +297,7 @@ struct SlackHome: View {
 }
 
 /// The numbers on Home's tiles.
-struct HomeCounts: Equatable, Sendable {
+struct HomeCounts: Equatable, Sendable, Decodable {
     var working: Int?
     var tasks: Int?
     var prs: Int?
@@ -326,22 +307,9 @@ struct HomeCounts: Equatable, Sendable {
     var skills: Int?
     var automations: Int?
 
+    /// One cached server round trip instead of seven separate fetches.
     @MainActor static func load(_ model: AppModel) async -> HomeCounts {
-        let lumo = model.lumo, repo = model.repo
-        async let sessions: [Session]? = try? lumo.get("/api/sessions")
-        async let tasks: [DashTask]? = try? lumo.get("/api/tasks", ["archive": "0"])
-        async let prs: [LocalPR]? = repo.isEmpty ? nil : try? lumo.get("/api/prs", ["repo": repo])
-        async let changes: [Change]? = repo.isEmpty ? nil : try? lumo.get("/api/changes", ["repo": repo, "tree": repo])
-        async let fuel: Fuel? = try? lumo.get("/api/fuel", ["hours": "24"])
-        async let skills: [Skill]? = try? lumo.get("/api/skills")
-        async let automations: [Automation]? = try? lumo.get("/api/automations")
-        return HomeCounts(working: await sessions?.count { $0.status == "working" },
-                          tasks: await tasks?.count,
-                          prs: await prs?.count { $0.status == "open" },
-                          changes: await changes?.count,
-                          fuel: await fuel?.tokens,
-                          skills: await skills?.count,
-                          automations: await automations?.filter { $0.status == "active" }.count)
+        (try? await model.lumo.get("/api/home/counts", ["repo": model.repo])) ?? HomeCounts()
     }
 }
 

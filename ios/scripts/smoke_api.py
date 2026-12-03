@@ -13,7 +13,7 @@ TOKEN = (Path.home() / ".config/lumo/serve.token").read_text().strip()
 
 # Keys each Swift model requires (API.swift). Optional keys are left out.
 MODELS = {
-    "Channel": {"id", "name", "topic", "dm", "unread"},
+    "Channel": {"id", "name", "topic", "dm", "unread", "working"},
     "BoardMessage": {"id", "author", "body", "at", "replies"},
     "Member": {"handle", "kind", "display", "persona", "model", "directory"},
     "Repo": {"path", "name"},
@@ -62,6 +62,10 @@ repos = get("/api/repos")
 check("GET /api/repos", repos, "Repo")
 check("GET /api/sessions", get("/api/sessions"), "Session")
 check("GET /api/tasks", get("/api/tasks", archive=0), "DashTask")
+counts = get("/api/home/counts", repo=repos[0]["path"] if repos else "")
+missing_counts = {"working", "tasks", "prs", "changes", "fuel", "skills", "automations"} - counts.keys()
+print(("FAIL" if missing_counts else "ok  ") + " GET /api/home/counts" + (f", missing {sorted(missing_counts)}" if missing_counts else ""))
+failures += bool(missing_counts)
 if repos:
     repo = repos[0]["path"]
     check("GET /api/prs", get("/api/prs", repo=repo), "LocalPR")

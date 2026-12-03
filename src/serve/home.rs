@@ -1,5 +1,8 @@
 //! Dash tasks, the assistant chat, and the Settings tabs (skills, AI usage, token fuel).
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 use super::{Request, Response};
@@ -107,7 +110,7 @@ pub fn skills() -> Response {
 }
 
 pub fn usage() -> Response {
-    Response::from_result(crate::fuel::load(()).map(|list| {
+    Response::from_result(crate::fuel::load_cached().map(|list| {
         json!(list
             .iter()
             .map(|u| json!({
@@ -118,6 +121,44 @@ pub fn usage() -> Response {
             }))
             .collect::<Vec<_>>())
     }))
+}
+
+const COUNTS_TTL: Duration = Duration::from_secs(30);
+static COUNTS: OnceLock<Mutex<Option<(String, Instant, Value)>>> = OnceLock::new();
+
+/// Every Home tile count in one round trip, cached for 30s. The phone used to ask seven
+/// endpoints once a minute for numbers that change far less often.
+pub fn counts(req: &Request) -> Response {
+    let wanted = req.param("repo").unwrap_or_default();
+    let repo = if wanted.is_empty() {
+        String::new()
+    } else {
+        match crate::projects::load(&crate::projects::config_path()).into_iter()
+            .find(|p| p.display().to_string() == wanted) {
+            Some(p) => p.display().to_string(),
+            None => return Response::error(404, "not one of Lumo's repos"),
+        }
+    };
+    let cache = COUNTS.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((key, at, value)) = guard.as_ref() {
+        if key == &repo && at.elapsed() < COUNTS_TTL {
+            return Response::ok(value.clone());
+        }
+    }
+    let len = |r: Response| r.body.as_array().map_or(0, Vec::len);
+    let open = |r: Response| r.body.as_array().map_or(0, |a| a.iter().filter(|p| p["status"] == "open").count());
+    let value = json!({
+        "working": super::agents::sessions(req).body.as_array().map_or(0, |a| a.iter().filter(|s| s["status"] == "working").count()),
+        "tasks": len(tasks(req)),
+        "prs": if repo.is_empty() { Value::Null } else { json!(open(super::code::prs(req).unwrap_or_else(|e| e))) },
+        "changes": if repo.is_empty() { Value::Null } else { json!(len(super::code::changes(req).unwrap_or_else(|e| e))) },
+        "fuel": work::fuel(24).tokens,
+        "skills": len(skills()),
+        "automations": super::automations::list().unwrap_or_else(|e| e).body.as_array().map_or(0, |a| a.iter().filter(|x| x["status"] == "active").count()),
+    });
+    *guard = Some((repo, Instant::now(), value.clone()));
+    Response::ok(value)
 }
 
 pub fn fuel(req: &Request) -> Response {

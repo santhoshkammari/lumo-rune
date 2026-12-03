@@ -10,10 +10,14 @@ pub fn channels() -> Response {
     if let Some(e) = board.error {
         return Response::error(500, e);
     }
+    // Fold "who is working" into the board fetch. The phone used to ask once per channel,
+    // reloading this same board each time.
+    let busy = |channel: i64| board.members.iter()
+        .any(|m| m.kind == "agent" && work::turn_busy(&m.handle, channel));
     let list: Vec<Value> = board
         .channels
         .iter()
-        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic, "dm": c.dm, "unread": c.unread }))
+        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic, "dm": c.dm, "unread": c.unread, "working": busy(c.id) }))
         .collect();
     Response::ok(json!(list))
 }

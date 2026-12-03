@@ -58,6 +58,18 @@ struct Channel: Decodable, Identifiable, Hashable, Sendable {
     let topic: String
     let dm: Bool
     let unread: Int
+    var working = false
+
+    enum CodingKeys: String, CodingKey { case id, name, topic, dm, unread, working }
+    init(from c: Decoder) throws {
+        let c = try c.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        topic = try c.decode(String.self, forKey: .topic)
+        dm = try c.decode(Bool.self, forKey: .dm)
+        unread = try c.decode(Int.self, forKey: .unread)
+        working = try c.decodeIfPresent(Bool.self, forKey: .working) ?? false
+    }
 
     var title: String { dm ? String(name.dropFirst(3)) : name }
 }
