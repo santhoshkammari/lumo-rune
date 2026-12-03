@@ -75,6 +75,8 @@ final class AppModel {
     var dictation = Dictation()
     var voiceSending = false
     var voiceError: String?
+    /// True while the bottom bar is held and just after: the release must not switch tabs.
+    var holdingBar = false
     private var lastHold = Date.distantPast
     /// Agents plus the human, for @mentions.
     var people: [Member] { (me.map { [$0] } ?? []) + agents }
@@ -234,7 +236,7 @@ struct RootView: View {
             WorkspaceDrawer()
                 .frame(width: Slack.drawerWidth)
                 .gesture(close)
-            TabView(selection: $model.tab) {
+            TabView(selection: Binding(get: { model.tab }, set: { if !model.holdingBar { model.tab = $0 } })) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
@@ -253,6 +255,7 @@ struct RootView: View {
             }
         }
         .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
+        .background { TabBarVoiceHold(model: model).frame(width: 0, height: 0) }
         .background(Slack.background)
         .id(model.activeID)
         .task(id: model.activeID) {
