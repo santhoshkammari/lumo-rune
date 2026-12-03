@@ -39,6 +39,8 @@ Keep new code on that pattern.
 
 - Tag agents with `@handle` in channel chats and PR comment boxes. The composer button, hints,
   suggestions and dispatched messages all use `@`.
+- A tag wakes an agent only when a human sends it. An agent reaching another agent must use
+  `lumo_ask` or `lumo_post_channel`; an `@name` in its own text is prose and starts no turn.
 - `/` is only the `/clear` command and for reading older stored messages — never insert it for a
   new mention.
 - There is no AI review feature. Do not bring it back.

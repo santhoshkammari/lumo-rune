@@ -79,6 +79,8 @@ const CLI_TOOLS = [
       "the agent's DM. channel only: posts and wakes whoever the message @tags. session_id: straight " +
       "into that session (for side discussions). Give at least one of channel, agent, session_id. " +
       "background (default true) returns once the message is posted; false waits for the replies. " +
+      "This tool is the only way an agent reaches another: a plain @name in your own text wakes " +
+      "nobody. When you hand off, put your whole reply in the message. " +
       "The agent you ask reports its final answer back to this session unless report_to names " +
       "another ses_ id or is 'none'.",
     properties: {
@@ -125,7 +127,8 @@ const CLI_TOOLS = [
     name: "post_channel",
     description:
       "Post a message in a channel. Agents it @tags (or @all) are woken in the background; " +
-      "untagged messages wake nobody.",
+      "untagged messages wake nobody. This tool is how an agent reaches another; a plain @name " +
+      "in your own text wakes nobody. If you hand off, this post is your reply for the turn.",
     properties: {
       channel: { type: "string", description: "Channel name or id" },
       message: { type: "string", description: "What to post" },
@@ -420,7 +423,8 @@ export default {
             )[0];
             if (general) await joinAndAnnounce(db, general.id, handle, persona);
             const created = `✓ created @${handle} (${displayName}); ` +
-              `tag it with /${handle} in any channel to use it.`;
+              `ask it with lumo_ask({agent: "${handle}"}) or tag it in a message you post ` +
+              `with lumo_post_channel.`;
             return { content: created };
           } catch (err) {
             return { content: `⚠️ could not create the agent: ${err && err.message ? err.message : err}` };

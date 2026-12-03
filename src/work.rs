@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 
 pub const HUMAN: &str = "santhosh";
@@ -505,6 +505,14 @@ pub fn last_message_id_at(db: &Path, channel: i64) -> i64 {
     open_at(db).ok().and_then(|c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1", [channel], |r| r.get(0)).ok()).unwrap_or(0)
 }
 
+/// True when `handle` already posted in `channel` after message `since`: its turn spoke through a
+/// board tool (`lumo_post_channel`), so the final answer must not repeat it.
+pub fn posted_during_turn(db: &Path, channel: i64, handle: &str, since: i64) -> bool {
+    open_at(db).ok().and_then(|c| c.query_row(
+        "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3",
+        params![channel, handle, since], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) > 0
+}
+
 /// Records when a turn began, so a human message wakes each agent exactly once. Shared by the
 /// desktop composer and the phone API.
 pub fn mark_turn_start(started: &mut HashMap<(String, i64), i64>, db: &Path, handle: &str, channel: i64) {
@@ -516,37 +524,49 @@ pub fn wake_after_turn(db: &Path, started: &HashMap<(String, i64), i64>, running
     pending_wakes(db, started, running)
 }
 
-/// Agents the newest human message names who have not answered it yet: (handle, channel).
+/// Agents a human message still owes a turn: (handle, channel).
 /// An agent has answered when a turn started at or after that message (`started`: the newest
 /// message id when the turn began), or, with no turn on record, when it spoke after it.
 ///
 /// Only a human message wakes anyone. A name in an agent's prose is text, not a handoff: agents
 /// reach each other with `lumo_ask`, which runs the turn itself and records `meta.woken`.
+///
+/// The message that matters for each agent is the latest human one that names it, not simply the
+/// channel's latest human message: a later untagged message must not cancel a pending turn.
 pub fn pending_wakes(db: &Path, started: &std::collections::HashMap<(String, i64), i64>, running: &[(String, i64)]) -> Vec<(String, i64)> {
     let Ok(c) = open_at(db) else { return vec![] };
     let agents: Vec<String> = c.prepare("SELECT handle FROM members WHERE kind = 'agent' AND hidden = 0")
         .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
     let channels: Vec<i64> = c.prepare("SELECT DISTINCT channel_id FROM messages WHERE created_at > ?1")
         .and_then(|mut st| st.query_map([now() - 1800.0], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect())).unwrap_or_default();
-    let newest_human = |ch: i64| -> Option<(i64, String, String)> {
-        c.query_row(
-            "SELECT id, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL ORDER BY id DESC LIMIT 1",
-            params![ch, HUMAN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()
-    };
     let mut out = vec![];
     for ch in channels {
-        let Some((id, body, meta)) = newest_human(ch) else { continue };
-        // An ask already ran the agents it names; waking them again would double the turn.
-        let woken = woken_in(&meta);
-        for t in mentions(&body) {
-            if woken.contains(&t) || !agents.contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
+        let humans: Vec<(i64, String, String)> = match c.prepare(
+            "SELECT id, body, COALESCE(meta, '{}') FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL ORDER BY id DESC LIMIT 100") {
+            Ok(mut st) => st.query_map(params![ch, HUMAN], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        // Newest first: the first human message naming an agent is the one that owes it a turn.
+        let mut owed: Vec<(String, i64, String)> = vec![];
+        for (id, body, meta) in &humans {
+            for t in mentions(body) {
+                if agents.contains(&t) && !owed.iter().any(|(h, _, _)| h == &t) {
+                    owed.push((t, *id, meta.clone()));
+                }
+            }
+        }
+        for (t, id, meta) in owed {
+            // An ask already ran the agents it names; waking them again would double the turn.
+            if woken_in(&meta).contains(&t) || running.contains(&(t.clone(), ch)) || turn_busy(&t, ch) || out.contains(&(t.clone(), ch)) {
                 continue;
             }
             let seen = match started.get(&(t.clone(), ch)) {
                 Some(at) => *at >= id,
                 None => c.query_row(
                     "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND author = ?2 AND thread_id IS NULL AND id > ?3",
-                    params![ch, t], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0,
+                    params![ch, t, id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0,
             };
             if !seen {
                 out.push((t, ch));
@@ -894,11 +914,17 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
         .map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
     lines.reverse();
     drop(st);
+    // The reach rule goes in every turn, not only the first: a session created before it
+    // existed still needs to hear it.
+    const REACH: &str = "Reply in plain chat as yourself; the channel posts your reply for you. To reach another agent, call lumo_ask or lumo_post_channel: a plain @name written in your text wakes nobody and starts no turn. When you hand off, put your whole reply in that tool call — a turn that already posted with a tool does not post its final answer again.";
     let mut prompt = String::new();
     if session.is_none() {
         prompt.push_str(&format!(
-            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\nReply in plain chat as yourself; your whole reply is posted in the channel.\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_ask / lumo_post_channel (ask an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
+            "You are @{} ({}) on {HUMAN}'s team board, channel #{name}. {}\n{REACH}\nBoard tools: lumo_ls (channels, agents, agent cards), lumo_read_channel (older messages), lumo_ask / lumo_post_channel (ask an agent, channel or session), lumo_update_agent, lumo_export_channel. If a teammate would help, use lumo_create_agent to create one (handle, optional display name, one-line persona).\n\n",
             m.handle, m.display, m.persona));
+    } else {
+        prompt.push_str(REACH);
+        prompt.push_str("\n\n");
     }
     prompt.push_str(&lines.join("\n"));
     let workspace = deps.workspace.to_string_lossy().to_string();
@@ -924,7 +950,11 @@ pub fn run_agent(handle: &str, channel: i64, deps: &TurnDeps) -> Result<String, 
     }
     drop(c);
     let body = if reply.trim().is_empty() { "(no reply)".to_string() } else { reply.trim().to_string() };
-    post_at(&deps.board_db, channel, handle, &body)?;
+    // A turn that already posted through a board tool has said its piece: the final answer is
+    // that same reply, or a report about it, and posting it again doubles every handoff.
+    if !posted_during_turn(&deps.board_db, channel, handle, since) {
+        post_at(&deps.board_db, channel, handle, &body)?;
+    }
     if deps.follow && !sid.is_empty() {
         follow_session(&sid, seen, |text| { let _ = post_at(&deps.board_db, channel, handle, text); });
     }
@@ -1321,6 +1351,45 @@ printf '{"type":"text","sessionID":"%s","part":{"text":"hello from the fake agen
         assert!(argv.contains("ses_"), "{argv}");
         assert!(argv.contains("lumo_create_agent"), "{argv}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A later human message without a tag must not cancel a turn an earlier one asked for.
+    #[test]
+    fn a_later_untagged_message_keeps_the_pending_turn() {
+        let (dir, deps) = scratch_board("pending-wake");
+        // Its own channel and agent: turn locks live in /tmp, shared with the other turn tests.
+        let conn = rusqlite::Connection::open(&deps.board_db).unwrap();
+        conn.execute("INSERT INTO channels (id, name, kind, created_by, created_at) VALUES (7, 'pending', 'channel', 'santhosh', 1.0)", []).unwrap();
+        conn.execute("INSERT INTO members (handle, kind, display, created_at) VALUES ('pendbot', 'agent', 'PendBot', 1.0)", []).unwrap();
+        drop(conn);
+        post_at(&deps.board_db, 7, HUMAN, "hi @pendbot, take this").unwrap();
+        post_at(&deps.board_db, 7, HUMAN, "never mind, thinking out loud").unwrap();
+        assert_eq!(pending_wakes(&deps.board_db, &HashMap::new(), &[]), vec![("pendbot".to_string(), 7)]);
+        // Once the agent has spoken after that message, the turn is no longer owed.
+        post_at(&deps.board_db, 7, "pendbot", "on it").unwrap();
+        let left = pending_wakes(&deps.board_db, &HashMap::new(), &[]);
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn that already posted through a board tool does not post its final answer again.
+    #[test]
+    fn a_turn_that_posted_with_a_tool_does_not_double() {
+        let (dir, deps) = scratch_board("no-double");
+        // The stub stands in for lumo_post_channel: it writes the message the tool would post.
+        let bin = dir.join("fake-opencode.sh");
+        std::fs::write(&bin, format!(r#"#!/bin/bash
+sqlite3 "{}" "INSERT INTO messages (channel_id, author, body, created_at) VALUES (1, 'testbot', 'posted with the tool', 1.0)"
+printf '{{"type":"text","sessionID":"ses_x","part":{{"text":"final report"}}}}\n'
+"#, deps.board_db.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        post_at(&deps.board_db, 1, HUMAN, "hi @testbot").unwrap();
+        run_agent("testbot", 1, &deps).unwrap();
+        let conn = rusqlite::Connection::open(&deps.board_db).unwrap();
+        let bodies: Vec<String> = conn.prepare("SELECT body FROM messages WHERE author = 'testbot' ORDER BY id")
+            .unwrap().query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        assert_eq!(bodies, vec!["posted with the tool"], "one message for the turn");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
