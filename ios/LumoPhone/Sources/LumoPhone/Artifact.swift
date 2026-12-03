@@ -75,12 +75,13 @@ enum Artifacts {
         URL(string: "https://artifact.lumo.local/")?.appendingPathComponent((path as NSString).lastPathComponent)
     }
 
-    /// The document to load: SVG is wrapped so it scales to the width. Inline pages lose their
-    /// own page background so the chat shows through; full screen keeps the page as written.
+    /// The document to load: SVG is wrapped so it scales to the width. An inline page keeps its
+    /// own background — the app's black chat behind a light page would erase its text. A page that
+    /// wants to blend sets `background:transparent` itself; inline only drops the minimum height.
     static func document(_ text: String, path: String, inline: Bool) -> String {
         guard (path as NSString).pathExtension.lowercased() == "svg" else {
             guard inline else { return text }
-            return text + "<style>html,body{background:transparent!important;min-height:0!important}</style>"
+            return text + "<style>html,body{min-height:0!important}</style>"
         }
         return """
         <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -135,7 +136,7 @@ enum Artifacts {
 struct ArtifactWeb: UIViewRepresentable {
     let html: String
     let path: String
-    /// In a message: no scrolling of its own, transparent, and `onHeight` sizes it to its content.
+    /// In a message: no scrolling of its own, clipped to a card, and `onHeight` sizes it to its content.
     var inline = false
     var onHeight: (@MainActor (CGFloat) -> Void)?
 
@@ -145,6 +146,11 @@ struct ArtifactWeb: UIViewRepresentable {
         let box = UIView()
         box.backgroundColor = .clear
         box.clipsToBounds = true
+        if inline {
+            // A page that paints its own background reads as an inset card, not a square block.
+            box.layer.cornerRadius = 14
+            box.layer.cornerCurve = .continuous
+        }
         context.coordinator.box = box
         context.coordinator.inline = inline
         context.coordinator.onHeight = onHeight
