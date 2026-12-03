@@ -284,4 +284,13 @@ enum Slackish {
         return canSend(body) ? body : nil
     }
 
+    /// The body of a Start message from a Dash card: the title, an optional detail line, and the task ref.
+    static func startBody(title: String, detail: String, id: Int) -> String? {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSend(t) else { return nil }
+        let head = "Start: \(t)"
+        let d = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return d.isEmpty ? "\(head)\n#\(id)" : "\(head)\n\(d)\n#\(id)"
+    }
+
 }

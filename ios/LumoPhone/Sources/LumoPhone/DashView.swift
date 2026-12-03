@@ -308,6 +308,7 @@ struct TaskDetail: View {
     @State private var kind = "anytime"
     @State private var tags = ""
     @State private var busy = false
+    @State private var posting = false
     @State private var error: String?
 
     private var changed: Bool {
@@ -343,6 +344,14 @@ struct TaskDetail: View {
                         TextField("idea, rbi, home", text: $tags).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .foregroundStyle(Slack.text)
                     }
+                    Button { Task { await beginStart() } } label: {
+                        Label("Start", systemImage: "paperplane.fill")
+                            .font(.body.weight(.bold)).foregroundStyle(Slack.strong)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Slack.raised, in: .rect(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy || title.trimmingCharacters(in: .whitespaces).isEmpty)
                     if !task.updated.isEmpty {
                         Label("Updated \(task.updated)", systemImage: "clock").font(.footnote).foregroundStyle(Slack.muted)
                     }
@@ -354,10 +363,12 @@ struct TaskDetail: View {
                             .background(Slack.green, in: .rect(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
-                    Button { UIPasteboard.general.string = detail.isEmpty ? title : "\(title)\n\n\(detail)" } label: {
-                        Label("Copy", systemImage: "doc.on.doc").frame(maxWidth: .infinity, minHeight: 44)
+                    Button { UIPasteboard.general.string = "#\(task.id) \(title)" } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.body.weight(.semibold)).foregroundStyle(Slack.link)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.plain).foregroundStyle(Slack.link)
+                    .buttonStyle(.plain)
                 }
                 .padding(20)
             }
@@ -376,6 +387,9 @@ struct TaskDetail: View {
                 tags = task.tagList.joined(separator: ", ")
             }
         }
+        .sheet(isPresented: $posting) {
+            TaskStartPicker(task: task, title: title, detail: detail)
+        }
         .presentationDetents([.large])
     }
 
@@ -393,7 +407,8 @@ struct TaskDetail: View {
         }
     }
 
-    private func save() async {
+    private func saveChanges() async -> Bool {
+        guard !busy else { return false }
         busy = true
         defer { busy = false }
         do {
@@ -402,16 +417,31 @@ struct TaskDetail: View {
                                                                                "body": detail, "group": group, "kind": kind,
                                                                                "tags": clean.joined(separator: ",")])
             await saved()
-            dismiss()
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
         }
     }
 
+    private func save() async {
+        if await saveChanges() { dismiss() }
+    }
+
     private func done() async {
-        if changed { await save() }
+        if changed {
+            if !(await saveChanges()) { return }
+        }
         await finish()
         dismiss()
+    }
+
+    /// Start the task on the board: persist edits first, then open the channel/agent picker.
+    private func beginStart() async {
+        if changed {
+            if !(await saveChanges()) { return }
+        }
+        posting = true
     }
 }
 
@@ -485,5 +515,100 @@ struct QuickCapture: View {
         let (g, k, i) = (group, kind, idea)
         Task { await add(text, g, k, i) }
         focused = true
+    }
+}
+
+/// Starting a task: post it to a channel or directly to an agent's DM, so the work begins on the board.
+struct TaskStartPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let task: DashTask
+    let title: String
+    let detail: String
+    @State private var busy = false
+    @State private var error: String?
+
+    private var message: String? { Slackish.startBody(title: title, detail: detail, id: task.id) }
+    private var channels: [Channel] { model.channels.filter { !$0.dm } }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !channels.isEmpty {
+                    Section("Channels") {
+                        ForEach(channels) { c in
+                            Button { Task { await post(channel: c) } } label: {
+                                Label("#\(c.name)", systemImage: "number")
+                                    .foregroundStyle(Slack.strong)
+                            }
+                            .buttonStyle(.plain).disabled(busy)
+                        }
+                    }
+                }
+                if !model.agents.isEmpty {
+                    Section("Agents — direct message") {
+                        ForEach(model.agents) { a in
+                            Button { Task { await post(agent: a) } } label: {
+                                HStack(spacing: 12) {
+                                    if let mascot = model.mascot(a.handle) {
+                                        Text(mascot).font(.title2)
+                                    } else {
+                                        Image(systemName: "person.crop.circle.fill").font(.title2).foregroundStyle(Slack.muted)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(a.display.isEmpty ? a.handle : a.display)
+                                            .font(.body.weight(.semibold)).foregroundStyle(Slack.strong)
+                                        Text("@\(a.handle)").font(.footnote).foregroundStyle(Slack.muted)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain).disabled(busy)
+                        }
+                    }
+                }
+                if channels.isEmpty && model.agents.isEmpty {
+                    Text("No channels or agents to post to.").font(.body).foregroundStyle(Slack.muted)
+                }
+                if let error {
+                    ErrorPill(text: error).listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .slackCanvas()
+            .navigationTitle("Post this task")
+            .navigationSubtitle("#\(task.id) · \(title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func post(channel c: Channel) async {
+        guard !busy, let body = message else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let _: Done = try await model.lumo.post("/api/channels/\(c.id)/messages", ["body": body])
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func post(agent a: Member) async {
+        guard !busy, let body = message else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let c = try await model.dm(with: a.handle)
+            let _: Done = try await model.lumo.post("/api/channels/\(c.id)/messages", ["body": body])
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }

@@ -283,4 +283,13 @@ struct SearchTests {
         #expect(Slackish.voiceAgent == "kiwi")
         #expect(Slackish.title(name: "dm-\(Slackish.voiceAgent)", dm: true) == "kiwi")
     }
+
+    @Test func startBodyFormatsAndRejectsBlank() {
+        #expect(Slackish.startBody(title: "", detail: "notes", id: 7) == nil)
+        #expect(Slackish.startBody(title: "  ", detail: "", id: 7) == nil)
+        #expect(Slackish.startBody(title: "Ship it", detail: "", id: 7) == "Start: Ship it\n#7")
+        #expect(Slackish.startBody(title: "Ship it", detail: "  ", id: 7) == "Start: Ship it\n#7")
+        #expect(Slackish.startBody(title: "Ship it", detail: "notes here", id: 7) == "Start: Ship it\nnotes here\n#7")
+        #expect(Slackish.startBody(title: "  Ship it  ", detail: "", id: 7) == "Start: Ship it\n#7")
+    }
 }
