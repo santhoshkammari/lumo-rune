@@ -229,28 +229,27 @@ struct RootView: View {
             if g.translation.width < -50 { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
         }
         ZStack(alignment: .leading) {
+            // The drawer sits UNDER the card: the card is a full-screen layer that slides right
+            // over it, revealing the sidebar behind.
+            WorkspaceDrawer()
+                .frame(width: Slack.drawerWidth)
+                .gesture(close)
             TabView(selection: $model.tab) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
                 Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
             }
             .tint(Slack.tabTint)
-            .offset(x: model.drawer ? Slack.drawerWidth * 0.86 : 0)
+            .offset(x: model.drawer ? Slack.drawerWidth : 0)
+            .zIndex(1)
             .overlay {
                 if model.drawer {
                     Color.black.opacity(0.45).ignoresSafeArea()
-                        .offset(x: Slack.drawerWidth * 0.86)
+                        .offset(x: Slack.drawerWidth)
                         .onTapGesture { withAnimation(.snappy(duration: 0.25)) { model.drawer = false } }
                         .gesture(close)
                         .transition(.opacity)
                 }
-            }
-            if model.drawer {
-                WorkspaceDrawer()
-                    .frame(width: Slack.drawerWidth)
-                    .gesture(close)
-                    .transition(.move(edge: .leading))
-                    .zIndex(1)
             }
         }
         .overlay(alignment: .top) { VoiceBar().padding(.top, 58) }
