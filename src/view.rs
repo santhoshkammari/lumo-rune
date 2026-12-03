@@ -1354,17 +1354,17 @@ fn remote_view(s: &State, me: Pane, k: &Kit) -> El {
 /// over a toolbar of `tools` on the left and Send on the right, in one rounded box.
 /// Enter sends; the toolbar buttons only add affordances, they never re-route the keyboard.
 fn composer_box(input: El, tools: Vec<El>, k: &Kit) -> El {
-    col().w_full().radius(12.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
-        .child(row().w_full().px(6.0).pt(4.0).child(input.grow(1.0).min_w(0.0)))
-        .child(row().w_full().px(8.0).pb(8.0).gap(2.0).center_y().children(tools).child(el().grow(1.0))
-            .child(text("Enter to send · Shift+Enter new line").font(k.ty.small).color(k.c.text_faint)).child(el().w(6.0)))
+    col().w_full().radius(14.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
+        .child(row().w_full().px(14.0).pt(12.0).pb(2.0).child(input.grow(1.0).min_w(0.0)))
+        .child(row().w_full().px(14.0).pb(12.0).pt(2.0).gap(6.0).center_y().children(tools).child(el().grow(1.0))
+            .child(text("Enter to send · Shift+Enter new line").font(k.ty.small).color(k.c.text_faint)))
 }
 
 /// The chat box's text field: plain (the box is its frame), wrapping onto new lines and
 /// growing up to upstream's 180pt cap, then scrolling inside with a feathered edge.
 fn chat_input(edit: &TextEdit, placeholder: String) -> TextArea {
     let cap = composer_chrome::editor_height(100, 20.0, 44.0);
-    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(1, 9).max_height(cap).width(None)
+    TextArea::new(edit).placeholder(placeholder).plain().auto_grow(2, 9).max_height(cap).width(None)
 }
 
 /// A small toolbar button in the chat box, like Slack's @ and /.

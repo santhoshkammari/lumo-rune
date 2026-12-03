@@ -371,9 +371,7 @@ pub fn page_cards(body: &str, key: &str, k: &Kit) -> Option<El> {
         let mut head = rune::row().w_full().gap(8.0).center_y().px(12.0).py(7.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
             .child(rune::icon(if pdf { &glyphs::FILE } else { &glyphs::FILE_CODE }, 13.0).color(k.c.icon_faint))
-            .child(rune::col().grow(1.0).min_w(0.0)
-                .child(rune::text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(rune::text(if pdf { "PDF" } else { "Live page · redraws when the agent edits it" }).font(k.ty.small).color(k.c.text_faint).truncate()));
+            .child(rune::text(name).font(k.ty.ui_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0));
         if !pdf {
             head = head.child(rune_kit::Button::new("Open live").variant(rune_kit::ButtonVariant::Outline).control_size(rune_kit::ControlSize::Small)
                 .on_press(move |_: &mut State| crate::page::open(&open)).build(k).key(format!("{key}-page-{i}-open")));

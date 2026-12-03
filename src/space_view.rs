@@ -219,11 +219,15 @@ fn header(title: String, sub: String, k: &Kit) -> El {
 
 // ---------- channels ----------
 
+/// A channel message. Your own turns sit in a rounded bubble on the right (like an OpenCode
+/// session); agents and other people stay as plain rows with an avatar. Both are given the
+/// same generous gutters and spacing as the session view.
 fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, rel: &str, k: &Kit) -> El {
     let grouped = prev.is_some_and(|p| p.author == m.author && m.at - p.at < 300.0);
+    let mine = m.author == crate::work::HUMAN;
     let body = crate::rich::markdown(&m.body, k);
-    let mut c = col().grow(1.0).min_w(0.0).gap(3.0);
-    if !grouped {
+    let mut c = col().min_w(0.0).gap(5.0);
+    if !grouped && !mine {
         c = c.child(row().gap(8.0).center_y()
             .child(text(m.author.clone()).font(k.ty.ui_medium).color(author_color(&m.author)))
             .child(text(rel.to_string()).font(k.ty.small).color(k.c.text_faint)));
@@ -235,15 +239,22 @@ fn message_el(m: &work::Message, prev: Option<&work::Message>, channel: i64, rel
     if m.replies > 0 {
         c = c.child(text(format!("{} repl{} in thread", m.replies, if m.replies == 1 { "y" } else { "ies" })).font(k.ty.small).color(k.c.text_faint));
     }
-    let avatar = if grouped {
-        el().w(28.0)
+    let copy = crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k);
+    let line = if mine {
+        row().key(format!("m-{}", m.id)).w_full().px(24.0).pt(if grouped { 4.0 } else { 16.0 }).gap(8.0).items_start().justify_end().hover_group()
+            .child(c.max_w(760.0).padding(14.0).radius(14.0).fill(k.c.layer_02))
+            .child(copy)
     } else {
-        let initial = m.author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
-        row().size(28.0, 28.0).center().radius(8.0).fill(author_color(&m.author).alpha(0.22))
-            .child(text(initial).font(k.ty.small_medium).color(author_color(&m.author)))
+        let avatar = if grouped {
+            el().w(32.0)
+        } else {
+            let initial = m.author.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
+            row().size(32.0, 32.0).center().radius(10.0).fill(author_color(&m.author).alpha(0.22))
+                .child(text(initial).font(k.ty.small_medium).color(author_color(&m.author)))
+        };
+        row().key(format!("m-{}", m.id)).w_full().px(24.0).pt(if grouped { 4.0 } else { 16.0 }).gap(14.0).items_start().hover_group()
+            .child(avatar).child(c.grow(1.0).min_w(0.0)).child(copy)
     };
-    let line = row().key(format!("m-{}", m.id)).w_full().px(18.0).pt(if grouped { 2.0 } else { 10.0 }).gap(12.0).items_start().hover_group()
-        .child(avatar).child(c).child(crate::rich::copy_button(&m.body, format!("m-{}-copy", m.id), k));
     crate::ctx::on_right(line, crate::ctx::Target::Message { channel, body: m.body.clone() })
 }
 
@@ -275,7 +286,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .flat_map(|m| crate::rich::image_sources(&m.body))
         .take(24)
         .collect();
-    let mut list = col().w_full().pb(12.0);
+    let mut list = col().w_full().max_w(940.0).px(20.0).pb(16.0);
     if let Some(g) = crate::media::gallery(&sources, "channel-gallery", k) {
         list = list.child(g.px(18.0).pt(8.0).pb(8.0));
     }
@@ -301,7 +312,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         chat_tool("@", "Tag an agent (@name)", "draft-tag".into(), k, |s: &mut State| s.ws.insert_draft("@")),
         chat_tool("#", "Link a channel", "draft-hash".into(), k, |s: &mut State| s.ws.insert_draft("#")),
     ];
-    let mut composer = col().w_full().px(8.0).pb(8.0).pt(2.0).gap(6.0);
+    let mut composer = col().w_full().px(20.0).pb(18.0).pt(4.0).gap(8.0);
     let commands = ws.command_matches();
     if !commands.is_empty() {
         let mut menu = col().w_full().padding(4.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
@@ -342,8 +353,9 @@ fn channel_view(s: &State, k: &Kit) -> El {
     let composer = composer.child(composer_box(input, tools, k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header(title, sub, k).child(export_buttons(s, ch.id, k)))
-        .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(composer)
+        .child(col().w_full().items_center().grow(1.0).min_h(0.0)
+            .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0)))
+        .child(row().w_full().justify_center().child(composer.max_w(920.0)))
 }
 
 // ---------- dash ----------
@@ -934,7 +946,7 @@ fn usage_view(s: &State, k: &Kit) -> El {
 
 fn chat_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
-    let mut list = col().w_full().max_w(820.0).padding(18.0).gap(12.0);
+    let mut list = col().w_full().max_w(940.0).padding(24.0).gap(16.0);
     if ws.chat.is_empty() {
         list = list.child(empty("Chat", "Ask anything. Replies come from OpenCode's default model, working in your workspace folder.", k));
     }
@@ -950,5 +962,5 @@ fn chat_view(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(row().w_full().justify_center().px(16.0).pb(14.0).child(col().w_full().max_w(820.0).child(composer_box(input, vec![], k))))
+        .child(row().w_full().justify_center().child(col().w_full().max_w(920.0).px(20.0).pb(18.0).child(composer_box(input, vec![], k))))
 }

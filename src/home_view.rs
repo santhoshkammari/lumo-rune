@@ -1,7 +1,7 @@
 //! The phone-style desktop: the Home page (tiles, unreads, channels, DMs) laid out like the
 //! iPhone app's home screen, and the Automations page; `spaces` is the source list at the top of the sidebar.
 
-use super::space_view::{avatar, CHECKS, FLAME, GEAR, HASH, ROBOT};
+use super::space_view::{avatar, CHECKS, FLAME, HASH, ROBOT};
 use super::*;
 use crate::space::{Space, Tab};
 use crate::work;
@@ -87,14 +87,9 @@ fn card(k: &Kit) -> El {
 /// away, the open one selected, Home carrying the unread count.
 pub(super) fn spaces(s: &State, k: &Kit) -> Vec<El> {
     let unread: i64 = s.ws.board.channels.iter().map(|c| c.unread).sum();
-    let items: [(Space, &'static Icon, &str); 7] = [
+    let items: [(Space, &'static Icon, &str); 2] = [
         (Space::Home, &HOME, "Home"),
-        (Space::Dash, &CHECKS, "Dash"),
         (Space::Chat, &BUBBLE, "Chat"),
-        (Space::Code, &CODE, "Code"),
-        (Space::Agents, &ROBOT, "Agents"),
-        (Space::Automations, &CLOCK, "Automations"),
-        (Space::Settings, &GEAR, "Settings"),
     ];
     items.into_iter().map(|(space, ic, label)| {
         // Chat's slot is a straight line to the lead agent: the Kiwi DM, opened in Channels.
