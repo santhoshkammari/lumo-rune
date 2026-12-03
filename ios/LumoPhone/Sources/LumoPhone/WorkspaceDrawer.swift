@@ -7,6 +7,12 @@ struct WorkspaceDrawer: View {
     @State private var adding = false
     @State private var preferences = false
     @State private var composing = false
+    @AppStorage("sidebar.pinnedAgents") private var pinnedRaw = ""
+    @State private var editingAgent: Member?
+    @State private var removing: Member?
+    @State private var agentError: String?
+
+    private var pinned: Set<String> { Set(pinnedRaw.split(separator: ",").map(String.init)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,6 +22,7 @@ struct WorkspaceDrawer: View {
                     VStack(spacing: 4) { ForEach(model.connections) { c in row(c) } }
                         .padding(.horizontal, 10)
                     footer("plus", "Add a workspace") { adding = true }
+                    agentSections
                 }
                 .padding(.top, 6)
             }
@@ -23,18 +30,17 @@ struct WorkspaceDrawer: View {
             HStack(spacing: 10) {
                 Button { composing = true } label: {
                     Label("New message", systemImage: "square.and.pencil")
-                        .font(.footnote.weight(.semibold)).foregroundStyle(Slack.strong)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .accessibilityLabel("New message")
                 Spacer()
                 Button { preferences = true } label: {
-                    Image(systemName: "gear").font(.title3).foregroundStyle(Slack.strong)
-                        .frame(width: 56, height: 50)
+                    Image(systemName: "gear")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glass)
                 .accessibilityLabel("Preferences")
             }
+            .controlSize(.large)
             .padding(.horizontal, 12).padding(.vertical, 4)
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -43,6 +49,13 @@ struct WorkspaceDrawer: View {
         .sheet(item: $editing) { ConnectionEditor(connection: $0) }
         .sheet(isPresented: $adding) { ConnectionEditor(connection: nil) }
         .sheet(isPresented: $preferences) { PreferencesView() }
+        .sheet(item: $editingAgent) { AgentEditor(member: $0) }
+        .confirmationDialog(removing.map { "Remove @\($0.handle)?" } ?? "", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { m in
+            Button("Remove @\(m.handle)", role: .destructive) { Task { await remove(m) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The agent is hidden and its DM archived. Adding it again brings both back.")
+        }
         .sheet(isPresented: $composing) {
             NewMessageSheet { c in
                 model.tab = "home"
@@ -50,6 +63,79 @@ struct WorkspaceDrawer: View {
                 withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
             }
         }
+    }
+
+    /// Pinned agents (only when there are some), then every agent with Kiwi always first. Follows
+    /// the agent list, so an agent added or removed anywhere shows up or drops out here.
+    @ViewBuilder private var agentSections: some View {
+        let lists = Slackish.sidebarAgents(model.agents.map(\.handle), pinned: pinned)
+        if !lists.pinned.isEmpty {
+            title("Pinned")
+            ForEach(lists.pinned, id: \.self) { agentRow($0) }
+        }
+        if !lists.rest.isEmpty {
+            title("Agents")
+            ForEach(lists.rest, id: \.self) { agentRow($0) }
+        }
+        if let agentError { ErrorPill(text: agentError).padding(.horizontal, 20).padding(.top, 8) }
+    }
+
+    @ViewBuilder private func agentRow(_ handle: String) -> some View {
+        if let m = model.agents.first(where: { $0.handle == handle }) {
+            let main = m.handle == Slackish.voiceAgent
+            let isPinned = pinned.contains(m.handle)
+            Button { Task { await openDM(m.handle) } } label: {
+                HStack(spacing: 14) {
+                    PersonAvatar(handle: m.handle, size: 28)
+                    Text(m.display.isEmpty ? m.handle : m.display)
+                        .font(.body).foregroundStyle(Slack.strong).lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 20).frame(height: 46).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                if !main {
+                    Button(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin") { togglePin(m.handle) }
+                }
+                Button("Edit", systemImage: "pencil") { editingAgent = m }
+                if !main {
+                    Button("Delete", systemImage: "trash", role: .destructive) { removing = m }
+                }
+            }
+        }
+    }
+
+    private func openDM(_ handle: String) async {
+        do {
+            let c = try await model.dm(with: handle)
+            agentError = nil
+            model.tab = "home"
+            withAnimation(.snappy) { model.go = .channel(c) }
+            withAnimation(.snappy(duration: 0.25)) { model.drawer = false }
+        } catch {
+            agentError = error.localizedDescription
+        }
+    }
+
+    private func togglePin(_ handle: String) {
+        var set = pinned
+        if set.contains(handle) { set.remove(handle) } else { set.insert(handle) }
+        pinnedRaw = set.sorted().joined(separator: ",")
+    }
+
+    private func remove(_ m: Member) async {
+        do {
+            let _: Done = try await model.lumo.post("/api/members/\(m.handle)/delete")
+            agentError = nil
+            var set = pinned
+            set.remove(m.handle)
+            pinnedRaw = set.sorted().joined(separator: ",")
+        } catch {
+            agentError = error.localizedDescription
+        }
+        await model.refresh()
+        await model.loadChannels()
     }
 
     private func title(_ text: String) -> some View {

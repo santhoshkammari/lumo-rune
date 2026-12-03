@@ -284,6 +284,14 @@ enum Slackish {
         return canSend(body) ? body : nil
     }
 
+    /// The sidebar's agent lists: pinned agents (a Pinned section, only when there are some), then
+    /// everyone else with the main agent always first. A handle that no longer exists (deleted) drops out.
+    static func sidebarAgents(_ handles: [String], pinned: Set<String>, main: String = voiceAgent) -> (pinned: [String], rest: [String]) {
+        let top = handles.filter { $0 != main && pinned.contains($0) }
+        let rest = handles.filter { $0 != main && !pinned.contains($0) }
+        return (top, (handles.contains(main) ? [main] : []) + rest)
+    }
+
     /// The body of a Start message from a Dash card: the title, an optional detail line, and the task ref.
     static func startBody(title: String, detail: String, id: Int) -> String? {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)

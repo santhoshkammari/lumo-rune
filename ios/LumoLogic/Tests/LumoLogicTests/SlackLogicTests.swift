@@ -284,6 +284,18 @@ struct SearchTests {
         #expect(Slackish.title(name: "dm-\(Slackish.voiceAgent)", dm: true) == "kiwi")
     }
 
+    @Test func sidebarAgentsKeepKiwiFirstAndPinsApart() {
+        let all = ["zed", "kiwi", "ana", "bo"]
+        let plain = Slackish.sidebarAgents(all, pinned: [])
+        #expect(plain.pinned.isEmpty)
+        #expect(plain.rest == ["kiwi", "zed", "ana", "bo"])
+        let pinned = Slackish.sidebarAgents(all, pinned: ["bo", "zed", "ghost"])
+        #expect(pinned.pinned == ["zed", "bo"])
+        #expect(pinned.rest == ["kiwi", "ana"])
+        #expect(Slackish.sidebarAgents(all, pinned: ["kiwi"]).rest == ["kiwi", "zed", "ana", "bo"])
+        #expect(Slackish.sidebarAgents(["ana"], pinned: []).rest == ["ana"])
+    }
+
     @Test func startBodyFormatsAndRejectsBlank() {
         #expect(Slackish.startBody(title: "", detail: "notes", id: 7) == nil)
         #expect(Slackish.startBody(title: "  ", detail: "", id: 7) == nil)
