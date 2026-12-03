@@ -181,7 +181,6 @@ struct SlackHome: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 20)
-        .overlay(alignment: .bottom) { Rectangle().fill(Slack.line).frame(height: 1) }
     }
 
     // MARK: Sections
@@ -203,7 +202,7 @@ struct SlackHome: View {
         VStack(spacing: 0) {
             SectionHeader(title: title, symbol: symbol, expanded: expanded, open: open).padding(.top, 8)
             if expanded.wrappedValue { content() }
-            Rectangle().fill(Slack.line).frame(height: 1).padding(.top, 8)
+            Color.clear.frame(height: 12)
         }
     }
 
