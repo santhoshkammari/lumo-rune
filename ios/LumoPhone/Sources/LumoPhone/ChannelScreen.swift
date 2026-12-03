@@ -443,10 +443,6 @@ struct SlackComposer: View {
         .animation(.smooth(duration: 0.32), value: suggestion)
         .animation(.snappy(duration: 0.22), value: dictation.active)
         .onDisappear { dictation.cancel() }
-        .onChange(of: draft) { _, now in
-            // Editing the draft makes the suggestion stale.
-            if let s = suggestion, s.text != nil || s.failed, now != s.source { suggestion = nil }
-        }
         .onChange(of: focused.wrappedValue) { _, on in if !on && draft.isEmpty { quickAsks = false } }
         .photosPicker(isPresented: $picking, selection: $picked, maxSelectionCount: 6, matching: .images)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
