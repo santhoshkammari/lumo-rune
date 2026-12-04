@@ -249,6 +249,97 @@ fn line_counts(f: &FileDiff) -> (usize, usize) {
     (plus, minus)
 }
 
+
+/// The PR's changed files as a folder tree — the same pattern as the Code tab's file tree:
+/// clicking a folder opens or closes it, clicking a file shows its patch.
+fn pr_files_tree(s: &State, k: &Kit) -> El {
+    const MAX_ROWS: usize = 1500;
+    let mut out = col().w_full().gap(1.0);
+    if s.pr_files.is_empty() {
+        return out.child(empty("No file changes", "The branches are the same.", k));
+    }
+    let mut rows = 0;
+    let mut shown_dirs: std::collections::HashSet<String> = Default::default();
+    'files: for (i, f) in s.pr_files.iter().enumerate() {
+        let name = file_name(f);
+        if name.is_empty() { continue; }
+        let parts: Vec<&str> = name.split('/').collect();
+        let mut at = 0;
+        for (d, part) in parts[..parts.len() - 1].iter().enumerate() {
+            let end = at + part.len();
+            let dir = name[..end].to_string();
+            if shown_dirs.insert(dir.clone()) {
+                let open = s.pr_files_open_dirs.contains(&dir);
+                let key = dir.clone();
+                let (files, plus, minus) = folder_totals(s, &dir);
+                let trailing = row().gap(6.0).center_y().children(vec![
+                    text(format!("+{plus}")).font(k.ty.small).color(green()),
+                    text(format!("-{minus}")).font(k.ty.small).color(red()),
+                    caption(&format!("{files}"), k),
+                ]);
+                out = out.child(SidebarRow::new(part.to_string())
+                    .icon(if open { &glyphs::FOLDER_OPEN } else { &glyphs::FOLDER })
+                    .depth(d.min(12) as u8).height(26.0).trailing(trailing)
+                    .on_select(move |s: &mut State, _| {
+                        if !s.pr_files_open_dirs.remove(&key) {
+                            s.pr_files_open_dirs.insert(key.clone());
+                        }
+                    })
+                    .build(k).key(format!("pdir-{dir}")));
+                rows += 1;
+                if rows >= MAX_ROWS { return out; }
+            }
+            if !s.pr_files_open_dirs.contains(&dir) {
+                continue 'files;
+            }
+            at = end + 1;
+        }
+        let on = i == s.pr_file;
+        let (plus, minus) = line_counts(f);
+        let letter = format!("{:?}", f.status).chars().next().unwrap_or('?').to_string();
+        let tint = match letter.as_str() {
+            "A" => green(),
+            "D" => red(),
+            _ => amber(),
+        };
+        let trailing = row().gap(6.0).center_y().children(vec![
+            text(format!("+{plus}")).font(k.ty.small).color(green()),
+            text(format!("-{minus}")).font(k.ty.small).color(red()),
+            text(letter).font(k.ty.small_medium).color(tint),
+        ]);
+        out = out.child(SidebarRow::new(parts[parts.len() - 1].to_string())
+            .icon(&glyphs::FILE)
+            .depth((parts.len() - 1).min(12) as u8).height(26.0)
+            .selected(on).trailing(trailing)
+            .on_select(move |s: &mut State, _| {
+                s.pr_file = i;
+                s.show_pr_file();
+            })
+            .build(k).key(format!("prf-{i}")));
+        rows += 1;
+        if rows >= MAX_ROWS { break; }
+    }
+    out
+}
+
+/// Summed file count, added and removed lines of every file under `dir`.
+fn folder_totals(s: &State, dir: &str) -> (usize, usize, usize) {
+    let prefix = format!("{dir}/");
+    let mut files = 0;
+    let mut plus = 0;
+    let mut minus = 0;
+    for f in &s.pr_files {
+        let name = file_name(f);
+        if name.starts_with(&prefix) {
+            files += 1;
+            let (p, m) = line_counts(f);
+            plus += p;
+            minus += m;
+        }
+    }
+    (files, plus, minus)
+}
+
 /// A rounded pane on the window's deep background, like OpenCode's panels.
 fn panel(k: &Kit) -> El {
     col().radius(k.radius.lg).fill(k.c.bg_base).border(1.0, k.c.border_weak).min_w(0.0).min_h(0.0)
@@ -1113,39 +1204,7 @@ fn pr_detail_view(s: &State, id: u32, k: &Kit) -> El {
                 .child(text(format!("+{plus}")).font(k.ty.small_medium).color(green()))
                 .child(text(format!("-{minus}")).font(k.ty.small_medium).color(red()))))
         .child(actions);
-    let mut files = col().w_full().px(6.0).gap(1.0);
-    for (i, f) in s.pr_files.iter().enumerate() {
-        let (plus, minus) = line_counts(f);
-        let letter: String = format!("{:?}", f.status).chars().take(1).collect();
-        let tint = match letter.as_str() {
-            "A" => green(),
-            "D" => red(),
-            _ => amber(),
-        };
-        let name = file_name(f);
-        let (base, dir) = match name.rsplit_once('/') {
-            Some((d, n)) => (n.to_string(), d.to_string()),
-            None => (name.clone(), String::new()),
-        };
-        let on = i == s.pr_file;
-        files = files.child(row().key(format!("prf-{i}")).w_full().h(28.0).px(8.0).gap(8.0).center_y().radius(k.radius.sm)
-            .fill(if on { k.c.layer_02 } else { Color::TRANSPARENT })
-            .hover(if on { k.c.layer_02 } else { k.c.layer_01 })
-            .child(icon(&glyphs::FILE, 14.0).color(k.c.icon_muted))
-            .child(row().grow(1.0).shrink().min_w(0.0).gap(6.0).center_y()
-                .child(text(base).font(k.ty.ui).color(if on { k.c.text_base } else { k.c.text_muted }).shrink().min_w(0.0).truncate())
-                .child(text(dir).font(k.ty.small).color(k.c.text_faint).shrink().min_w(0.0).truncate()))
-            .child(text(format!("+{plus}")).font(k.ty.small).color(green()))
-            .child(text(format!("-{minus}")).font(k.ty.small).color(red()))
-            .child(el().w(14.0).center().child(text(letter).font(k.ty.small_medium).color(tint)))
-            .on_press(move |s: &mut State| {
-                s.pr_file = i;
-                s.show_pr_file();
-            }));
-    }
-    if s.pr_files.is_empty() {
-        files = files.child(empty("No file changes", "The branches are the same.", k));
-    }
+    let files = pr_files_tree(s, k).px(6.0);
     let left = col().w(360.0).h_full().border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(row().w_full().h(36.0).px(12.0).gap(8.0).center_y()
             .child(text("Files changed").font(k.ty.ui_medium).color(k.c.text_base))

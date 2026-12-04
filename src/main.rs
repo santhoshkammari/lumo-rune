@@ -109,6 +109,8 @@ pub struct State {
     pr_title: TextEdit,
     pr_files: Vec<FileDiff>,
     pr_file: usize,
+    /// Folders the PR files list shows as open (the Code tab keeps its own `open_dirs`).
+    pr_files_open_dirs: std::collections::HashSet<String>,
     /// The open PR shows its thread instead of the diff.
     pr_thread: bool,
     side: Side,
@@ -350,6 +352,7 @@ impl State {
             pr_title: TextEdit::new(""),
             pr_files: vec![],
             pr_file: 0,
+            pr_files_open_dirs: Default::default(),
             refresh_job: Latest::default(),
             diff_job: Latest::default(),
             pr_patch_job: Latest::default(),
@@ -783,6 +786,7 @@ impl State {
         }
         self.shown = Some(Detail { pane: Some(pane), ..Detail::default() });
         self.pr_files.clear();
+        self.pr_files_open_dirs.clear();
         self.diff.set_files(vec![]);
         self.detail.request((slug, pane), |(slug, pane)| match pane {
             Pane::Gh(n) => Detail { pane: Some(pane), diff: remote::pr_diff(&slug, n), comments: remote::comments(&slug, "pr", n) },
@@ -1129,6 +1133,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some((id, patch)) = s.pr_patch_job.take() {
         s.pr_files = parse(&patch);
+        s.pr_files_open_dirs.clear();
         s.pr_file = 0;
         if s.cur == Some(Pane::Pr(id)) {
             s.show_pr_file();
@@ -1189,6 +1194,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if d.pane.is_some() && d.pane == s.shown.as_ref().and_then(|x| x.pane) {
             if !d.diff.is_empty() {
                 s.pr_files = parse(&d.diff);
+                s.pr_files_open_dirs.clear();
                 s.pr_file = 0;
                 if s.cur == d.pane {
                     s.show_pr_file();
