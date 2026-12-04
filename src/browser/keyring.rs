@@ -24,7 +24,7 @@ pub fn read_chromium(source: &str, profile: &str, scratch: &SnapshotScratch) -> 
         v11: Some(derive_cbc_key(&password, 1)),
     };
     password.fill(0);
-    read_chromium_cookies(&database, &key, scratch, None).ok()
+    read_chromium_cookies(&database, &key, scratch, None::<fn(&str) -> bool>).ok()
 }
 
 /// A Chromium profile's cookie database, which sits beside the History file browser-pane
