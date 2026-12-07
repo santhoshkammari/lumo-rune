@@ -49,10 +49,12 @@ fn parse_task(draft: &str, group: &str, kind: &str) -> (String, String, String, 
             words.push(word);
             continue;
         };
-        let tag = tag.trim_matches(|c: char| c.is_ascii_punctuation());
-        match tag {
-            "office" | "personal" => group = tag.to_string(),
-            "quick" | "today" | "anytime" => kind = tag.to_string(),
+        // Dash stores tags lowercased, so `#Personal` must pick the group, not become a tag
+        // that the store then folds away as a group name.
+        let tag = tag.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase();
+        match tag.as_str() {
+            "office" | "personal" => group = tag,
+            "quick" | "today" | "anytime" => kind = tag,
             "" => {}
             _ => tags.push(tag),
         }
@@ -1049,6 +1051,12 @@ mod tests {
     #[test]
     fn punctuation_after_a_tag_is_dropped() {
         assert_eq!(parse_task("#quick, call the bank", "office", "anytime").2, "quick");
+    }
+
+    #[test]
+    fn capitalised_group_and_type_words_still_count() {
+        assert_eq!(parse_task("Buy milk #Personal #Today #Errand", "office", "anytime"),
+            ("Buy milk".into(), "personal".into(), "today".into(), "errand".into()));
     }
 
     #[test]
