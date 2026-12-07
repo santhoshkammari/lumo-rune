@@ -286,7 +286,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .flat_map(|m| crate::rich::image_sources(&m.body))
         .take(24)
         .collect();
-    let mut list = col().w_full().max_w(940.0).px(20.0).pb(16.0);
+    let mut list = col().w_full().px(20.0).pb(16.0);
     if let Some(g) = crate::media::gallery(&sources, "channel-gallery", k) {
         list = list.child(g.px(18.0).pt(8.0).pb(8.0));
     }
@@ -355,7 +355,7 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .child(header(title, sub, k).child(export_buttons(s, ch.id, k)))
         .child(col().w_full().items_center().grow(1.0).min_h(0.0)
             .child(list.scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0)))
-        .child(row().w_full().justify_center().child(composer.max_w(920.0)))
+        .child(row().w_full().justify_center().child(composer.w_full()))
 }
 
 // ---------- dash ----------
@@ -946,7 +946,7 @@ fn usage_view(s: &State, k: &Kit) -> El {
 
 fn chat_view(s: &State, k: &Kit) -> El {
     let ws = &s.ws;
-    let mut list = col().w_full().max_w(940.0).padding(24.0).gap(16.0);
+    let mut list = col().w_full().padding(24.0).gap(16.0);
     if ws.chat.is_empty() {
         list = list.child(empty("Chat", "Ask anything. Replies come from OpenCode's default model, working in your workspace folder.", k));
     }
@@ -962,5 +962,5 @@ fn chat_view(s: &State, k: &Kit) -> El {
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(header("Chat".into(), "OpenCode, default model, one session per chat".into(), k).child(new))
         .child(col().w_full().items_center().child(list).scroll(ScrollSpec::stick_bottom()).grow(1.0).min_h(0.0))
-        .child(row().w_full().justify_center().child(col().w_full().max_w(920.0).px(20.0).pb(18.0).child(composer_box(input, vec![], k))))
+        .child(row().w_full().justify_center().child(col().w_full().px(20.0).pb(18.0).child(composer_box(input, vec![], k))))
 }
