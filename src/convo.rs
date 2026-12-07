@@ -124,6 +124,19 @@ pub fn rename(dir: &Path, from: &str, to: &str) {
     let _ = std::fs::write(dir.join("sessions.json"), s.to_string());
 }
 
+/// Records one conversation's session id. `sessions.json` is shared by every conversation in
+/// the store and turns run concurrently, so re-read it under a lock: writing back a copy taken
+/// when the turn started would drop ids other turns saved in the meantime.
+fn set_session(dir: &Path, skey: &str, sid: &str) {
+    let Ok(_lock) = acquire_lock(dir, "sessions") else { return };
+    let mut all = sessions(dir);
+    if !all.is_object() {
+        all = json!({});
+    }
+    all[skey] = json!(sid);
+    let _ = std::fs::write(dir.join("sessions.json"), all.to_string());
+}
+
 fn sessions(dir: &Path) -> Value {
     std::fs::read_to_string(dir.join("sessions.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
 }
@@ -183,7 +196,7 @@ fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str
         Some(work::TurnLock::take_at(turn_lock_path(store, key, &agent.handle)).ok_or_else(|| work::BUSY.to_string())?)
     };
     let notes = load(store, key);
-    let mut all = sessions(store);
+    let all = sessions(store);
     let skey = format!("{key}|{}", agent.handle);
     let session = if fresh { None } else { all[&skey].as_str().map(String::from) };
     let since = if fresh { 0 } else { notes.iter().rposition(|n| n.author == agent.handle).map(|i| i + 1).unwrap_or(0) };
@@ -206,9 +219,7 @@ fn turn(store: &Path, key: &str, agent: &work::Member, dir: &Path, context: &str
     let title = session.is_none().then(|| if fresh { format!("{}_{key}_{stamp}", agent.display) } else { format!("{}_{key}", agent.display) });
     let (reply, sid) = work::opencode_turn(&work_dir, &agent.model_ref(), &agent.agent, session.as_deref(), title.as_deref(), &prompt, &work::opencode_bin())?;
     if !fresh && session.is_none() && !sid.is_empty() {
-        all[&skey] = json!(sid);
-        let _ = std::fs::create_dir_all(store);
-        let _ = std::fs::write(store.join("sessions.json"), all.to_string());
+        set_session(store, &skey, &sid);
     }
     let body = if reply.trim().is_empty() { "(no reply)".to_string() } else { reply.trim().to_string() };
     let seen = (!fresh && !sid.is_empty()).then(|| work::newest_reply(&sid)).flatten();
@@ -234,6 +245,20 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[1].author, "fix");
         assert!(load(&dir, "new").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_a_session_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("lumo-talk-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two turns that both started with no sessions saved, finishing one after the other.
+        set_session(&dir, "pr-1|fix", "ses_a");
+        set_session(&dir, "pr-1|kiwi", "ses_b");
+        let all = sessions(&dir);
+        assert_eq!(all["pr-1|fix"], "ses_a");
+        assert_eq!(all["pr-1|kiwi"], "ses_b");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
