@@ -169,7 +169,9 @@ fn parse_issues(text: &str) -> Vec<Issue> {
     let get = |r: &[String], i: Option<usize>| i.and_then(|i| r.get(i)).cloned().unwrap_or_default();
     let mut out = vec![];
     for r in rows {
-        if r.is_empty() {
+        // A blank line reads as one empty field; it is not a task (and must not be
+        // written back as an id-0 row on the next edit).
+        if r.iter().all(String::is_empty) {
             continue;
         }
         let (g, t, rest) = if legacy { legacy_map(&get(&r, labels)) } else { (None, None, vec![]) };
@@ -720,6 +722,15 @@ mod tests {
         assert_eq!(open[0].tags, "x,y");
         assert_eq!(parse_tasks_from_rows(csv, true)[0].id, 1);
         assert!(parse_tasks_from_rows("garbage", false).is_empty());
+    }
+
+    #[test]
+    fn blank_lines_are_not_tasks() {
+        let csv = "id,group,title,body,type,tags,state,milestone,created,updated,closed,comments\n\n\
+                   1,office,a,,today,,open,,,2026-01-01,,\n\n";
+        let rows = parse_issues(csv);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 1);
     }
 
     #[test]
