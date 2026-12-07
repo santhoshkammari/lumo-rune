@@ -85,9 +85,20 @@ fn read_for_peek(path: &Path) -> Result<String, String> {
         return Ok(names.join("\n"));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let shown = &bytes[..bytes.len().min(PEEK_LIMIT)];
-    let text = String::from_utf8(shown.to_vec()).map_err(|_| format!("{} is not text", path.display()))?;
-    Ok(text)
+    peek_text(&bytes, PEEK_LIMIT).ok_or_else(|| format!("{} is not text", path.display()))
+}
+
+/// The first `limit` bytes as text. The cut can land inside a multi-byte character; that
+/// partial character is dropped rather than calling the whole file binary.
+fn peek_text(bytes: &[u8], limit: usize) -> Option<String> {
+    let shown = &bytes[..bytes.len().min(limit)];
+    match std::str::from_utf8(shown) {
+        Ok(text) => Some(text.to_string()),
+        Err(e) if e.error_len().is_none() && shown.len() < bytes.len() => {
+            Some(String::from_utf8_lossy(&shown[..e.valid_up_to()]).into_owned())
+        }
+        Err(_) => None,
+    }
 }
 
 pub fn is_image(path: &Path) -> bool {
@@ -416,6 +427,16 @@ pub fn copy_button(body: &str, key: String, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peek_cut_inside_a_character_is_still_text() {
+        let text = "aé".repeat(10); // 'é' is two bytes
+        assert_eq!(peek_text(text.as_bytes(), 2).as_deref(), Some("a"));
+        assert_eq!(peek_text(text.as_bytes(), 3).as_deref(), Some("aé"));
+        assert_eq!(peek_text(text.as_bytes(), 1000).as_deref(), Some(text.as_str()));
+        assert_eq!(peek_text(&[0x61, 0xff, 0x61], 1000), None);
+        assert_eq!(peek_text(&[0x61, 0xc3], 1000), None, "a file that ends mid-character is not cut by us");
+    }
 
     #[test]
     fn bare_path_becomes_file_link() {
