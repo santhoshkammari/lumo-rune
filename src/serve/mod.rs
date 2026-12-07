@@ -289,12 +289,20 @@ fn handle(stream: TcpStream, token: &str) {
     for _ in 0..MAX_REQUESTS_PER_CONNECTION {
         let head = match read_head(&mut reader) {
             Ok(Some(head)) => head,
-            Ok(None) | Err(_) => break, // EOF between requests, or a malformed head
+            Ok(None) => break, // EOF between requests
+            Err(e) => {
+                // A malformed or oversized head still gets an answer; the stream is not
+                // reusable after it, since we do not know where the next request starts.
+                let _ = write_response(&mut writer, &Response::error(400, e), true);
+                break;
+            }
         };
-        let close = head.close;
+        let mut close = head.close;
         // Authenticate after headers but before reading the body: an unauthenticated caller
         // cannot make us allocate or block on up to 256 KB of untrusted data.
         let response = if !same_token(head.token.as_deref(), token) {
+            // The body was never read, so its bytes would be parsed as the next request.
+            close = true;
             Response::error(401, "bad token")
         } else {
             match read_body(&mut reader, head.length) {
@@ -302,7 +310,10 @@ fn handle(stream: TcpStream, token: &str) {
                     let req = Request { method: head.method, path: head.path, query: head.query, body };
                     route(&req).unwrap_or_else(|e| e)
                 }
-                Err(e) => Response::error(400, e),
+                Err(e) => {
+                    close = true; // a short read leaves the stream mid-body
+                    Response::error(400, e)
+                }
             }
         };
         if write_response(&mut writer, &response, close).is_err() || close {
@@ -546,5 +557,45 @@ mod tests {
         assert_eq!(q["flag"], "");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    /// A rejected request on a keep-alive socket must close it: its unread body would
+    /// otherwise be parsed as the start of the next request.
+    #[test]
+    fn bad_token_closes_a_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream, "right");
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let body = r#"{"text":"hi"}"#;
+        write!(client, "POST /api/chat HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(client, "GET /api/nothing HTTP/1.1\r\nAuthorization: Bearer right\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        server.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        assert!(reply.contains("Connection: close"), "{reply}");
+        assert_eq!(reply.matches("HTTP/1.1").count(), 1, "the body must not be served as a request: {reply}");
+    }
+
+    #[test]
+    fn a_bad_head_gets_a_400_not_silence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream, "right");
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(client, "POST /api/chat HTTP/1.1\r\nContent-Length: nope\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        server.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
     }
 }
