@@ -2,7 +2,7 @@
 //! through the `gh` CLI. Everything here blocks, so the app calls it off the main thread.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -58,6 +58,18 @@ pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration, stdin_data: 
         cmd.stdin(Stdio::piped());
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    // Drain both pipes while the child runs: a child that writes more than the pipe buffer
+    // (64 KB on Linux; a big `gh pr diff` or `pr list --json`) would otherwise block on a
+    // full pipe until the deadline killed it.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     if let Some(data) = stdin_data {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(data);
@@ -66,12 +78,13 @@ pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration, stdin_data: 
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if out.status.success() {
-                    return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            Ok(Some(status)) => {
+                let out = stdout.join().unwrap_or_default();
+                let err = stderr.join().unwrap_or_default();
+                if status.success() {
+                    return Ok(String::from_utf8_lossy(&out).into_owned());
                 }
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(String::from_utf8_lossy(&err).trim().to_string());
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
@@ -669,6 +682,14 @@ pub fn review(slug: &str, number: u32, event: &str, body: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_bigger_than_a_pipe_buffer_is_not_a_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x"]);
+        let out = run_with_timeout(cmd, Duration::from_secs(10), None).unwrap();
+        assert_eq!(out.len(), 300000);
+    }
 
     #[test]
     fn slugs_from_remote_urls() {
