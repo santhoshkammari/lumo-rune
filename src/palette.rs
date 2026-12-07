@@ -164,9 +164,15 @@ pub fn run(s: &mut State, go: Go) {
     s.palette = None;
     match go {
         Go::Space(space) => {
-            s.ws.space = space;
+            // Through `go`, like the sidebar and Home tiles, so the space loads what it shows
+            // (Settings its open tab, Chat its history).
+            s.ws.go(space);
             if space == Space::Dash {
                 s.ws.reload_tasks();
+            }
+            if space == Space::Agents {
+                s.right.set_open(true);
+                s.oc.refresh();
             }
         }
         Go::Tab(tab) => {
