@@ -17,13 +17,16 @@
 
 const HUMAN = "santhosh";
 const MAX_AGENTS = 30;
-const DEFAULT_MODEL = "inkling-gpu4/inkling-2-mini";
-// Same resolution as src/work.rs: LUMO_WORKSPACE / BOARD_DB, else under $HOME.
+const DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"; // same as src/work.rs DEFAULT_MODEL
+// Same resolution as src/work.rs board_db(): BOARD_DB, else the ws-vision board when that service
+// set one up, else board.db in Lumo's own folder (LUMO_HOME, else ~/.lumo).
 import { existsSync } from "node:fs";
 const LEGACY_WORKSPACE = `${process.env.HOME}/Master/Projects/workspace`;
 const WORKSPACE = process.env.LUMO_WORKSPACE || (existsSync(LEGACY_WORKSPACE) ? LEGACY_WORKSPACE : `${process.env.HOME}/lumo`);
 const DEFAULT_BOARD_DB = process.env.BOARD_DB
-  || (existsSync(`${WORKSPACE}/ws-vision/.run`) ? `${WORKSPACE}/ws-vision/.run/board.db` : `${WORKSPACE}/board.db`);
+  || (existsSync(`${WORKSPACE}/ws-vision/.run`)
+    ? `${WORKSPACE}/ws-vision/.run/board.db`
+    : `${process.env.LUMO_HOME || `${process.env.HOME}/.lumo`}/board.db`);
 const DEFAULT_BOARD_URLS = ["http://127.0.0.1:5212", "http://127.0.0.1:5299"];
 const HANDLE = /^[a-z][a-z0-9_-]{1,31}$/;
 const FREE_MODEL = /(^|[-/_])free($|[-/_])/;
