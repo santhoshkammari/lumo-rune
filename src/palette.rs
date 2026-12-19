@@ -1,5 +1,5 @@
 //! Ctrl+K: one search box over everything Lumo has — places, settings, folders, channels,
-//! agents, pull requests, issues, tasks and message text — that opens the pick.
+//! agents, pull requests, issues and message text — that opens the pick.
 
 use std::path::PathBuf;
 
@@ -21,7 +21,6 @@ pub enum Go {
     Channel(i64),
     Agent(String),
     Pane(Pane),
-    Task(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +71,7 @@ fn score(q: &str, title: &str, sub: &str) -> Option<u8> {
 fn candidates(s: &State) -> Vec<Hit> {
     let hit = |group, title: String, sub: String, go| Hit { group, title, sub, go };
     let mut v = vec![];
-    for (name, sub, space) in [("Dash", "Tasks and the notepad", Space::Dash), ("Chat", "Talk to Lumo", Space::Chat),
+    for (name, sub, space) in [("Notes", "The notepad", Space::Notes), ("Chat", "Talk to Lumo", Space::Chat),
         ("Agents", "Agent sessions", Space::Agents), ("Code", "Changes, stage and commit", Space::Code), ("Settings", "Agents, skills, usage, fuel", Space::Settings)] {
         v.push(hit("Go to", name.into(), sub.into(), Go::Space(space)));
     }
@@ -96,9 +95,6 @@ fn candidates(s: &State) -> Vec<Hit> {
     }
     for i in &s.remote.issues {
         v.push(hit("Issues", format!("#{} {}", i.number, i.title), format!("GitHub · {}", i.state), Go::Pane(Pane::Issue(i.number))));
-    }
-    for t in &s.ws.tasks {
-        v.push(hit("Tasks", format!("#{} {}", t.id, t.title), format!("{} · {}", t.group, t.kind), Go::Task(t.id)));
     }
     v
 }
@@ -152,9 +148,6 @@ pub fn poll(s: &mut State) -> bool {
 }
 
 pub fn open(s: &mut State, tx: &mut Tx) {
-    if s.ws.tasks.is_empty() {
-        s.ws.reload_tasks();
-    }
     s.palette = Some(Palette::new());
     search(s);
     tx.focus("pal-input", false);
@@ -167,9 +160,6 @@ pub fn run(s: &mut State, go: Go) {
             // Through `go`, like the sidebar and Home tiles, so the space loads what it shows
             // (Settings its open tab, Chat its history).
             s.ws.go(space);
-            if space == Space::Dash {
-                s.ws.reload_tasks();
-            }
             if space == Space::Agents {
                 s.right.set_open(true);
                 s.oc.refresh();
@@ -195,10 +185,6 @@ pub fn run(s: &mut State, go: Go) {
         Go::Pane(pane) => {
             s.ws.space = Space::Code;
             s.open_tab(pane);
-        }
-        Go::Task(id) => {
-            s.ws.space = Space::Dash;
-            s.ws.open_task = Some(id);
         }
     }
 }
@@ -230,7 +216,6 @@ fn icon_for(go: &Go) -> &'static Icon {
         Go::Channel(_) => &HASH,
         Go::Agent(_) => &glyphs::SPARKLE,
         Go::Pane(_) => &crate::view::PULL,
-        Go::Task(_) => &glyphs::CHECK,
     }
 }
 
@@ -244,7 +229,7 @@ static HASH: Icon = Icon {
 pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(p) = &s.palette else { return };
     let input = TextInput::new(&p.query)
-        .placeholder("Search channels, messages, tasks, settings, folders…")
+        .placeholder("Search channels, messages, settings, folders…")
         .on_edit(|s: &mut State| &mut s.palette.get_or_insert_with(Palette::new).query)
         .on_change(|s: &mut State, _| search(s))
         .on_submit(|s: &mut State, _| run_selected(s))
@@ -292,7 +277,7 @@ mod tests {
 
     #[test]
     fn title_start_beats_word_beats_anywhere() {
-        assert_eq!(score("da", "Dash", ""), Some(0));
+        assert_eq!(score("no", "Notes", ""), Some(0));
         assert_eq!(score("ru", "lumo-rune", ""), Some(1));
         assert_eq!(score("une", "lumo-rune", ""), Some(2));
         assert_eq!(score("zz", "lumo-rune", "x"), None);

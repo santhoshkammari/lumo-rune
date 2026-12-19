@@ -1,7 +1,7 @@
 //! The phone-style desktop: the Home page (tiles, unreads, channels, DMs) laid out like the
 //! iPhone app's home screen, and the Automations page; `spaces` is the source list at the top of the sidebar.
 
-use super::space_view::{avatar, CHECKS, FLAME, HASH, ROBOT};
+use super::space_view::{avatar, FLAME, HASH, ROBOT};
 use super::*;
 use crate::space::{Space, Tab};
 use crate::work;
@@ -150,7 +150,7 @@ fn tiles(s: &State, k: &Kit) -> El {
     col().w_full().gap(10.0).py(16.0)
         .child(quad(
             tile("agents", &ROBOT, "Agents", format!("{working} working"), k, |s| go(s, Space::Agents)),
-            tile("todos", &CHECKS, "To-dos", plural(ws.tasks.len(), "item"), k, |s| s.ws.go(Space::Dash)),
+            tile("notes", &glyphs::CURSOR_TEXT, "Notes", "Notepad".into(), k, |s| s.ws.go(Space::Notes)),
             tile("prs", &BRANCH, "PRs", format!("{open_prs} open"), k, |s| {
                 s.ws.go(Space::Code);
                 s.right.set_open(true);

@@ -1,4 +1,4 @@
-//! Views for the workspace spaces: channels, dash, chat, settings, the left sidebar's clock card
+//! Views for the workspace spaces: channels, notes, chat, settings, the left sidebar's clock card
 //! and the fuel strip pinned to the bottom of the right sidebar.
 
 use super::*;
@@ -14,11 +14,6 @@ static AT: Icon = Icon {
     name: "lumo-at",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M10.5 8V9C10.5 10.2 12.8 10.6 13.3 8.8C14.2 5.4 11.6 2.5 8 2.5C4.9 2.5 2.5 4.9 2.5 8S4.9 13.5 8 13.5C9.1 13.5 10 13.2 10.8 12.7" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round"/>"#,
-};
-pub(super) static CHECKS: Icon = Icon {
-    name: "lumo-checks",
-    view: 16.0,
-    body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5.5 8.2L7.2 9.8L10.5 6.3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 pub(super) static FLAME: Icon = Icon {
     name: "lumo-flame",
@@ -53,7 +48,7 @@ pub(super) static ROBOT: Icon = Icon {
     body: r#"<rect x="3" y="5" width="10" height="8" rx="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 2.5V5M6 9H6.01M10 9H10.01" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/>"#,
 };
 
-/// The sidebar's top rows next to "Add folder": Dash, Agents.
+/// The sidebar's top rows next to "Add folder": Notes, Agents.
 /// The "+" on the Channels section header.
 pub(super) fn channel_add(k: &Kit) -> El {
     IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("New channel")
@@ -199,7 +194,7 @@ pub(super) fn space_view(s: &State, k: &Kit) -> El {
         Space::Home => return super::home_view::home(s, k),
         Space::Automations => return super::home_view::automations(s, k),
         Space::Channels => channel_view(s, k),
-        Space::Dash => dash_view(s, k),
+        Space::Notes => notes_view(s, k),
         Space::Chat => chat_view(s, k),
         Space::Settings => settings_view(s, k),
         Space::Code => nothing_open(k),
@@ -358,8 +353,6 @@ fn channel_view(s: &State, k: &Kit) -> El {
         .child(row().w_full().justify_center().child(composer.w_full()))
 }
 
-// ---------- dash ----------
-
 fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State) + 'static) -> El {
     Button::new(label.to_string())
         .variant(if on { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
@@ -369,139 +362,11 @@ fn chip(label: &str, key: String, on: bool, k: &Kit, press: impl Fn(&mut State) 
         .key(key)
 }
 
-fn dash_view(s: &State, k: &Kit) -> El {
-    let ws = &s.ws;
-    let needle = ws.task_search.text.to_lowercase();
-    let in_group: Vec<&work::Task> = ws.tasks.iter().filter(|t| ws.group_filter.is_none_or(|g| t.group == g)).collect();
-    let shown: Vec<&work::Task> = in_group.iter().copied()
-        .filter(|t| ws.kind_filter.is_none_or(|x| t.kind == x))
-        .enumerate()
-        .filter(|(i, _)| needle.is_empty() || s.cache.task_search.get(*i).is_some_and(|k| k.contains(&needle)))
-        .map(|(_, t)| t)
-        .collect();
-    let count = |g: &str| ws.tasks.iter().filter(|t| t.group == g).count();
-    let kinds = |x: &str| in_group.iter().filter(|t| t.kind == x).count();
-    let mut filters = row().w_full().gap(4.0).center_y()
-        .child(super::home_view::back(k))
-        .child(chip(if ws.archive { "Archive" } else { "Tasks" }, "d-view".into(), true, k, |s| {
-            s.ws.archive = !s.ws.archive;
-            s.ws.tasks.clear();
-            s.ws.reload_tasks();
-        }))
-        .child(el().w(8.0))
-        .child(chip(&format!("All {}", ws.tasks.len()), "d-all".into(), ws.group_filter.is_none(), k, |s| s.ws.group_filter = None))
-        .child(chip(&format!("Office {}", count("office")), "d-office".into(), ws.group_filter == Some("office"), k, |s| s.ws.group_filter = Some("office")))
-        .child(chip(&format!("Personal {}", count("personal")), "d-personal".into(), ws.group_filter == Some("personal"), k, |s| s.ws.group_filter = Some("personal")))
-        .child(el().w(8.0));
-    for x in ["quick", "today", "anytime"] {
-        let label = format!("{}{} {}", x[..1].to_uppercase(), &x[1..], kinds(x));
-        filters = filters.child(chip(&label, format!("d-k-{x}"), ws.kind_filter == Some(x), k, move |s| {
-            s.ws.kind_filter = if s.ws.kind_filter == Some(x) { None } else { Some(x) };
-        }));
-    }
-    let filters = filters.child(el().grow(1.0))
-        .child(TextInput::new(&ws.task_search).placeholder("Search tasks").leading_icon(&glyphs::SEARCH).clear_button()
-            .on_edit(|s: &mut State| &mut s.ws.task_search).build(k).key("task-search").w(240.0))
-        .child(IconButton::new(&glyphs::CURSOR_TEXT).variant(if ws.notes_open { IconButtonVariant::Neutral } else { IconButtonVariant::GhostMuted })
-            .label(if ws.notes_open { "Hide notepad" } else { "Notepad" })
-            .on_press(|s: &mut State| s.ws.notes_open = !s.ws.notes_open).build(k).key("notes-toggle"));
-    let mut list = col().w_full().gap(1.0);
-    if shown.is_empty() {
-        let hint = if ws.task_load.is_pending() { "Loading…" } else { "Nothing matches." };
-        list = list.child(empty("No tasks", hint, k));
-    }
-    for t in &shown {
-        list = list.child(task_row(s, t, k));
-        if ws.open_task == Some(t.id) {
-            list = list.child(task_detail(s, t, k));
-        }
-    }
-    let mut top = col().w_full().px(18.0).pt(12.0).gap(10.0).child(filters);
-    if ws.notes_open {
-        top = top.child(notepad(s, k));
-    }
+fn notes_view(s: &State, k: &Kit) -> El {
+    let top = row().w_full().px(18.0).pt(12.0).gap(10.0).center_y().child(super::home_view::back(k));
     panel(k).grow(1.0).h_full().clip_rounded(k.radius.lg)
         .child(top)
-        .child(list.px(8.0).py(8.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
-        .child(dash_composer(s, k))
-}
-
-fn task_row(s: &State, t: &work::Task, k: &Kit) -> El {
-    let ws = &s.ws;
-    let id = t.id;
-    let kind_ink = match t.kind.as_str() {
-        "today" => amber(),
-        "quick" => green(),
-        _ => k.c.text_faint,
-    };
-    let check = IconButton::new(if ws.archive { &glyphs::MINUS } else { &glyphs::CHECK }).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label(if ws.archive { "Restore" } else { "Done" }).help(if ws.archive { "Restore" } else { "Done: archive" })
-        .on_press(move |s: &mut State| s.ws.toggle_task(id)).build(k).key(format!("tdone-{id}"));
-    let mut line = row().w_full().h(36.0).px(10.0).gap(10.0).center_y().radius(k.radius.sm).hover(k.c.layer_01).hover_group()
-        .child(check)
-        .child(text(format!("{id}")).font(k.ty.small).color(k.c.text_faint).w(40.0))
-        .child(text(t.title.clone()).font(k.ty.ui).color(k.c.text_base).grow(1.0).shrink().min_w(0.0).truncate());
-    for tag in t.tags.split([',', ' ']).filter(|x| !x.is_empty()).take(3) {
-        line = line.child(Badge::new(tag.to_string()).variant(BadgeVariant::Subtle).build(k));
-    }
-    line = line
-        .child(IconButton::new(&glyphs::CURSOR_TEXT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Edit task")
-            .on_press(move |s: &mut State| s.ws.edit_task(id)).build(k).key(format!("tedit-{id}")).group_opacity(0.0, 1.0))
-        .child(IconButton::new(&AT).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).label("Send to an agent")
-            .on_press(move |s: &mut State| s.ws.assign_for = if s.ws.assign_for == Some(id) { None } else { Some(id) })
-            .build(k).key(format!("tassign-{id}")).group_opacity(0.0, 1.0))
-        .child(text(t.kind.clone()).font(k.ty.small).color(kind_ink).w(56.0))
-        .child(text(t.group.clone()).font(k.ty.small).color(k.c.text_faint).w(60.0))
-        .on_press(move |s: &mut State| {
-            s.ws.open_task = if s.ws.open_task == Some(id) { None } else { Some(id) };
-            if s.ws.open_task.is_none() {
-                s.ws.task_edit = None;
-            }
-        });
-    let mut out = col().w_full().key(format!("t-{id}")).child(crate::ctx::on_right(line, crate::ctx::Target::Task(id)));
-    if ws.assign_for == Some(id) {
-        let mut pick = row().w_full().pl(60.0).pb(6.0).gap(4.0).wrap().child(caption("Send to", k));
-        for m in ws.board.members.iter().filter(|m| m.kind == "agent") {
-            let h = m.handle.clone();
-            pick = pick.child(Button::new(format!("@{}", m.handle)).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.ws.assign_task(id, h.clone())).build(k).key(format!("tassign-{id}-{}", m.handle)));
-        }
-        out = out.child(pick);
-    }
-    out
-}
-
-fn task_detail(s: &State, t: &work::Task, k: &Kit) -> El {
-    row().w_full().pl(60.0).pr(10.0).pb(6.0)
-        .child(task_card(s, t, k).grow(1.0).min_w(0.0).padding(12.0).gap(8.0).radius(k.radius.md).fill(k.c.layer_01))
-}
-
-fn task_card(s: &State, t: &work::Task, k: &Kit) -> El {
-    let card = col();
-    let Some(e) = s.ws.task_edit.as_ref().filter(|e| e.id == t.id) else {
-        let body = if t.body.trim().is_empty() { "No description. Press the pencil to edit." } else { t.body.as_str() };
-        return card.child(crate::rich::markdown(body, k));
-    };
-    let mut groups = row().gap(4.0).center_y();
-    for g in ["office", "personal"] {
-        groups = groups.child(chip(g, format!("te-g-{g}"), e.group == g, k, move |s| if let Some(e) = &mut s.ws.task_edit { e.group = g }));
-    }
-    groups = groups.child(el().w(8.0));
-    for x in ["quick", "today", "anytime"] {
-        groups = groups.child(chip(x, format!("te-k-{x}"), e.kind == x, k, move |s| if let Some(e) = &mut s.ws.task_edit { e.kind = x }));
-    }
-    let field = |edit: &TextEdit, hint: &str, key: &str, get: fn(&mut State) -> &mut TextEdit| {
-        TextInput::new(edit).placeholder(hint.to_string()).on_edit(get).on_submit(|s: &mut State, _| s.ws.save_task_edit()).build(k).key(key.to_string()).w_full()
-    };
-    card.child(field(&e.title, "Title: the outcome", "te-title", |s| &mut s.ws.task_edit.as_mut().expect("editing").title))
-        .child(TextArea::new(&e.body).placeholder("Description").auto_grow(3, 14)
-            .on_edit(|s: &mut State| &mut s.ws.task_edit.as_mut().expect("editing").body).build(k).key("te-body").w_full())
-        .child(field(&e.tags, "Tags, comma separated", "te-tags", |s| &mut s.ws.task_edit.as_mut().expect("editing").tags))
-        .child(row().w_full().gap(6.0).center_y().child(groups).child(el().grow(1.0))
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.ws.task_edit = None).build(k).key("te-cancel"))
-            .child(Button::new("Save").variant(ButtonVariant::Submit).control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.ws.save_task_edit()).build(k).key("te-save")))
+        .child(col().w_full().px(18.0).pb(18.0).grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(notepad(s, k)))
 }
 
 fn notepad(s: &State, k: &Kit) -> El {
@@ -522,26 +387,6 @@ fn notepad(s: &State, k: &Kit) -> El {
         NotesView::Preview => row().w_full().child(preview()),
     };
     col().w_full().padding(10.0).gap(8.0).radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak).child(views).child(body)
-}
-
-fn dash_composer(s: &State, k: &Kit) -> El {
-    let ws = &s.ws;
-    let input = chat_input(&ws.task_title, "Write a task — #office #today #tag — Enter adds it".into())
-        .on_edit(|s: &mut State| &mut s.ws.task_title)
-        .on_submit(|s: &mut State, _| s.ws.add_task()).build(k).key("task-title");
-    let mut tools = Vec::new();
-    for g in ["office", "personal"] {
-        tools.push(chip(g, format!("tg-{g}"), ws.task_group == g, k, move |s| s.ws.task_group = g));
-    }
-    tools.push(el().w(6.0));
-    for t in ["quick", "today", "anytime"] {
-        tools.push(chip(t, format!("tk-{t}"), ws.task_kind == t, k, move |s| s.ws.task_kind = t));
-    }
-    tools.push(el().w(6.0));
-    tools.push(IconButton::new(&glyphs::PLUS).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small)
-        .label("Add as a task").on_press(|s: &mut State| s.ws.add_task()).build(k).key("task-add"));
-    col().w_full().px(8.0).pb(8.0).pt(4.0).gap(8.0).border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
-        .child(composer_box(input, tools, k))
 }
 
 // ---------- fuel ----------

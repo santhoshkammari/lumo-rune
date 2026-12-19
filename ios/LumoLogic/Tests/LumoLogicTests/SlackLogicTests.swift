@@ -293,17 +293,4 @@ struct SearchTests {
         #expect(Slackish.sidebarAgents(all, pinned: ["kiwi"]).rest == ["kiwi", "zed", "ana", "bo"])
         #expect(Slackish.sidebarAgents(["ana"], pinned: []).rest == ["ana"])
     }
-
-    /// How a task is announced: task + id + title first, then detail, then how to read and close it.
-    @Test func startBodyNamesTheTaskAndRejectsBlank() {
-        let how = "Dash task #7 — read it with `dash show 7`, post progress with `dash comment 7 \"...\"`, and when it is done run `dash archive 7 -c \"done: <what and where>\"`."
-        #expect(Slackish.startBody(title: "", detail: "notes", id: 7) == nil)
-        #expect(Slackish.startBody(title: "  ", detail: "", id: 7) == nil)
-        #expect(Slackish.startBody(title: "Ship it", detail: "", id: 7) == "Task #7: Ship it\n\(how)")
-        #expect(Slackish.startBody(title: "Ship it", detail: "  ", id: 7) == "Task #7: Ship it\n\(how)")
-        #expect(Slackish.startBody(title: "Ship it", detail: "notes here", id: 7) == "Task #7: Ship it\nnotes here\n\(how)")
-        #expect(Slackish.startBody(title: "  Ship it  ", detail: "", id: 7) == "Task #7: Ship it\n\(how)")
-        #expect(Slackish.startBody(title: "A \"quoted\" title", detail: "", id: 12)
-                == "Task #12: A \"quoted\" title\nDash task #12 — read it with `dash show 12`, post progress with `dash comment 12 \"...\"`, and when it is done run `dash archive 12 -c \"done: <what and where>\"`.")
-    }
 }

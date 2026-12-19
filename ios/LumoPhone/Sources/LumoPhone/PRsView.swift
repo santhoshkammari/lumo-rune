@@ -133,7 +133,7 @@ struct PRsView: View {
         .onChange(of: source) { loaded = false; Task { await load() } }
     }
 
-    /// Like Dash: two drop-downs, then search and + where the message box sits.
+    /// Two drop-downs, then search and + where the message box sits.
     private var bottomBar: some View {
         VStack(spacing: 8) {
             if !searching {

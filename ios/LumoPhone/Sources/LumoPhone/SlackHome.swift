@@ -160,7 +160,6 @@ struct SlackHome: View {
     private var tiles: some View {
         let cards = [
             TileCard(route: .sessions, symbol: "bolt.horizontal.circle", title: "Agents", subtitle: counts.working.map { "\($0) working" }),
-            TileCard(route: .dash, symbol: "checkmark.circle", title: "To-dos", subtitle: counts.tasks.map { Slackish.plural($0, "item") }),
             TileCard(route: .prs, symbol: "arrow.triangle.pull", title: "PRs", subtitle: counts.prs.map { "\($0) open" }),
             TileCard(route: .code, symbol: "chevron.left.forwardslash.chevron.right", title: "Code", subtitle: counts.changes.map { Slackish.plural($0, "change") }),
             TileCard(route: .usage, symbol: "gauge.with.needle", title: "Usage", subtitle: "Limits"),
@@ -299,7 +298,6 @@ struct SlackHome: View {
 /// The numbers on Home's tiles.
 struct HomeCounts: Equatable, Sendable, Decodable {
     var working: Int?
-    var tasks: Int?
     var prs: Int?
     var changes: Int?
     /// Last 24 hours of tokens, for the Fuel tile.

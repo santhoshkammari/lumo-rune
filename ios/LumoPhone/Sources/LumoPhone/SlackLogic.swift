@@ -294,16 +294,4 @@ enum Slackish {
         return (top, (handles.contains(main) ? [main] : []) + rest)
     }
 
-    /// The body of a Start message from a Dash card: the task and its id on the first line, the
-    /// optional detail, then how to read and close the task, so the agent knows what it is working on.
-    static func startBody(title: String, detail: String, id: Int) -> String? {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSend(t) else { return nil }
-        var lines = ["Task #\(id): \(t)"]
-        let d = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !d.isEmpty { lines.append(d) }
-        lines.append("Dash task #\(id) — read it with `dash show \(id)`, post progress with `dash comment \(id) \"...\"`, and when it is done run `dash archive \(id) -c \"done: <what and where>\"`.")
-        return lines.joined(separator: "\n")
-    }
-
 }

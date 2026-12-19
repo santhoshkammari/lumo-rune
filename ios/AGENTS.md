@@ -2,7 +2,7 @@
 
 A SwiftUI companion to the desktop app. The phone holds no data: it talks over Wi-Fi to
 `lumo-rune serve`, which runs on the laptop next to the desktop app and uses the same code
-(board, git, local PRs, GitHub, OpenCode sessions, Dash, chat, usage, fuel).
+(board, git, local PRs, GitHub, OpenCode sessions, chat, usage, fuel).
 
 ```
 lumo-rune/
@@ -11,7 +11,7 @@ lumo-rune/
     board.rs        channels, messages, members
     code.rs         repos, worktrees, changes, diffs, commit, pull/push, local + GitHub PRs, PR talk
     agents.rs       OpenCode sessions: list, transcript, prompt, stop, create
-    home.rs         Dash tasks, Lumo chat, skills, usage, fuel
+    home.rs         Lumo chat, skills, usage, fuel
   ios/LumoPhone/    the iPhone app (Swift package built with xtool)
     Package.swift   iOS 26+, one library product = the app
     xtool.yml       bundle id, extra Info.plist
@@ -26,7 +26,6 @@ lumo-rune/
       ChannelScreen.swift SlackThread (shared conversation view) + ChannelScreen (channel/DM) + LumoChatScreen (/api/chat) + composer + details
       SlackTabs.swift     DMs, Activity, More and Search tabs
       WorkspaceDrawer.swift  workspace (connection) switcher, Preferences, Help
-      DashView.swift      Dash tab: filter pills, swipe to finish, quick capture bar for tasks and ideas
       CodeView.swift      worktree changes, stage, diff, commit, pull/push
       PRsView.swift       local PRs, GitHub PRs and issues, GitHub-mobile-style detail
       DiffView.swift      patch splitting, files list, coloured diff text
@@ -71,7 +70,7 @@ This is a personal sideloaded app, not an App Store build.
 - **Checklist before a release commit:**
   1. `cargo build && cargo test` (desktop + serve)
   2. `cd ios/LumoPhone && xtool dev build` with zero errors and zero warnings in `Sources/LumoPhone`
-  3. `xtool dev` and smoke-test on the phone: send in a channel, open a PR's files, message an agent session, add a Dash task
+  3. `xtool dev` and smoke-test on the phone: send in a channel, open a PR's files, message an agent session
   4. Commit with explicit paths (never `xtool/` or `.build/`) and push `main`
 - **App Store / TestFlight** needs a paid developer account and a Mac (or CI with Xcode). The package
   already has the right layout, so `xtool` can produce the `.ipa` once a paid team is logged in.
@@ -89,10 +88,10 @@ This is a personal sideloaded app, not an App Store build.
 
 ## Design
 
-- Slack iOS layout, four tabs Home / Activity / Dash / Voice (mic in the bottom bar). The drawer holds workspaces, the repo, Preferences and Help only (no Jump-to list, no search row); `SearchView` stays in the tree with no entry point. More's screens live in Preferences (drawer gear or Home avatar). The mic is a direct voice agent: tap to record (tap again to finish) or hold and release; the words go at once as a message to Kiwi's DM, using the composer's on-device Dictation. ✕ cancels without sending.
+- Slack iOS layout, tabs Home / Activity / Voice (mic in the bottom bar). The drawer holds workspaces, the repo, Preferences and Help only (no Jump-to list, no search row); `SearchView` stays in the tree with no entry point. More's screens live in Preferences (drawer gear or Home avatar). The mic is a direct voice agent: tap to record (tap again to finish) or hold and release; the words go at once as a message to Kiwi's DM, using the composer's on-device Dictation. ✕ cancels without sending.
 - Colours come from `AppTheme` (Slack.swift), picked in Preferences; every `Slack.*` colour reads it and the root re-renders on change. Never hard-code white/black text.
 - Each agent gets a unique animal (`Mascot.assign`, from `AppModel.agents`); past the cast it keeps its letter avatar.
-- Home: workspace logo (opens the drawer) and a glass capsule with + (Create/Browse Channels), the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, To-dos, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Start a new message".
+- Home: workspace logo (opens the drawer) and a glass capsule with + (Create/Browse Channels), the sort/filter menu and your avatar float over the header; a dismissable banner; outlined tiles (Sessions, PRs, Code, Usage, Skills); collapsible sections with a chevron (Unreads, Channels, Direct Messages, Agents & Apps) ending in "+ Start a new message".
 - Channels: system back button + glass capsule "# name / N members • 2 tabs", Welcome header with Add description / Add people tiles, "Nov 28th" day separators, rounded-square avatars, grouped messages. The composer is a capsule (+, placeholder, mic) that grows into a box with + / Aa / emoji / @ / slash and a green send button; focus hides the tab bar. Typing @ or / opens a glass suggestion list.
 - Liquid Glass for floating controls only. The logo is the living loop from `assets/brand/living_loop.py 5`; `LumoMark` draws it and `Resources/AppIcon.png` is the app icon.
 - Every conversation (channel, DM, Lumo chat) is a `SlackThread`: sends show at once (faded) and scroll to the bottom, "X is working" shows while an agent owes a reply (`Slackish.awaitedReply`), no animation keyed on the draft.

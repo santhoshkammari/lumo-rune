@@ -1,6 +1,6 @@
 //! The workspace side of the app, read straight from the files ws-vision used, with no servers:
-//! the board (channels, DMs, agents) in `board.db`, tasks in `dash.csv` (see `crate::dash`),
-//! and token fuel from OpenCode's own database. Agents answer through `opencode run`.
+//! the board (channels, DMs, agents) in `board.db`, and token fuel from OpenCode's own database.
+//! Agents answer through `opencode run`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ fn migrate_state(home: &Path, dir: &Path) {
     }
 }
 
-/// The workspace root (default agent folder, Dash file): `LUMO_WORKSPACE`, else the original
+/// The workspace root (default agent folder): `LUMO_WORKSPACE`, else the original
 /// `$HOME/Master/Projects/workspace` when it exists, else Lumo's own folder (`~/.lumo`).
 pub fn workspace() -> PathBuf {
     if let Some(p) = std::env::var_os("LUMO_WORKSPACE") {
@@ -1109,14 +1109,6 @@ pub fn parse_run(out: &str) -> (String, String, Option<String>) {
     (text.join("\n\n"), sid, err)
 }
 
-// ---------- dash ----------
-
-// The store lives in `crate::dash`: direct dash.csv reads and writes, no CLI spawn.
-#[allow(unused_imports)] // kept as a compatibility re-export for callers outside this crate
-pub use crate::dash::{add_task, archive_task, edit_task, parse_tasks, restore_task, tasks, Task, TaskChange};
-#[allow(unused_imports)] // used by the CSV test below
-pub(crate) use crate::dash::csv_rows;
-
 // ---------- fuel ----------
 
 #[derive(Clone, Debug, Default)]
@@ -1611,26 +1603,7 @@ mod more_tests {
 
     #[test]
     fn frontmatter_parse() {
-        assert_eq!(frontmatter("---\nname: dash\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
-    }
-
-    #[test]
-    fn reads_dash_csv_without_spawning_the_cli() {
-        let csv = "id,group,title,body,type,tags,state,milestone,created,updated,closed,comments\n\
-                   2,office,\"a, b\",\"line one\nline two\",today,\"x,y\",open,,,,,\n\
-                   1,personal,done,body,quick,z,closed,,,,,\n";
-        let rows = csv_rows(csv);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1][3], "line one\nline two");
-        let parsed = |state: &str| -> Vec<Task> {
-            rows.iter().skip(1).filter(|r| r[6] == state).map(|r| Task {
-                id: r[0].parse().unwrap_or(0), group: r[1].clone(), title: r[2].clone(),
-                body: r[3].clone(), kind: r[4].clone(), tags: r[5].clone(), updated: r[9].clone(),
-            }).collect()
-        };
-        assert_eq!(parsed("open")[0].title, "a, b");
-        assert_eq!(parsed("open")[0].tags, "x,y");
-        assert_eq!(parsed("closed")[0].id, 1);
+        assert_eq!(frontmatter("---\nname: skill\ndescription: \"tasks\"\n---\nbody", "description"), "tasks");
     }
 
     #[test]

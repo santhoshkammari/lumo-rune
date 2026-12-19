@@ -18,7 +18,6 @@ MODELS = {
     "Member": {"handle", "kind", "display", "persona", "model", "directory"},
     "Repo": {"path", "name"},
     "Session": {"id", "title", "directory", "updated", "status", "model", "agent"},
-    "DashTask": {"id", "group", "title", "body", "kind", "tags", "updated"},
     "LocalPR": {"id", "status", "source", "target", "title"},
     "Change": {"path", "staged", "unstaged", "code"},
     "Worktree": {"path", "head", "dirty"},
@@ -61,9 +60,8 @@ if not any(m["kind"] == "human" for m in members):
 repos = get("/api/repos")
 check("GET /api/repos", repos, "Repo")
 check("GET /api/sessions", get("/api/sessions"), "Session")
-check("GET /api/tasks", get("/api/tasks", archive=0), "DashTask")
 counts = get("/api/home/counts", repo=repos[0]["path"] if repos else "")
-missing_counts = {"working", "tasks", "prs", "changes", "fuel", "skills", "automations"} - counts.keys()
+missing_counts = {"working", "prs", "changes", "fuel", "skills", "automations"} - counts.keys()
 print(("FAIL" if missing_counts else "ok  ") + " GET /api/home/counts" + (f", missing {sorted(missing_counts)}" if missing_counts else ""))
 failures += bool(missing_counts)
 if repos:

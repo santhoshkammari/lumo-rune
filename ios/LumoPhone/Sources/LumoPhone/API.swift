@@ -239,18 +239,6 @@ struct Transcript: Decodable, Sendable {
 
 // MARK: Home
 
-struct DashTask: Decodable, Identifiable, Sendable {
-    let id: Int
-    let group: String
-    let title: String
-    let body: String
-    let kind: String
-    let tags: String
-    let updated: String
-
-    var tagList: [String] { tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
-}
-
 struct Skill: Decodable, Identifiable, Sendable {
     let name: String
     let description: String

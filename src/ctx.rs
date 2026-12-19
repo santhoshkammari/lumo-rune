@@ -1,5 +1,5 @@
 //! The right-click menu: one menu for the whole app, opened at the pointer over a folder,
-//! channel, agent, task, message or pull request, with that thing's actions.
+//! channel, agent, message or pull request, with that thing's actions.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -23,7 +23,6 @@ pub enum Target {
     Folder(PathBuf),
     Channel(i64),
     Agent(String),
-    Task(u32),
     Message { channel: i64, body: String },
     /// An OpenCode timeline message holding pictures, in `session`.
     AgentMessage { session: String, message: String },
@@ -152,23 +151,6 @@ fn items(s: &State, target: &Target, open_sub: Option<&'static str>) -> Vec<Menu
                 }
             }
             items
-        }
-
-        Target::Task(id) => {
-            let id = *id;
-            let task = s.ws.tasks.iter().find(|t| t.id == id);
-            let title = task.map(|t| t.title.clone()).unwrap_or_default();
-            let assign: Vec<MenuEntry> = s.ws.board.members.iter().filter(|m| m.kind == "agent").map(|m| {
-                let h = m.handle.clone();
-                choice(format!("@{}", m.handle), false, move |s| s.ws.assign_task(id, h.clone()))
-            }).collect();
-            let archived = s.ws.archive;
-            vec![
-                act("Edit", &glyphs::CURSOR_TEXT, move |s| s.ws.edit_task(id)),
-                sub(s, "Assign to agent", assign),
-                copy("Copy title", title),
-                act(if archived { "Restore" } else { "Done: archive" }, if archived { &glyphs::MINUS } else { &glyphs::CHECK }, move |s| s.ws.toggle_task(id)),
-            ]
         }
         Target::Message { channel, body } => {
             let (ch, quote) = (*channel, body.clone());
@@ -371,8 +353,8 @@ pub fn mount(s: &State, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let titles: Vec<&str> = s.oc.list.iter().map(|session| session.title.as_str()).collect();
-    let rev = format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}", c.target, c.sub,
-        s.oc.catalog.models.len(), s.oc.catalog.agents.len(), s.ws.tasks.len(),
+    let rev = format!("{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}", c.target, c.sub,
+        s.oc.catalog.models.len(), s.oc.catalog.agents.len(),
         s.ws.board.members.len(), titles.join("|"), s.oc.unread.len(), s.session_rename.is_some(),
         s.oc.active.clone().unwrap_or_default());
     let cached = BUILT.with(|b| {

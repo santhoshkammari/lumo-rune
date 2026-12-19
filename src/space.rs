@@ -1,4 +1,4 @@
-//! State for the workspace spaces (channels, dash, chat, settings). Everything slow runs
+//! State for the workspace spaces (channels, notes, chat, settings). Everything slow runs
 //! on background threads and lands through `poll`.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use rune::{Latest, TextEdit, Waker};
 
 use crate::convo;
-use crate::work::{self, Board, Fuel, Member, Skill, Task, Usage};
+use crate::work::{self, Board, Fuel, Member, Skill, Usage};
 
 pub const CHAT: &str = "chat";
 
-/// How the Dash notepad shows its text.
+/// How the notepad shows its text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NotesView {
     Raw,
@@ -19,47 +19,8 @@ pub enum NotesView {
     Preview,
 }
 
-/// A Dash task being edited in place.
-pub struct TaskEdit {
-    pub id: u32,
-    pub title: TextEdit,
-    pub body: TextEdit,
-    pub tags: TextEdit,
-    pub group: &'static str,
-    pub kind: &'static str,
-    old_tags: String,
-}
-
 fn notepad_path() -> std::path::PathBuf {
     std::path::PathBuf::from(work::WORKSPACE).join("ws-vision/brainpad/notepad.md")
-}
-
-fn tag_list(tags: &str) -> Vec<String> {
-    tags.split([',', ' ']).filter(|t| !t.is_empty()).map(String::from).collect()
-}
-
-/// Splits a Dash composer draft into (title, group, kind, tags). `#office`/`#personal` picks the
-/// group, `#quick`/`#today`/`#anytime` the type, any other `#word` becomes a tag; the chips are
-/// the defaults. Only the tag words are removed from the title.
-fn parse_task(draft: &str, group: &str, kind: &str) -> (String, String, String, String) {
-    let (mut group, mut kind) = (group.to_string(), kind.to_string());
-    let (mut tags, mut words) = (Vec::new(), Vec::new());
-    for word in draft.split_whitespace() {
-        let Some(tag) = word.strip_prefix('#') else {
-            words.push(word);
-            continue;
-        };
-        // Dash stores tags lowercased, so `#Personal` must pick the group, not become a tag
-        // that the store then folds away as a group name.
-        let tag = tag.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase();
-        match tag.as_str() {
-            "office" | "personal" => group = tag,
-            "quick" | "today" | "anytime" => kind = tag,
-            "" => {}
-            _ => tags.push(tag),
-        }
-    }
-    (words.join(" "), group, kind, tags.join(","))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,7 +30,7 @@ pub enum Space {
     Code,
     Agents,
     Channels,
-    Dash,
+    Notes,
     Chat,
     Settings,
 }
@@ -92,14 +53,14 @@ impl Space {
             Space::Code => "code",
             Space::Agents => "agents",
             Space::Channels => "channels",
-            Space::Dash => "dash",
+            Space::Notes => "notes",
             Space::Chat => "chat",
             Space::Settings => "settings",
         }
     }
 
     pub fn parse(s: &str) -> Space {
-        [Space::Home, Space::Automations, Space::Agents, Space::Channels, Space::Dash, Space::Chat, Space::Settings]
+        [Space::Home, Space::Automations, Space::Agents, Space::Channels, Space::Notes, Space::Chat, Space::Settings]
             .into_iter().find(|x| x.id() == s).unwrap_or(Space::Code)
     }
 }
@@ -142,20 +103,6 @@ pub struct Ws {
     wakes_load: Latest<Vec<(String, i64)>>,
     messages_changed: bool,
     board_newest: i64,
-    pub tasks: Vec<Task>,
-    pub archive: bool,
-    pub task_load: Latest<Result<Vec<Task>, String>>,
-    pub task_job: Latest<Result<String, String>>,
-    pub task_search: TextEdit,
-    pub task_title: TextEdit,
-    pub task_group: &'static str,
-    pub task_kind: &'static str,
-    pub group_filter: Option<&'static str>,
-    pub open_task: Option<u32>,
-    pub kind_filter: Option<&'static str>,
-    pub task_edit: Option<TaskEdit>,
-    /// The task whose "send to agent" picker is open.
-    pub assign_for: Option<u32>,
     pub notes_open: bool,
     pub notes_view: NotesView,
     pub notes: TextEdit,
@@ -248,19 +195,6 @@ impl Default for Ws {
             wakes_load: Latest::default(),
             messages_changed: false,
             board_newest: 0,
-            tasks: vec![],
-            archive: false,
-            task_load: Latest::default(),
-            task_job: Latest::default(),
-            task_search: TextEdit::new(""),
-            task_title: TextEdit::new(""),
-            task_group: "office",
-            task_kind: "anytime",
-            group_filter: None,
-            open_task: None,
-            kind_filter: None,
-            task_edit: None,
-            assign_for: None,
             notes_open: false,
             notes_view: NotesView::Raw,
             notes: TextEdit::new(""),
@@ -314,8 +248,6 @@ impl Default for Ws {
 impl Ws {
     pub fn set_waker(&mut self, waker: Waker) {
         self.board_load.set_waker(waker.clone());
-        self.task_load.set_waker(waker.clone());
-        self.task_job.set_waker(waker.clone());
         self.fuel_load.set_waker(waker.clone());
         self.card_load.set_waker(waker.clone());
         self.skills_load.set_waker(waker.clone());
@@ -335,9 +267,6 @@ impl Ws {
         match space {
             Space::Home => {
                 self.reload_board();
-                if self.tasks.is_empty() && !self.task_load.is_pending() {
-                    self.reload_tasks();
-                }
                 if self.skills.is_empty() && !self.skills_load.is_pending() {
                     self.skills_load.request((), work::skills);
                 }
@@ -351,7 +280,7 @@ impl Ws {
             }
             Space::Automations => self.reload_autos(),
             Space::Channels => self.reload_board(),
-            Space::Dash if self.tasks.is_empty() => self.reload_tasks(),
+            Space::Notes => self.notes_open = true,
             Space::Settings => self.open_tab(self.tab),
             Space::Chat => self.load_chat(),
             _ => {}
@@ -651,91 +580,12 @@ impl Ws {
         });
     }
 
-    pub fn reload_tasks(&mut self) {
-        self.task_load.request(self.archive, work::tasks);
-    }
-
-    /// Enter, or the + button, in the Dash composer: the draft becomes a task. The `dash` CLI
-    /// writes it; there is no agent in between.
-    pub fn add_task(&mut self) {
-        let draft = self.task_title.text.trim().to_string();
-        if draft.is_empty() {
-            return;
-        }
-        self.task_title.clear();
-        let (title, group, kind, tags) = parse_task(&draft, self.task_group, self.task_kind);
-        if title.is_empty() {
-            return;
-        }
-        self.task_job.request(title, move |t| work::add_task(&t, &group, &kind, &tags));
-    }
-
-    pub fn edit_task(&mut self, id: u32) {
-        let Some(t) = self.tasks.iter().find(|t| t.id == id) else { return };
-        let pick = |v: &str, all: &[&'static str]| all.iter().copied().find(|x| *x == v).unwrap_or(all[0]);
-        self.task_edit = Some(TaskEdit {
-            id,
-            title: TextEdit::new(&t.title),
-            body: TextEdit::new(&t.body),
-            tags: TextEdit::new(&t.tags),
-            group: pick(&t.group, &["office", "personal"]),
-            kind: pick(&t.kind, &["anytime", "quick", "today"]),
-            old_tags: t.tags.clone(),
-        });
-        self.open_task = Some(id);
-    }
-
-    pub fn save_task_edit(&mut self) {
-        let Some(e) = self.task_edit.take() else { return };
-        let (old, new) = (tag_list(&e.old_tags), tag_list(&e.tags.text));
-        let edit = work::TaskChange {
-            title: e.title.text.trim().to_string(),
-            body: e.body.text.clone(),
-            group: e.group,
-            kind: e.kind,
-            add_tags: new.iter().filter(|t| !old.contains(t)).cloned().collect(),
-            remove_tags: old.iter().filter(|t| !new.contains(t)).cloned().collect(),
-        };
-        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == e.id) {
-            t.title = edit.title.clone();
-            t.body = edit.body.clone();
-            t.group = edit.group.into();
-            t.kind = edit.kind.into();
-            t.tags = new.join(",");
-        }
-        self.task_job.request((e.id, edit), |(id, edit)| work::edit_task(id, &edit));
-    }
-
-    /// Points an agent at a task: tags the task `agent-<handle>` and DMs the agent the task.
-    pub fn assign_task(&mut self, id: u32, handle: String) {
-        self.assign_for = None;
-        let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else { return };
-        let message = format!(
-            "Work on Dash task #{id}: {}\n\n{}\n\nRead it with `dash show {id}`, post progress with `dash comment {id} \"...\"`, \
-             and when it is done run `dash archive {id} -c \"done: <what and where>\"`. Reply here with the result.",
-            t.title, t.body.trim()
-        );
-        let input = serde_json::json!({"from": work::HUMAN, "agent": handle, "message": message}).to_string();
-        let tag = format!("agent-{handle}");
-        self.note = format!("Sent #{id} to @{handle}");
-        self.task_job.request((id, tag, input), |(id, tag, input)| {
-            crate::tools::run_cli("dispatch", &input)?;
-            work::edit_task(id, &work::TaskChange { add_tags: vec![tag], ..work::TaskChange::default() })
-        });
-    }
-
     pub fn save_notes(&self) {
         let path = notepad_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, &self.notes.text);
-    }
-
-    pub fn toggle_task(&mut self, id: u32) {
-        let archive = self.archive;
-        self.tasks.retain(|t| t.id != id);
-        self.task_job.request(id, move |id| if archive { work::restore_task(id) } else { work::archive_task(id) });
     }
 
     pub fn reload_fuel(&mut self) {
@@ -956,20 +806,6 @@ impl Ws {
             self.talk_done.push(key);
             changed = true;
         }
-        if let Some(r) = self.task_load.take() {
-            match r {
-                Ok(t) => self.tasks = t,
-                Err(e) => self.note = e,
-            }
-            changed = true;
-        }
-        if let Some(r) = self.task_job.take() {
-            if let Err(e) = r {
-                self.note = e;
-            }
-            self.reload_tasks();
-            changed = true;
-        }
         if let Some(f) = self.fuel_load.take() {
             self.fuel = f;
             changed = true;
@@ -1032,37 +868,9 @@ impl Ws {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_task, Ws};
+    use super::Ws;
     use crate::work::Member;
     use rune::TextEdit;
-
-    #[test]
-    fn a_plain_draft_uses_the_chips() {
-        assert_eq!(parse_task("fix the build", "office", "anytime"),
-            ("fix the build".into(), "office".into(), "anytime".into(), String::new()));
-    }
-
-    #[test]
-    fn hash_words_set_group_type_and_tags() {
-        assert_eq!(parse_task("#personal #today buy milk #errand #urgent", "office", "anytime"),
-            ("buy milk".into(), "personal".into(), "today".into(), "errand,urgent".into()));
-    }
-
-    #[test]
-    fn punctuation_after_a_tag_is_dropped() {
-        assert_eq!(parse_task("#quick, call the bank", "office", "anytime").2, "quick");
-    }
-
-    #[test]
-    fn capitalised_group_and_type_words_still_count() {
-        assert_eq!(parse_task("Buy milk #Personal #Today #Errand", "office", "anytime"),
-            ("Buy milk".into(), "personal".into(), "today".into(), "errand".into()));
-    }
-
-    #[test]
-    fn only_tags_leaves_no_title() {
-        assert!(parse_task("#office #quick", "office", "anytime").0.is_empty());
-    }
 
     #[test]
     fn slash_and_at_open_the_tag_menu() {

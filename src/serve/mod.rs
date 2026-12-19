@@ -504,12 +504,7 @@ fn route(req: &Request) -> Result<Response, Response> {
         ("POST", ["api", "sessions", s, "prompt"]) => agents::prompt(s, req)?,
         ("POST", ["api", "sessions", s, "stop"]) => agents::stop(s),
 
-        // Dash, chat, settings
-        ("GET", ["api", "tasks"]) => home::tasks(req),
-        ("POST", ["api", "tasks"]) => home::add_task(req)?,
-        ("POST", ["api", "tasks", t]) => home::edit_task(id(t)? as u32, req)?,
-        ("POST", ["api", "tasks", t, "archive"]) => home::archive_task(id(t)? as u32),
-        ("POST", ["api", "tasks", t, "restore"]) => home::restore_task(id(t)? as u32),
+        // Chat, settings
         ("GET", ["api", "chat"]) => home::chat(),
         ("POST", ["api", "chat"]) => home::send_chat(req)?,
         ("POST", ["api", "chat", "new"]) => home::new_chat(),

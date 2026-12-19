@@ -88,7 +88,6 @@ pub struct ViewCache {
     pub gh_search: Vec<String>,
     pub issue_search: Vec<String>,
     pub launcher_search: Vec<String>,
-    pub task_search: Vec<String>,
     pub skill_search: Vec<String>,
     pub channel_agents: String,
     pub msg_rel: Vec<String>,
@@ -127,8 +126,6 @@ pub fn recompute(s: &mut State) {
         .map(|p| format!("#{} {} {} {} {}", p.number, p.title, p.author, p.head, p.base).to_lowercase()).collect();
     let launcher_search: Vec<String> = s.prs.iter()
         .map(|p| format!("#{} {} {} {}", p.id, p.title, p.source, p.target).to_lowercase()).collect();
-    let task_search: Vec<String> = s.ws.tasks.iter()
-        .map(|t| format!("{} {} {} {}", t.id, t.title, t.tags, t.kind).to_lowercase()).collect();
     let skill_search: Vec<String> = s.ws.skills.iter()
         .map(|x| format!("{} {}", x.name, x.description).to_lowercase()).collect();
     let channel_agents = s.ws.board.members.iter().filter(|m| m.kind == "agent")
@@ -152,7 +149,6 @@ pub fn recompute(s: &mut State) {
         c.gh_search = gh_search;
         c.issue_search = issue_search;
         c.launcher_search = launcher_search;
-        c.task_search = task_search;
         c.skill_search = skill_search;
         c.channel_agents = channel_agents;
         c.msg_rel = msg_rel;

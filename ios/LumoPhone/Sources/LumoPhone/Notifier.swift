@@ -11,8 +11,6 @@ enum NotifyKey {
     static let automation = "notify.automation"
     static let automationFailed = "notify.automationFailed"
     static let agentNew = "notify.agentNew"
-    static let tasksDue = "notify.tasksDue"
-    static let tasksHour = "notify.tasksHour"
     static let offline = "notify.offline"
     static let preview = "notify.preview"
     static let sound = "notify.sound"
@@ -81,9 +79,6 @@ struct NotifyFeed: Decodable, Sendable {
             }
         }
         newAgents(model)
-        if let tasks: [DashTask] = try? await model.lumo.get("/api/tasks", ["archive": "0"]) {
-            scheduleTasks(count: tasks.filter { $0.kind == "today" }.count)
-        }
         if NotifyKey.on(NotifyKey.badge) {
             try? await UNUserNotificationCenter.current().setBadgeCount(model.channels.reduce(0) { $0 + $1.unread })
         }
@@ -137,21 +132,6 @@ struct NotifyFeed: Decodable, Sendable {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: e.id, content: content, trigger: nil))
     }
 
-    /// A morning reminder with today's Dash to-dos, rescheduled on every refresh.
-    func scheduleTasks(count: Int) {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: ["tasks-due"])
-        guard NotifyKey.on(NotifyKey.enabled), NotifyKey.on(NotifyKey.tasksDue), count > 0 else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Today in Dash"
-        content.body = "\(count) to-do\(count == 1 ? "" : "s") due today."
-        if NotifyKey.on(NotifyKey.sound) { content.sound = .default }
-        var when = DateComponents()
-        when.hour = NotifyKey.hour(NotifyKey.tasksHour, 9)
-        center.add(UNNotificationRequest(identifier: "tasks-due", content: content,
-                                         trigger: UNCalendarNotificationTrigger(dateMatching: when, repeats: false)))
-    }
-
     static func scheduleBackground() {
         let req = BGAppRefreshTaskRequest(identifier: refreshID)
         req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
@@ -185,8 +165,6 @@ struct NotificationSettings: View {
     @AppStorage(NotifyKey.automation) private var automation = true
     @AppStorage(NotifyKey.automationFailed) private var automationFailed = true
     @AppStorage(NotifyKey.agentNew) private var agentNew = true
-    @AppStorage(NotifyKey.tasksDue) private var tasksDue = true
-    @AppStorage(NotifyKey.tasksHour) private var tasksHour = 9
     @AppStorage(NotifyKey.offline) private var offline = true
     @AppStorage(NotifyKey.preview) private var preview = true
     @AppStorage(NotifyKey.sound) private var sound = true
@@ -222,10 +200,6 @@ struct NotificationSettings: View {
                     Toggle("Automation failed", isOn: $automationFailed)
                     Toggle("New agent created", isOn: $agentNew)
                     Toggle("Laptop server unreachable", isOn: $offline)
-                }
-                Section("Dash") {
-                    Toggle("Morning reminder of today's to-dos", isOn: $tasksDue)
-                    if tasksDue { hourPicker("Remind at", $tasksHour) }
                 }
                 Section {
                     Toggle("Quiet hours", isOn: $quiet)

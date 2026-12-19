@@ -491,7 +491,7 @@ struct BubbleArt: View {
 /// Pushes a screen from any tab.
 enum Route: Hashable {
     case channel(Channel)
-    case code, chat, dash, activity, prs, sessions, agents, skills, usage, fuel, connections, browse, dms, automations
+    case code, chat, activity, prs, sessions, agents, skills, usage, fuel, connections, browse, dms, automations
 }
 
 extension View {
@@ -501,7 +501,6 @@ extension View {
             case .channel(let c): ChannelScreen(channel: c)
             case .code: CodeView()
             case .chat: LumoChatScreen()
-            case .dash: DashView()
             case .activity: ActivityView(pushed: true)
             case .prs: PRsView()
             case .sessions: AgentsView()

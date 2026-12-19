@@ -239,7 +239,6 @@ struct RootView: View {
             TabView(selection: Binding(get: { model.tab }, set: { if !model.holdingBar { model.tab = $0 } })) {
                 Tab("Home", systemImage: "house", value: "home") { SlackHome() }
                 Tab("Activity", systemImage: "bell", value: "activity") { NavigationStack { ActivityView(pushed: true).slackRoutes() } }
-                Tab("Dash", systemImage: "checkmark.circle", value: "dash") { NavigationStack { DashView().slackRoutes() } }
             }
             .tint(Slack.tabTint)
             .offset(x: model.drawer ? Slack.drawerWidth : 0)
